@@ -7,7 +7,11 @@ fn read_fb2(data: [u8],dst: str) -> Vec<u8> fails { zip.Error,xml.Error,std.Malf
     if !std.bytes.is_valid_utf8(data) { fail std.Malformed { at:0 } }
     let bom = if data.len >= 3 && std.bytes.eq(data[..3],b"\xef\xbb\xbf") { 3u64 } else { 0u64 }
     let assets = BookAssets.new()
-    if dst == "html" { fb2_images(data[bom..],mut assets)? }
+    let epub = dst == "epub"
+    let markup = epub || dst == "html"
+    let doc = Publication.new()
+    if epub { doc.prepare()? }
+    if markup { fb2_resources(data[bom..],mut assets)? }
     let scan = xml.Scanner.new()
     scan.try_push(data[bom..])?
     scan.finish()
@@ -46,14 +50,33 @@ fn read_fb2(data: [u8],dst: str) -> Vec<u8> fails { zip.Error,xml.Error,std.Malf
             if block > 0 {
                 let at = line.len()
                 text_token(t,b,mut line)
-                if html { literal(mut out,std.text.from_utf8_slice(line.view_of()[at..])?,false)? }
+                if markup { literal(mut out,std.text.from_utf8_slice(line.view_of()[at..])?,false)? }
             }
             continue
         }
         let tag = std.text.from_utf8_slice(t.local(b))?
-        if html && tag == "image" && !close && !t.attr(b,"hidden").is_some() {
+        if markup && tag == "image" && !close && !t.attr(b,"hidden").is_some() {
             let href = attr(t,b,"href")
-            if href.starts_with("#") && assets.render(href[1..],attr(t,b,"alt"),mut out)? { usable = true }
+            if href.starts_with("#") {
+                let alt = attr(t,b,"alt")
+                if html {
+                    if assets.render(href[1..],alt,mut out)? { usable = true }
+                } else {
+                    let n = assets.reference(href[1..].clone())
+                    if n > 0 {
+                        if alt.len() > 4096 { fail SheetError.Limit }
+                        usable = true
+                        if block == 0 { out.push_str("<p>") }
+                        out.push_str("<img src=\"art$n.png\" alt=\"")
+                        xml.escape_attr(mut out,alt)
+                        out.push_str("\"/>")
+                        if block == 0 {
+                            out.push_str("</p>")
+                            doc.add_block(mut out,"")?
+                        }
+                    }
+                }
+            }
         }
         if open && (tag == "binary" || tag == "image" || tag == "script" || tag == "stylesheet" ||
             tag == "svg" || tag == "object" || tag == "iframe" || t.attr(b,"hidden").is_some()) {
@@ -78,7 +101,10 @@ fn read_fb2(data: [u8],dst: str) -> Vec<u8> fails { zip.Error,xml.Error,std.Malf
             continue
         }
         if tag == "empty-line" && !close && block == 0 {
-            out.push_str(if html { "<br/>" } else { "\n" })
+            if epub {
+                out.push_str("<p><br/></p>")
+                doc.add_block(mut out,"")?
+            } else { out.push_str(if html { "<br/>" } else { "\n" }) }
             continue
         }
         if tag == "p" || tag == "subtitle" || tag == "v" || tag == "text-author" ||
@@ -88,21 +114,25 @@ fn read_fb2(data: [u8],dst: str) -> Vec<u8> fails { zip.Error,xml.Error,std.Malf
                 block = depth
                 level = if title { std.num.min(section+1,6) }
                     else if tag == "subtitle" { std.num.min(section+2,6) } else { 0u64 }
-                if html { out.push_str(if level == 0 { "<p>" } else { "<h$level>" }) }
+                if epub && section > 0 && level > 0 { level -= 1 }
+                if markup { out.push_str(if level == 0 { "<p>" } else { "<h$level>" }) }
             } else if close {
                 let text = line.to_str()?
                 if !text.trim().is_empty() { usable = true }
-                if html { out.push_str(if level == 0 { "</p>" } else { "</h$level>" }) }
-                else {
-                    let heading = if dst == "epub" && section > 0 && level > 0 { level-1 } else { level }
-                    paragraph(mut out,text.trim(),dst == "md" || dst == "epub",heading)
-                }
+                if markup {
+                    out.push_str(if level == 0 { "</p>" } else { "</h$level>" })
+                    if epub {
+                        let label = if level == 1 { text.trim() } else { "" }
+                        if assets.title.is_empty() { assets.title = label.clone() }
+                        doc.add_block(mut out,label)?
+                    }
+                } else { paragraph(mut out,text.trim(),dst == "md",level) }
                 line.clear()
                 block = 0
             }
             continue
         }
-        if html && block > 0 && (open || close) {
+        if markup && block > 0 && (open || close) {
             let style = match tag {
                 "emphasis" => "em",
                 "strong" => "strong",
@@ -119,6 +149,32 @@ fn read_fb2(data: [u8],dst: str) -> Vec<u8> fails { zip.Error,xml.Error,std.Malf
     if !usable { return [] }
     if html { out.push_str("</body></html>") }
     if dst == "docx" { return write_docx(out)? }
-    if dst == "epub" { return write_epub(out,true)? }
+    if epub {
+        doc.insert_images(assets)?
+        return doc.finish(assets.title,std.enc.hex_str(std.crypto.sha256(data)),assets)?
+    }
     out.into_vec()
+}
+
+fn Publication.add_block(mut doc: Publication,mut out: std.bytes.Bytes,label: str)
+    fails { xml.Error,zip.Error,SheetError,std.Malformed } {
+    if !label.is_empty() { doc.start_item(label)? }
+    else if doc.count == 0 { doc.start_item("Introduction")? }
+    if doc.body.len()+out.len() > 16777000 { fail SheetError.Limit }
+    doc.body.push_bytes(out.view_of())
+    out.clear()
+}
+
+fn Publication.insert_images(mut doc: Publication,assets: BookAssets)
+    fails { zip.Error,SheetError,std.Malformed } {
+    let bytes = 0u64
+    for i in 0..assets.references.len() {
+        let n = i+1
+        let .Some(data) = assets.encoded.lookup(assets.references[i]) else { fail std.Malformed { at:i } }
+        let png = std.enc.base64_decode_vec(data,.Standard)?
+        bytes += png.len()
+        if bytes > 8388608 { fail SheetError.Limit }
+        doc.book.put("EPUB/art$n.png",png.view_of(),.Stored)?
+        doc.opf.push_str("<item id=\"art$n\" href=\"art$n.png\" media-type=\"image/png\"/>")
+    }
 }

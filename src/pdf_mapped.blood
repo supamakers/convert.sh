@@ -1,7 +1,7 @@
 namespace convertsh
 
 /// Explicit ToUnicode maps are authoritative. Never inspect or execute a font
-/// program. This path accepts one named font and one fixed codespace per page.
+/// program. Resolve each Tf selection against the current page font table.
 @derive(Copy)
 struct PdfBudget { bytes: u64,entries: u64,mappings: u64,streams: u64 }
 
@@ -21,21 +21,54 @@ fn mapped_stream(data: [u8],mut doc: pdf.Doc,id: pdf.ObjId,maximum: u64,mut budg
     decoded
 }
 
-fn page_unicode_map(data: [u8],mut doc: pdf.Doc,page: pdf.PageInfo,mut budget: PdfBudget)
-    -> (str,UnicodeMap) fails { pdf.Error,std.Malformed } {
-    let .Some(r) = page.inh_resources else { fail std.Malformed { at:0 } }
+struct PageFonts { names: Map<str,u64>,maps: Vec<UnicodeMap> }
+
+fn page_fonts(data: [u8],mut doc: pdf.Doc,page: pdf.PageInfo,mut budget: PdfBudget)
+    -> PageFonts fails { pdf.Error,std.Malformed } {
+    let result = PageFonts { names: Map.new(),maps:[] }
+    let .Some(r) = page.inh_resources else { return move result }
     let resources = pdf.resolve_obj(data,mut doc,r)?
     let _ = pdf_entries(doc,resources,mut budget.entries)?
-    let .Some(f) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),resources,"Font") else { fail std.Malformed { at:0 } }
+    let .Some(f) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),resources,"Font") else { return move result }
     let fonts = pdf.resolve_obj(data,mut doc,f)?
     let (start,n) = pdf_entries(doc,fonts,mut budget.entries)?
-    if n != 1 { fail std.Malformed { at:0 } }
-    let entry = doc.arena.entries()[start]
-    if entry.key.len > 512 { fail std.Malformed { at:0 } }
-    let key = pdf.span_to_str_lossy(data,doc.arena.pool(),doc.objstm_pool.view_of(),entry.key)
-    let font = pdf.resolve_obj(data,mut doc,entry.val)?
-    let _ = pdf_entries(doc,font,mut budget.entries)?
-    let .Some(id) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),font,"ToUnicode") else { fail std.Malformed { at:0 } }
+    if n > 64 { fail std.Malformed { at:start } }
+    for i in start..start+n {
+        let entry = doc.arena.entries()[i]
+        if entry.key.len > 512 { fail std.Malformed { at:i } }
+        let key = pdf.span_to_str_lossy(data,doc.arena.pool(),doc.objstm_pool.view_of(),entry.key)
+        if result.names.contains("/$key") { fail std.Malformed { at:i } }
+        let font = pdf.resolve_obj(data,mut doc,entry.val)?
+        let _ = pdf_entries(doc,font,mut budget.entries)?
+        let cmap = font_map(data,mut doc,font,mut budget)?
+        result.names.insert("/$key",result.maps.len())
+        result.maps.push(move cmap)
+    }
+    result
+}
+
+fn font_map(data: [u8],mut doc: pdf.Doc,font: pdf.ObjId,mut budget: PdfBudget)
+    -> UnicodeMap fails { pdf.Error,std.Malformed } {
+    let .Some(id) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),font,"ToUnicode") else {
+        let .Some(kind) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),font,"Subtype") else { fail std.Malformed { at:0 } }
+        let os = doc.objstm_pool.view_of()
+        if !pdf.obj_is_name(data,doc.arena,os,kind,"Type1") && !pdf.obj_is_name(data,doc.arena,os,kind,"TrueType") {
+            fail std.Malformed { at:0 }
+        }
+        let glyphs: [u32;256] = [0u32;256]
+        let encoding = simple_encoding(data,mut doc,font,false,mut glyphs[0..256],mut budget.entries)?
+        let simple = UnicodeMap { width:1,values:Map.new() }
+        let end = if encoding == PdfEncoding.Unknown { 127u64 } else { 256u64 }
+        if end > budget.mappings { fail std.Malformed { at:0 } }
+        budget.mappings -= end
+        for i in 32u64..end {
+            if glyphs[i] > 0x10ffff { continue }
+            let b: [u8;1] = [i.to_u8()]
+            let value = pdf_utf8(b[0..1],encoding,glyphs[0..256],16)?
+            simple.values.insert(i,move value)
+        }
+        return move simple
+    }
     let bytes = mapped_stream(data,mut doc,id,2097152,mut budget)?
     let cmap = parse_cmap(bytes.view_of(),mut budget.mappings)?
     let .Some(subtype) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),font,"Subtype") else { fail std.Malformed { at:0 } }
@@ -46,7 +79,7 @@ fn page_unicode_map(data: [u8],mut doc: pdf.Doc,page: pdf.PageInfo,mut budget: P
         !pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),subtype,"TrueType")) {
         fail std.Malformed { at:0 }
     }
-    ("/$key",move cmap)
+    cmap
 }
 
 fn pdf_literal_byte(b: [u8],mut i: u64) -> Option<u8> fails { std.Malformed } {
@@ -106,10 +139,10 @@ fn mapped_string(raw: [u8],hex: bool,cmap: UnicodeMap,mut out: std.bytes.Bytes) 
     if used != 0 { fail std.Malformed { at:i } }
 }
 
-fn mapped_content(b: [u8],font: str,cmap: UnicodeMap,mut out: std.bytes.Bytes) fails { std.Malformed } {
+fn mapped_content(b: [u8],fonts: PageFonts,mut out: std.bytes.Bytes) fails { std.Malformed } {
     let lex = PdfTokens.new()
     let active = false
-    let selected = false
+    let selected = fonts.maps.len()
     let pending = std.bytes.Bytes.new()
     let name = ""
     let previous = ""
@@ -122,7 +155,7 @@ fn mapped_content(b: [u8],font: str,cmap: UnicodeMap,mut out: std.bytes.Bytes) f
         if op == "BT" {
             if active { fail std.Malformed { at:lex.pos } }
             active = true
-            selected = false
+            selected = fonts.maps.len()
             y = ""
             name = ""
             continue
@@ -130,27 +163,27 @@ fn mapped_content(b: [u8],font: str,cmap: UnicodeMap,mut out: std.bytes.Bytes) f
         if !active { continue }
         if op.starts_with("/") { name = op.clone() }
         if op == "Tf" {
-            if name != font { fail std.Malformed { at:lex.pos } }
-            selected = true
+            let .Some(index) = fonts.names.lookup(name) else { fail std.Malformed { at:lex.pos } }
+            selected = index
             name = ""
         }
         let array = op == "["
         if array || op == "<>" || op == "()" {
-            if !selected { fail std.Malformed { at:lex.pos } }
+            if selected >= fonts.maps.len() { fail std.Malformed { at:lex.pos } }
             pending.clear()
             if array {
                 loop {
                     let item = lex.next(b)?
                     if item == "]" { break }
                     if item == "<>" || item == "()" {
-                        mapped_string(b[lex.start..lex.end],item == "<>",cmap,mut pending)?
+                        mapped_string(b[lex.start..lex.end],item == "<>",fonts.maps[selected],mut pending)?
                     } else {
                         let kern = std.num.parse_f64(item) ?? fail std.Malformed { at:lex.pos }
                         if kern <= -180.0 && !pending.is_empty() { pending.push_byte(' ') }
                     }
                     if pending.len() > 16777216 { fail std.Malformed { at:lex.pos } }
                 }
-            } else { mapped_string(b[lex.start..lex.end],op == "<>",cmap,mut pending)? }
+            } else { mapped_string(b[lex.start..lex.end],op == "<>",fonts.maps[selected],mut pending)? }
             let show = lex.next(b)?
             let next_line = show == "'" || show == "\""
             if (array && show != "TJ") || (!array && show != "Tj" && !next_line) { fail std.Malformed { at:lex.pos } }
@@ -197,8 +230,8 @@ fn mapped_pdf(data: [u8],mut doc: pdf.Doc,pages: [pdf.PageInfo],mut text: std.by
             }
         }
         if content.len() > 0 {
-            let (font,cmap) = page_unicode_map(data,mut doc,page,mut budget)?
-            mapped_content(content.view_of(),font,cmap,mut text)?
+            let fonts = page_fonts(data,mut doc,page,mut budget)?
+            mapped_content(content.view_of(),fonts,mut text)?
         }
         text.push_byte(12)
         if text.len() > 16777216 { fail std.Malformed { at:i } }

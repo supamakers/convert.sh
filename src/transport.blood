@@ -1,0 +1,234 @@
+namespace convertsh
+
+fn transport_append(mut out:Vec<u8>,chunk:Vec<u8>) fails { TransportError } {
+    ts_in_need(out.len()+chunk.len() <= 67108864,"Transport output exceeds 64 MiB.")?
+    out.push_bytes(chunk.view_of())
+}
+
+fn transport_aac(a:mp4read.Audio) -> tswrite.Sound fails { TransportError } {
+    for i in 0..a.times_ms.len() {
+        ts_in_need(a.times_ms[i] == (i*1024000+a.rate/2)/a.rate,"Discontinuous AAC timestamps.")?
+    }
+    tswrite.Sound { codec:.Aac,config:a.config.clone(),rate:a.rate,channels:a.channels }
+}
+
+// Shift the presentation clock just far enough to accommodate decoded
+// pictures in flight and the AAC encoder's priming samples.
+fn transport_movie(b:[u8]) -> Vec<u8> fails { mp4read.Error,tswrite.Error,TransportError,std.Malformed } {
+    let m = mp4read.parse(b)?
+    ts_in_need(m.rotation == 0,"Transport output cannot retain a display rotation.")?
+    let rate = rate_for_duration(m.frame_ns)?
+    let slots = display_slots(m,rate)?
+    let shift = 0u64
+    for i in 0..slots.len() {
+        if i > slots[i] { shift = std.num.max(shift,rate.time(i,90000)-rate.time(slots[i],90000)) }
+    }
+    let mp4read.Movie { config,packets,hevc_tag,audio,.. } = move m
+    let sounds:Vec<tswrite.Sound> = []
+    let frames:Vec<Vec<u8>> = []
+    let hz = 1u64
+    let delay = 0u64
+    if move audio is .Some(a) {
+        sounds.push(transport_aac(a)?)
+        hz = a.rate
+        ts_in_need(a.delay_ns <= 3600000000000 && a.wait_ns == 0,"Unsupported audio offset.")?
+        delay = (a.delay_ns*9+50000)/100000
+        shift = std.num.max(shift,delay)
+        frames = move a.packets
+    }
+    let mux = tswrite.Muxer.with(config.view_of(),hevc_tag != "",sounds.view_of())?
+    let out:Vec<u8> = []
+    let j = 0u64
+    for i in 0..packets.len()+1 {
+        let dts = rate.time(i,90000)
+        while j < frames.len() {
+            let pts = shift-delay+(j*1024*90000+hz/2)/hz
+            if i < packets.len() && pts >= dts { break }
+            transport_append(mut out,mux.audio(frames[j].view_of(),pts)?)?
+            j += 1
+        }
+        if i < packets.len() {
+            transport_append(mut out,mux.video(packets[i].view_of(),shift+rate.time(slots[i],90000),dts)?)?
+        }
+    }
+    move out
+}
+
+// Check complete audio frames, including the final one, before extraction.
+// For audio-only TS output the sample count defines the clock exactly.
+fn transport_radio(b:[u8],src:str,write:bool) -> Vec<u8> fails { ac3.Error,tswrite.Error,TransportError } {
+    let at = 0u64
+    let mask = 0u64
+    let count = 0u64
+    let out:Vec<u8> = []
+    let sounds:Vec<tswrite.Sound> = []
+    let mux:Option<tswrite.Muxer> = .None
+    ts_in_need(!b.is_empty(),"Missing audio frames.")?
+    while at < b.len {
+        let (size,samples,sound) = if src == "mp2" {
+            let .Some(h) = mp2dec.read_head(b,at) else { fail TransportError { message:"Invalid MP2 header." } }
+            ts_in_need(h.layer == 2 && h.size >= h.body,"Expected Layer II audio.")?
+            (h.size,h.samples(),tswrite.Sound { codec:.Mpeg,rate:h.rate,channels:h.channels })
+        } else {
+            let h = ac3.read_head(b[at..])?
+            if at == 0 { mask = h.mask }
+            ts_in_need(mask == h.mask,"AC-3 speaker layout changed.")?
+            ts_in_need(h.enhanced == (src == "eac3") && h.program == 0 && !h.dependent,"Expected one independent AC-3 or E-AC-3 stream.")?
+            (h.size,h.samples,tswrite.Sound { codec:if h.enhanced { .Eac3 } else { .Ac3 },rate:h.rate,channels:h.channels })
+        }
+        ts_in_need(size > 0 && size <= b.len-at,"Truncated audio frame.")?
+        if at == 0 {
+            sounds.push(sound.clone())
+            if write { mux = .Some(tswrite.Muxer.sound_only(sounds.view_of())?) }
+        }
+        ts_in_need(sound.rate == sounds[0].rate && sound.channels == sounds[0].channels,"Audio format changed.")?
+        if move mux is .Some(writer) {
+            transport_append(mut out,writer.audio(b[at..at+size],(count*90000+sound.rate/2)/sound.rate)?)?
+            mux = .Some(move writer)
+        } else { mux = .None }
+        at += size
+        count += samples
+    }
+    move out
+}
+
+fn transport_write(b:[u8],src:str) -> Vec<u8> fails { mp4read.Error,tswrite.Error,ac3.Error,TransportError,std.Malformed } {
+    if src == "mp4" || src == "mov" { return transport_movie(b)? }
+    if src != "aac" && src != "m4a" { return transport_radio(b,src,true)? }
+    let a = if src == "aac" { mp4read.read_adts(b)? } else { mp4read.extract_audio(b)? }
+    let mux = tswrite.Muxer.sound_only([transport_aac(a)?])?
+    let out:Vec<u8> = []
+    for i in 0..a.packets.len() {
+        transport_append(mut out,mux.audio(a.packets[i].view_of(),(i*1024*90000+a.rate/2)/a.rate)?)?
+    }
+    move out
+}
+
+// Find a clock that explains every presentation timestamp, including B
+// pictures in decode order. A single interval may round by one 90 kHz tick.
+fn transport_clock(stamps:[u64],first:u64,last:u64) -> (Vec<u64>,u64) fails { TransportError } {
+    ts_in_need(stamps.len >= 2 && stamps.len <= 100000,"MP4 needs 2 to 100000 timed pictures.")?
+    ts_in_span(first,last)?
+    for den in [1u64,1001u64] {
+        for n in 1u64..121u64 {
+            let r = Rate { num:if den == 1 { n } else { n*1000 },den }
+            let end = r.time(stamps.len-1,90000)
+            if last-first > end+1 || end > last-first+1 { continue }
+            let seen = Vec.filled<bool>(stamps.len,false)
+            let times:Vec<u64> = []
+            for stamp in stamps {
+                let dt = stamp-first
+                let slot = (dt*r.num+45000*den)/(90000*den)
+                let ideal = r.time(slot,90000)
+                if slot >= stamps.len || seen[slot] || dt > ideal+1 || ideal > dt+1 { break }
+                seen[slot] = true
+                times.push(r.time(slot,1000))
+            }
+            if times.len() == stamps.len { return (move times,r.time(1,1000000000)) }
+        }
+    }
+    fail TransportError { message:"Expected a constant presentation rate." }
+}
+
+fn transport_mp4(v:TransportTrack,a:TransportTrack) -> Vec<u8> fails { TransportError,mp4read.Error,mp4write.Error } {
+    ts_in_need(v.kind == 27 && (a.kind == 0 || a.kind == 15),"MP4 requires H.264 with optional AAC.")?
+    let stamps:Vec<u64> = []
+    let packets:Vec<Vec<u8>> = []
+    let sps:Vec<u8> = []
+    let pps:Vec<u8> = []
+    let previous:Option<u64> = .None
+    let first = 0u64
+    let last = 0u64
+    for u in v.units {
+        let .Some(raw) = u.pts else { fail TransportError { message:"Missing video timestamp." } }
+        let stamp = ts_in_unwrap(previous,raw)
+        previous = .Some(stamp)
+        if stamps.is_empty() || stamp < first { first = stamp }
+        last = std.num.max(last,stamp)
+        let (data,idr) = ts_in_avcc_unit(u.data.view_of())?
+        ts_in_need(idr || !packets.is_empty(),"Video must begin with a keyframe.")?
+        let marks = ts_in_nals(u.data.view_of())
+        let picture = false
+        for k in 0..marks.len()/2 {
+            let nal = u.data[marks[k*2]..marks[k*2+1]]
+            let kind = nal[0]&31
+            if kind == 1 || kind == 5 { picture = true }
+            if kind == 7 || kind == 8 {
+                ts_in_need(nal.len() <= TS_IN_MAX_SET,"Excessive AVC parameter set.")?
+                let param = std.slice.to_vec(nal)
+                if kind == 7 {
+                    ts_in_need(sps.is_empty() || param == sps,"AVC sequence changed.")?
+                    sps = move param
+                } else {
+                    ts_in_need(pps.is_empty() || param == pps,"AVC picture parameters changed.")?
+                    pps = move param
+                }
+            }
+        }
+        ts_in_need(picture && !sps.is_empty() && !pps.is_empty(),"Missing AVC parameters or picture.")?
+        stamps.push(stamp)
+        packets.push(move data)
+    }
+    let info = ts_in_sps(sps.view_of())?
+    let config = ts_in_config([move sps],[move pps],info)?
+    let (times,ns) = transport_clock(stamps.view_of(),first,last)?
+    let audio:Option<mp4read.Audio> = .None
+    if a.kind == 15 {
+        let .Some(raw) = a.units[0].pts else { fail TransportError { message:"Missing audio timestamp." } }
+        let base = ts_in_unwrap(.Some(first),raw)
+        let sound = mp4read.read_adts(a.join()?.view_of())?
+        // Each PES must consist of whole ADTS frames. Retain the original
+        // sample clock or refuse a gap that an MP4 sample table would hide.
+        let n = 0u64
+        for u in a.units {
+            if u.pts is .Some(t) {
+                let expected = base+(n*1024*90000+sound.rate/2)/sound.rate
+                let actual = ts_in_unwrap(.Some(expected),t)
+                ts_in_need(actual <= expected+1 && expected <= actual+1,"Discontinuous PES audio timestamps.")?
+            }
+            n += mp4read.read_adts(u.data.view_of())?.packets.len()
+        }
+        let delta = std.num.max(base,first)-std.num.min(base,first)
+        ts_in_need(delta < 90000*3600,"Excessive audio offset.")?
+        let offset = (delta*100000+4)/9
+        if base < first { sound.delay_ns = offset } else { sound.wait_ns = offset }
+        audio = .Some(move sound)
+    }
+    mp4write.mux(info.width,info.height,config,packets.view_of(),times.view_of(),ns,audio)?
+}
+
+fn transport_read(b:[u8],dst:str) -> Vec<u8> fails { mp4read.Error,mp4write.Error,TransportError,ac3.Error,tswrite.Error,std.Malformed } {
+    let (v,a) = transport_tracks(b)?
+    if dst == "mp4" { return transport_mp4(v,a)? }
+    if (dst == "h264" && v.kind == 27) || (dst == "hevc" && v.kind == 36) || (dst == "m2v" && v.kind == 2) {
+        let raw = v.join()?
+        if dst == "m2v" { ps_video(raw.view_of(),true)? }
+        else {
+            let picture = false
+            for u in v.units {
+                let marks = ts_in_nals(u.data.view_of())
+                for k in 0..marks.len()/2 {
+                    let start = marks[k*2]
+                    let size = marks[k*2+1]-start
+                    let b0 = u.data[start]
+                    if b0&128 != 0 { continue }
+                    if dst == "h264" && size >= 2 && (b0&31 == 1 || b0&31 == 5) { picture = true }
+                    if dst == "hevc" && size >= 3 && b0 < 64 && u.data[start+1]&7 != 0 { picture = true }
+                }
+            }
+            ts_in_need(picture,"No recognizable Annex B picture.")?
+        }
+        return move raw
+    }
+    if a.kind == 15 && aac_target(dst) {
+        let data = a.join()?
+        let audio = mp4read.read_adts(data.view_of())?
+        if dst == "m4a" { return mp4write.audio_only(audio)? }
+        return move data
+    }
+    ts_in_need((dst == "mp2" && (a.kind == 3 || a.kind == 4)) || (dst == "ac3" && a.kind == 129) ||
+        (dst == "eac3" && a.kind == 135),"No matching elementary stream.")?
+    let data = a.join()?
+    let _ = transport_radio(data.view_of(),dst,false)?
+    move data
+}

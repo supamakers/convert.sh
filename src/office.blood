@@ -140,7 +140,9 @@ fn paragraph(mut out: std.bytes.Bytes, value: str, markdown: bool, level: u64) {
     }
 }
 
-fn body_text(mut p: Part,dst: str,styles: WordStyles,width: u64,height: u64,mut layout: bool,mut out: std.bytes.Bytes) -> u64 fails { xml.Error, std.Malformed } {
+fn body_text(mut p: Part,dst: str,styles: WordStyles,width: u64,height: u64,mut layout: bool,mut out: std.bytes.Bytes) -> u64 fails { xml.Error, std.Malformed,SheetError } {
+    let writing = dst == "docx" || dst == "odt"
+    let flow = FlowTable.new()
     let html = dst == "html"
     let markdown = dst == "md"
     let shape = SlideBox.new()
@@ -161,7 +163,8 @@ fn body_text(mut p: Part,dst: str,styles: WordStyles,width: u64,height: u64,mut 
         }
         if deleted > 0 { continue }
         if t.kind is .EndTag || t.kind is .StartTag || t.kind is .EmptyTag {
-            if html {
+            if writing { flow.tag(t,b,dst,mut out)? }
+            else if html {
                 if p.root == "sld" { shape.tag(t,b,width,height,mut layout,mut out)? }
                 html_table(t,b,mut table.depth,mut pending,mut out)?
             } else { table.tag(t,b,markdown,mut out)? }
@@ -171,7 +174,8 @@ fn body_text(mut p: Part,dst: str,styles: WordStyles,width: u64,height: u64,mut 
             if t.named(b,"p") {
                 let value = line.to_str()?
                 if !value.trim().is_empty() { count += 1 }
-                if html { html_paragraph(mut out,value,if shape.title { 2u64 } else { heading }) }
+                if writing { flow.paragraph(dst,value,heading,mut out)? }
+                else if html { html_paragraph(mut out,value,if shape.title { 2u64 } else { heading }) }
                 else if table.cell { table.text(value,markdown,mut out) }
                 else { paragraph(mut out,value,markdown,heading) }
                 line.clear()
@@ -182,11 +186,14 @@ fn body_text(mut p: Part,dst: str,styles: WordStyles,width: u64,height: u64,mut 
             if t.named(b,"tab") { line.push_byte('\t') }
             let forced = t.named(b,"br") && attr(t,b,"type") == "page"
             let before = t.named(b,"pageBreakBefore") && count > 0 && !has(["0","false","off"],attr(t,b,"val"))
-            if p.root == "document" && table.depth == 0 && (forced || before) {
+            if p.root == "document" && table.depth == 0 && flow.depth == 0 && (forced || before) {
                 let value = line.to_str()?
                 if !value.trim().is_empty() { count += 1 }
                 page += 1
-                if html {
+                if writing {
+                    if !value.is_empty() { flow_paragraph(mut out,dst,value,heading)? }
+                    flow_break(mut out,dst)
+                } else if html {
                     html_paragraph(mut out,value,heading)
                     out.push_str("</section>\n")
                     open_doc_page(mut out,page)
@@ -198,34 +205,42 @@ fn body_text(mut p: Part,dst: str,styles: WordStyles,width: u64,height: u64,mut 
             } else if t.named(b,"br") || t.named(b,"cr") { line.push_byte('\n') }
             if t.named(b,"sym") { line.push_str(word_symbol(attr(t,b,"font"),attr(t,b,"char"))) }
             if t.named(b,"noBreakHyphen") { line.push_str("‑") }
-            if (markdown || html) && t.named(b,"pStyle") { heading = styles.heading(attr(t,b,"val")) }
-            if (markdown || html) && t.named(b,"outlineLvl") { heading = outline_level(attr(t,b,"val")) }
+            if (markdown || html || writing) && t.named(b,"pStyle") { heading = styles.heading(attr(t,b,"val")) }
+            if (markdown || html || writing) && t.named(b,"outlineLvl") { heading = outline_level(attr(t,b,"val")) }
         } else if inside { text_token(t,b,mut line) }
         if out.len() > 67108864 { fail std.Malformed { at: t.start } }
     }
     count
 }
 
-fn office_document(data: [u8], src: str, dst: str) -> Vec<u8> fails { zip.Error, xml.Error, std.Malformed } {
+fn office_document(data: [u8], src: str, dst: str) -> Vec<u8> fails { zip.Error, xml.Error, std.Malformed,SheetError } {
+    if src == "txt" { return text_to_odt(data)? }
+    let writing = dst == "odt" || dst == "docx"
     let book = zip.Archive.from_bytes_with(data,office_limits())?
     let out = std.bytes.Bytes.new()
     let markdown = dst == "md"
     let count = 0u64
-    let styles = word_styles(book,(markdown || dst == "html") && src == "docx")?
+    if writing { start_flow(mut out,dst) }
+    let styles = word_styles(book,(markdown || dst == "html" || writing) && src == "docx")?
     if dst == "html" { return office_html(book,src == "pptx",styles)? }
     let layout = false
     if src == "pptx" {
         let slides = members(book,true)?
         for i in 0..slides.len() {
             let p = part(book,slides[i].path,"sld")?
-            if markdown { out.push_str("## Slide ${i+1}\n\n") } else { out.push_str("Slide ${i+1}\n") }
+            if writing {
+                if i > 0 { flow_break(mut out,dst) }
+                let n = i+1
+                flow_paragraph(mut out,dst,"Slide $n",1)?
+            } else if markdown { out.push_str("## Slide ${i+1}\n\n") } else { out.push_str("Slide ${i+1}\n") }
             count += body_text(mut p,dst,styles,0,0,mut layout,mut out)?
-            if !markdown { out.push_str("\n") }
+            if !markdown && !writing { out.push_str("\n") }
         }
     } else {
         let p = part(book,"word/document.xml","document")?
         count = body_text(mut p,dst,styles,0,0,mut layout,mut out)?
     }
     if count == 0 { return [] }
+    if writing { return finish_flow(mut out,dst)? }
     out.into_vec()
 }

@@ -8,10 +8,10 @@ fn broadcast_stream(src: str,dst: str) -> bool {
 
 /// Keep only complete packets of a single program. Unlike a media player
 /// we refuse truncation, discontinuities and concealed decoding errors.
-struct RadioPcm { rate:u64 = 0, channels:u64 = 0, pcm:std.bytes.Bytes }
+struct RadioPcm { rate:u64 = 0, channels:u64 = 0, mask:u64 = 0, pcm:std.bytes.Bytes }
 
 fn RadioPcm.append(mut audio: RadioPcm,rate:u64,ch:u64,count:u64,samples:[f32]) fails { std.Malformed } {
-    if ch == 0 || ch > 2 || samples.len != count*ch ||
+    if ch == 0 || ch > 6 || samples.len != count*ch ||
         (audio.rate != 0 && (audio.rate != rate || audio.channels != ch)) ||
         audio.pcm.len()+samples.len*2 > 67108864 { fail std.Malformed { at:audio.pcm.len() } }
     audio.rate = rate
@@ -22,7 +22,7 @@ fn RadioPcm.append(mut audio: RadioPcm,rate:u64,ch:u64,count:u64,samples:[f32]) 
     }
 }
 
-fn broadcast_decode(data:[u8],src:str) -> RadioPcm fails { std.Malformed,ac3.Error } {
+fn broadcast_decode(data:[u8],src:str,dst:str) -> RadioPcm fails { std.Malformed,ac3.Error } {
     let pcm = RadioPcm { pcm:std.bytes.Bytes.new() }
     let at = 0u64
     if src == "ac3" || src == "eac3" {
@@ -30,7 +30,12 @@ fn broadcast_decode(data:[u8],src:str) -> RadioPcm fails { std.Malformed,ac3.Err
         while at < data.len {
             let h = ac3.read_head(data[at..])?
             if h.size < 7 || h.size > data.len-at || h.enhanced != (src == "eac3") ||
-                h.channels > 2 || h.program != 0 || h.dependent { fail std.Malformed { at } }
+                h.channels > 6 || (h.channels > 2 && dst != "wav") || h.program != 0 || h.dependent ||
+                (pcm.rate != 0 && pcm.mask != h.mask) { fail std.Malformed { at } }
+            // The decoder interleaves samples in ascending WAVE mask order.
+            // A constant channel count alone does not distinguish 2.1 from 3.0.
+            let _ = wave_frame_bytes(h.rate.to_u32(),h.channels.to_u16(),16,h.mask.to_u32())?
+            pcm.mask = h.mask
             let samples = decoder.decode(data[at..at+h.size])?
             pcm.append(h.rate,h.channels,h.samples,samples.view_of())?
             at += h.size
@@ -61,12 +66,12 @@ struct RadioEncoder {
     tail:u64
 }
 
-fn RadioEncoder.new(rate:u64,ch:u64,dst:str) -> RadioEncoder fails { ac3enc.Error,mp2enc.Error } {
+fn RadioEncoder.new(rate:u64,ch:u64,dst:str,mask:u64) -> RadioEncoder fails { ac3enc.Error,mp2enc.Error } {
     if dst == "mp2" {
         let enc = mp2enc.Encoder.new(mp2enc.Settings { rate,channels:ch,bitrate:0 })?
         return RadioEncoder { layer:[move enc],block:mp2enc.FRAME*ch,tail:mp2enc.DELAY*ch }
     }
-    let enc = ac3enc.Encoder.new(ac3enc.Settings { rate,channels:ch,mask:0,bitrate:0,dialnorm:31 })?
+    let enc = ac3enc.Encoder.new(ac3enc.Settings { rate,channels:ch,mask,bitrate:0,dialnorm:31 })?
     RadioEncoder { dolby:[move enc],block:ac3enc.FRAME*ch,tail:ac3enc.DELAY*ch }
 }
 
@@ -82,7 +87,7 @@ fn RadioEncoder.packet(mut encoder:RadioEncoder,pcm:[u8]) -> Vec<u8> fails { ac3
 
 fn broadcast_from_pcm(input:std.os.Fd,output:std.os.Fd,s:Pcm,big:bool,dst:str)
     needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,ac3enc.Error,mp2enc.Error } {
-    let encoder = RadioEncoder.new(s.hz.to_u64(),s.channels.to_u64(),dst)?
+    let encoder = RadioEncoder.new(s.hz.to_u64(),s.channels.to_u64(),dst,s.mask.to_u64())?
     let step = s.bits.to_u64()/8
     let raw = std.bytes.Bytes.new()
     let pcm = std.bytes.Bytes.new()
@@ -114,11 +119,19 @@ fn broadcast_audio(b:[u8],src:str,dst:str) -> Vec<u8>
         let pcm = std.bytes.Bytes.new()
         pcm.push_bytes(audio.pcm.view_of())
         RadioPcm { rate:audio.rate.to_u64(),channels:audio.channels.to_u64(),pcm:move pcm }
-    } else { broadcast_decode(b,src)? }
+    } else { broadcast_decode(b,src,dst)? }
     let data = track.pcm.view_of()
     if data.len == 0 || data.len > 67108864 { fail std.Malformed { at:0 } }
+    if track.channels > 2 {
+        if dst != "wav" || track.mask == 0 { fail std.Malformed { at:0 } }
+        let span = Pcm { hz:track.rate.to_u32(),channels:track.channels.to_u16(),bits:16,
+            start:0,size:data.len,mask:track.mask.to_u32() }
+        let out = pcm_header(span,"wav")?
+        out.push_bytes(data)
+        return out.into_vec()
+    }
     if broadcast_output(dst) {
-        let encoder = RadioEncoder.new(track.rate,track.channels,dst)?
+        let encoder = RadioEncoder.new(track.rate,track.channels,dst,track.mask)?
         let out = std.bytes.Bytes.new()
         let at = 0u64
         while at < data.len+encoder.tail*2 {

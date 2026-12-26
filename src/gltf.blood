@@ -1,0 +1,193 @@
+namespace convertsh
+
+/// Repack a self-contained glTF 2.0 scene. Preserve the source scene graph,
+/// animation and materials. Only buffer and image placement is rewritten.
+struct SceneData {
+    binary: std.bytes.Bytes
+    views: std.bytes.Bytes
+    images: std.bytes.Bytes
+    starts: Vec<u64> = []
+    lengths: Vec<u64> = []
+    slices: Vec<SceneSlice> = []
+    pictures: Vec<SceneImage> = []
+    sources: Vec<u64> = []
+}
+
+@derive(Copy)
+struct SceneSlice { start:u64, size:u64 }
+struct SceneImage { mime:str, slice:SceneSlice }
+
+fn SceneData.append(mut s:SceneData,data:[u8]) -> SceneSlice fails { std.Malformed } {
+    while s.binary.len()%4 != 0 { s.binary.push_byte(0) }
+    let start = s.binary.len()
+    if data.len == 0 || start+data.len > 67108864 { fail std.Malformed { at:start } }
+    s.binary.push_bytes(data)
+    SceneSlice { start,size:data.len }
+}
+
+/// Copy unmodified members followed by a comma. Writers supply the final
+/// required member. Reject ambiguous duplicate keys in rewritten objects.
+fn scene_members(o:std.json.DocNode,omit:Vec<str>,mut out:std.bytes.Bytes) fails { std.Malformed } {
+    if !o.is_object() { fail std.Malformed { at:0 } }
+    let keys:Set<str> = Set.new()
+    let it = o.fields()
+    while it.next(o) is .Some(f) {
+        let key = f.key_str()
+        if !keys.insert(key.clone()) { fail std.Malformed { at:0 } }
+        if has(omit,key) { continue }
+        out.push_str(std.json.encode(key))
+        out.push_byte(':')
+        f.value.encode_into(mut out)
+        out.push_byte(',')
+    }
+}
+
+fn scene_uri(value:str,mime:str) -> Vec<u8> fails { std.Malformed } {
+    let prefix = "data:$mime;base64,"
+    if !value.starts_with(prefix) { fail std.Malformed { at:0 } }
+    std.enc.base64_decode_vec(value[prefix.len()..value.len()],.Standard)?
+}
+
+fn SceneData.buffers(mut s:SceneData,root:std.json.DocNode,bin:[u8]) fails { std.Malformed } {
+    let buffers = glb_get(root,"buffers")?
+    if !buffers.is_array() || buffers.len() == 0 || buffers.len() > 256 { fail std.Malformed { at:0 } }
+    let it = buffers.elems()
+    while it.next(buffers) is .Some(entry) {
+        let size = glb_index(glb_get(entry,"byteLength")?)?
+        if size == 0 || size > 67108864 { fail std.Malformed { at:size } }
+        if buffers.len() > 1 && (entry.get("extensions").is_some() || entry.get("extras").is_some()) {
+            fail std.Malformed { at:0 }
+        }
+        let part = if bin.len > 0 && s.starts.is_empty() {
+            if entry.get("uri").is_some() || size > bin.len || bin.len-size > 3 { fail std.Malformed { at:0 } }
+            s.append(bin[..size])?
+        } else {
+            let uri = glb_get(entry,"uri")?.as_str() ?? fail std.Malformed { at:0 }
+            let mime = if uri.starts_with("data:application/gltf-buffer;") { "application/gltf-buffer" }
+                else { "application/octet-stream" }
+            let data = scene_uri(uri,mime)?
+            if data.len() != size { fail std.Malformed { at:size } }
+            s.append(data.view_of())?
+        }
+        s.starts.push(part.start)
+        s.lengths.push(size)
+    }
+    let views = glb_get(root,"bufferViews")?
+    if !views.is_array() || views.len() == 0 || views.len() > 65536 { fail std.Malformed { at:0 } }
+    let vt = views.elems()
+    while vt.next(views) is .Some(v) {
+        let i = glb_index(glb_get(v,"buffer")?)?
+        let offset = glb_uint(v,"byteOffset",0)?
+        let size = glb_index(glb_get(v,"byteLength")?)?
+        if i >= s.starts.len() || size == 0 || offset+size > s.lengths[i] { fail std.Malformed { at:i } }
+        if v.get("extensions") is .Some(ext) {
+            if ext.get("EXT_meshopt_compression").is_some() || ext.get("KHR_meshopt_compression").is_some() {
+                fail std.Malformed { at:i }
+            }
+        }
+        let start = s.starts[i]+offset
+        if !s.slices.is_empty() { s.views.push_byte(',') }
+        s.views.push_byte('{')
+        scene_members(v,["buffer","byteOffset"],mut s.views)?
+        s.views.push_str("\"buffer\":0,\"byteOffset\":$start}")
+        s.slices.push(SceneSlice { start,size })
+    }
+}
+
+fn SceneData.textures(mut s:SceneData,root:std.json.DocNode) fails { std.Malformed } {
+    if root.get("images") is .Some(images) {
+        if !images.is_array() || images.len() == 0 || images.len() > 512 { fail std.Malformed { at:0 } }
+        let it = images.elems()
+        let total = 0u64
+        while it.next(images) is .Some(img) {
+            let index = s.slices.len()
+            let mime = ""
+            if img.get("uri") is .Some(value) {
+                if img.get("bufferView").is_some() { fail std.Malformed { at:index } }
+                let uri = value.as_str() ?? fail std.Malformed { at:index }
+                mime = if uri.starts_with("data:image/png;") { "image/png" } else { "image/jpeg" }
+                let pixels = scene_uri(uri,mime)?
+                let slice = s.append(pixels.view_of())?
+                s.views.push_str(",{\"buffer\":0,\"byteOffset\":${slice.start},\"byteLength\":${slice.size}}")
+                s.slices.push(slice)
+            } else {
+                index = glb_index(glb_get(img,"bufferView")?)?
+                if index >= glb_get(root,"bufferViews")?.len() { fail std.Malformed { at:index } }
+                mime = glb_get(img,"mimeType")?.as_str() ?? fail std.Malformed { at:index }
+            }
+            if img.get("mimeType") is .Some(m) {
+                if (m.as_str() ?? "") != mime { fail std.Malformed { at:index } }
+            }
+            let slice = s.slices[index]
+            total += slice.size
+            if total > 67108864 { fail std.Malformed { at:total } }
+            let data = s.binary.view_of()[slice.start..slice.start+slice.size]
+            let png = data.len >= 33 && std.bytes.eq(data[..8],b"\x89PNG\r\n\x1a\n") && std.bytes.eq(data[12..16],"IHDR")
+            let jpeg = data.len >= 4 && std.bytes.eq(data[..3],b"\xff\xd8\xff")
+            if !((mime == "image/png" && png) || (mime == "image/jpeg" && jpeg)) { fail std.Malformed { at:index } }
+            if !s.pictures.is_empty() { s.images.push_byte(',') }
+            s.images.push_byte('{')
+            scene_members(img,["uri","bufferView","mimeType"],mut s.images)?
+            s.images.push_str("\"mimeType\":\"$mime\",\"bufferView\":$index}")
+            s.pictures.push(SceneImage { mime:move mime,slice })
+        }
+    }
+    if root.get("textures") is .Some(textures) {
+        if !textures.is_array() || textures.len() > 4096 { fail std.Malformed { at:0 } }
+        let it = textures.elems()
+        while it.next(textures) is .Some(tx) {
+            let id = glb_index(glb_get(tx,"source")?)?
+            if id >= s.pictures.len() { fail std.Malformed { at:id } }
+            s.sources.push(id)
+            if tx.get("sampler") is .Some(index) {
+                let samplers = glb_get(root,"samplers")?
+                let _ = glb_item(samplers,glb_index(index)?)?
+            }
+        }
+    }
+}
+
+fn SceneData.json(s:SceneData,root:std.json.DocNode,embed:bool) -> std.bytes.Bytes fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    scene_members(root,["buffers","bufferViews","images"],mut out)?
+    if !s.pictures.is_empty() {
+        out.push_str("\"images\":[")
+        out.push_bytes(s.images.view_of())
+        out.push_str("],")
+    }
+    out.push_str("\"bufferViews\":[")
+    out.push_bytes(s.views.view_of())
+    out.push_str("],\"buffers\":[{")
+    if s.starts.len() == 1 {
+        let buffers = glb_get(root,"buffers")?
+        scene_members(glb_item(buffers,0)?,["byteLength","uri"],mut out)?
+    }
+    if embed {
+        out.push_str("\"uri\":\"data:application/octet-stream;base64,")
+        out.push_str(std.enc.base64_str(s.binary.view_of(),.Standard))
+        out.push_str("\",")
+    }
+    out.push_str("\"byteLength\":${s.binary.len()}}]}")
+    if out.len() > 67108864 { fail std.Malformed { at:0 } }
+    move out
+}
+
+fn SceneData.glb(s:SceneData,root:std.json.DocNode) -> Vec<u8> fails { std.Malformed } {
+    let json = s.json(root,false)?
+    while json.len()%4 != 0 { json.push_byte(32) }
+    let n = (s.binary.len()+3)/4*4
+    let size = 28+json.len()+n
+    if size > 67108864 { fail std.Malformed { at:size } }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(b"glTF\x02\x00\x00\x00")
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_str("JSON")
+    out.push_bytes(json.view_of())
+    out.push_u32_le(n.to_u32())
+    out.push_bytes(b"BIN\x00")
+    out.push_bytes(s.binary.view_of())
+    while out.len() < size { out.push_byte(0) }
+    out.into_vec()
+}

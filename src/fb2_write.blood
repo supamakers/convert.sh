@@ -4,7 +4,7 @@ namespace convertsh
 /// Unknown metadata stays explicit. The date field has no inferred value.
 fn fb2_header(mut out: std.bytes.Bytes,src: [u8],assets: BookAssets) fails { std.Malformed,SheetError } {
     let id = std.enc.hex_str(std.crypto.sha256(src))
-    out.push_str("<FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\"><description><title-info><genre>unrecognised</genre><author><nickname>")
+    out.push_str("<FictionBook xmlns:l=\"http://www.w3.org/1999/xlink\" xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\"><description><title-info><genre>unrecognised</genre><author><nickname>")
     literal(mut out,if assets.creator.is_empty() { "Unknown" } else { assets.creator },false)?
     out.push_str("</nickname></author><book-title>")
     literal(mut out,if assets.title.is_empty() { "Converted book" } else { assets.title },false)?
@@ -34,4 +34,17 @@ fn write_text_fb2(b: [u8]) -> Vec<u8> fails { std.Malformed,SheetError } {
     }
     out.push_str("</section></body></FictionBook>")
     out.into_vec()
+}
+
+fn fb2_footer(mut out: std.bytes.Bytes,assets: BookAssets) fails { std.Malformed,SheetError } {
+    out.push_str("</body>")
+    for i in 0..assets.references.len() {
+        let n = i+1
+        let .Some(data) = assets.encoded.lookup(assets.references[i]) else { fail std.Malformed { at:i } }
+        if out.len()+data.len()+128 > 8388608 { fail SheetError.Limit }
+        out.push_str("<binary id=\"art$n\" content-type=\"image/png\">")
+        out.push_str(data)
+        out.push_str("</binary>")
+    }
+    out.push_str("</FictionBook>")
 }

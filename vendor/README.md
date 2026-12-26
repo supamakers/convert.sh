@@ -33,4 +33,6 @@ The build also fetches the pinned AVC encoder and decoder, AAC, Layer II and Lay
 
 The incremental FLAC signature verifier in `src/flac_checksum.blood` comes from `flac/md5.blood` in the locked Blood package. Only the namespace, header comment and visibility were adapted. See the [Blood license](../notices/Blood-MIT.txt).
 
+Alpha.17 adds the production sources of `mpeg2enc` and `tswrite` from the same pinned Bloodmpeg revision. The local manifests select the locked JPEG and MPEG-2 dependencies, enable scheduling for MPEG-2 and use our existing MP4 reader. The transport table, PES and H.264 readers in `src/transport_read.blood` adapt sections of upstream `app/tsin.blood`. Local code checks complete packets, a stable program map, continuity and constant presentation timing. See the Bloodmpeg MIT notice in `notices/`.
+
 For updates, review upstream changes against the pinned revision, retain the local restrictions and run the full interoperability and streaming tests.

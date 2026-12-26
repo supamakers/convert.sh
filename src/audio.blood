@@ -2,13 +2,27 @@ namespace convertsh
 
 /// Validated span of signed, interleaved PCM in an input file.
 @derive(Copy)
-struct Pcm { hz: u32, channels: u16, bits: u16, start: u64, size: u64 }
+struct Pcm { hz: u32, channels: u16, bits: u16, start: u64, size: u64, mask: u32 = 0 }
 
 fn frame_bytes(hz: u32, channels: u16, bits: u16) -> u16 fails { std.Malformed } {
     if hz == 0 || hz > 384000 || channels < 1 || channels > 2 || (bits != 16 && bits != 24) {
         fail std.Malformed { at: 0 }
     }
     channels * (bits / 8)
+}
+
+/// Multichannel input must identify every speaker. The AC-3 encoder checks
+/// the exact combination against its supported speaker assignments.
+fn wave_frame_bytes(hz:u32,channels:u16,bits:u16,mask:u32) -> u16 fails { std.Malformed } {
+    if channels <= 2 {
+        if mask != 0 && mask != (if channels == 1 { 4u32 } else { 3u32 }) { fail std.Malformed { at:0 } }
+        return frame_bytes(hz,channels,bits)?
+    }
+    if channels > 6 || mask == 0 { fail std.Malformed { at:0 } }
+    let count = 0u16
+    for i in 0u32..32 { count += ((mask >> i)&1).to_u16() }
+    if count != channels { fail std.Malformed { at:0 } }
+    frame_bytes(hz,1,bits)?*channels
 }
 
 fn swap_pcm(data: [u8], bits: u16, mut out: std.bytes.Bytes) {
@@ -54,6 +68,7 @@ fn read_chunks(fd: std.os.Fd, length: u64, aiff: bool) -> Pcm
     let channels = 0u16
     let bits = 0u16
     let hz = 0u32
+    let mask = 0u32
     let start = 0u64
     let size = 0u64
     let frames = 0u64
@@ -86,14 +101,13 @@ fn read_chunks(fd: std.os.Fd, length: u64, aiff: bool) -> Pcm
             channels = std.bytes.load_u16_le(fields,2)
             hz = std.bytes.load_u32_le(fields,4)
             bits = std.bytes.load_u16_le(fields,14)
-            let step = frame_bytes(hz,channels,bits)?
             if codec == 65534 {
                 let guid: Vec<u8> = [1u8,0,0,0,0,0,16,0,128,0,0,170,0,56,155,113]
                 if n < 40 || std.bytes.load_u16_le(fields,16) != 22 || std.bytes.load_u16_le(fields,18) != bits ||
                     !std.bytes.eq(fields[24..40],guid.view_of()) { fail std.Malformed { at } }
-                let mask = std.bytes.load_u32_le(fields,20)
-                if mask != 0 && mask != (if channels == 1 { 4u32 } else { 3u32 }) { fail std.Malformed { at } }
-            } else if codec != 1 { fail std.Malformed { at } }
+                mask = std.bytes.load_u32_le(fields,20)
+            } else if codec != 1 || channels > 2 { fail std.Malformed { at } }
+            let step = wave_frame_bytes(hz,channels,bits,mask)?
             if std.bytes.load_u16_le(fields,12) != step || std.bytes.load_u32_le(fields,8) != hz*step.to_u32() {
                 fail std.Malformed { at }
             }
@@ -113,7 +127,10 @@ fn read_chunks(fd: std.os.Fd, length: u64, aiff: bool) -> Pcm
     if at != length || start == 0 || (aiff && frames*frame_bytes(hz,channels,bits)?.to_u64() != size) {
         fail std.Malformed { at }
     }
-    pcm_span(hz,channels,bits,start,size)?
+    if size == 0 || size%wave_frame_bytes(hz,channels,bits,mask)?.to_u64() != 0 {
+        fail std.Malformed { at:start }
+    }
+    Pcm { hz,channels,bits,start,size,mask }
 }
 
 fn read_pcm(fd: std.os.Fd, length: u64, src: str) -> Pcm
@@ -133,21 +150,29 @@ fn read_pcm(fd: std.os.Fd, length: u64, src: str) -> Pcm
 }
 
 fn pcm_header(s: Pcm, dst: str) -> std.bytes.Bytes fails { std.Malformed } {
-    let step = frame_bytes(s.hz,s.channels,s.bits)?
+    let ext = dst == "wav" && s.channels > 2
+    let step = if ext { wave_frame_bytes(s.hz,s.channels,s.bits,s.mask)? } else { frame_bytes(s.hz,s.channels,s.bits)? }
     let n = s.size.to_u32()
     let pad = n%2
     let out = std.bytes.Bytes.new()
     if dst == "wav" {
         out.push_str("RIFF")
-        out.push_u32_le(36+n+pad)
+        let fmt = if ext { 40u32 } else { 16u32 }
+        out.push_u32_le(20+fmt+n+pad)
         out.push_str("WAVEfmt ")
-        out.push_u32_le(16)
-        out.push_u16_le(1)
+        out.push_u32_le(fmt)
+        out.push_u16_le(if ext { 65534 } else { 1 })
         out.push_u16_le(s.channels)
         out.push_u32_le(s.hz)
         out.push_u32_le(s.hz*step.to_u32())
         out.push_u16_le(step)
         out.push_u16_le(s.bits)
+        if ext {
+            out.push_u16_le(22)
+            out.push_u16_le(s.bits)
+            out.push_u32_le(s.mask)
+            out.push_bytes(b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71")
+        }
         out.push_str("data")
         out.push_u32_le(n)
     } else if dst == "aiff" {

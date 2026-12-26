@@ -3,6 +3,8 @@ namespace convertsh
 struct BookAssets {
     declared: Set<str>
     encoded: Map<str,str>
+    numbers: Map<str,u64>
+    references: Vec<str>
     title: str = ""
     creator: str = ""
     language: str = ""
@@ -10,7 +12,7 @@ struct BookAssets {
     bytes: u64 = 0
 }
 
-fn BookAssets.new() -> BookAssets { BookAssets { declared:Set.new(),encoded:Map.new() } }
+fn BookAssets.new() -> BookAssets { BookAssets { declared:Set.new(),encoded:Map.new(),numbers:Map.new(),references:[] } }
 
 /// Resolve only relative ZIP paths, including the common Text/../Images/
 /// layout. The result still needs to be listed in the OPF image manifest.
@@ -89,15 +91,55 @@ fn BookAssets.render(assets: BookAssets,key: str,alt: str,mut out: std.bytes.Byt
 
 /// FB2 stores binary elements after the body. Read only top-level raster
 /// attachments, never opening a path or resolving an external href.
-fn fb2_images(data: [u8],mut assets: BookAssets) fails { xml.Error,std.Malformed,SheetError } {
+fn fb2_resources(data: [u8],mut assets: BookAssets) fails { xml.Error,std.Malformed,SheetError } {
     let scan = xml.Scanner.new()
     scan.try_push(data)?
     scan.finish()
     let p = Part { scan:move scan,stack:[],root:"FictionBook",started:false }
     let key = ""
     let packed = std.bytes.Bytes.new()
+    let description = false
+    let info = false
+    let author = false
+    let field = ""
+    let value = std.bytes.Bytes.new()
     while p.read()? is .Some(t) {
         let b = p.scan.buffer()
+        // Read primary title-info only, excluding document and source metadata.
+        let depth = p.stack.len()
+        if t.kind is .StartTag {
+            if depth == 2 { description = t.named(b,"description") }
+            if description && depth == 3 { info = t.named(b,"title-info") }
+            if info && depth == 4 { author = t.named(b,"author") && assets.creator.is_empty() }
+            if (info && depth == 4 && (t.named(b,"book-title") || t.named(b,"lang"))) ||
+                (author && depth == 5 && (t.named(b,"first-name") || t.named(b,"middle-name") ||
+                    t.named(b,"last-name") || t.named(b,"nickname"))) {
+                field = std.text.from_utf8_slice(t.local(b))?
+                value.clear()
+            }
+        }
+        if !field.is_empty() {
+            if (t.kind is .Text || t.kind is .Cdata) && value.len() <= 4096 { text_token(t,b,mut value) }
+            if t.kind is .EndTag && ((author && depth == 4) || depth == 3) {
+                if value.len() <= 4096 {
+                    let text = value.to_str()?.trim()
+                    if field == "book-title" { assets.title = text.clone() }
+                    else if field == "lang" { assets.language = text.clone() }
+                    else if !text.is_empty() && assets.creator.len()+text.len()+1 <= 4096 &&
+                        (field != "nickname" || assets.creator.is_empty()) {
+                        if !assets.creator.is_empty() { assets.creator.push(" ") }
+                        assets.creator.push(text)
+                    }
+                }
+                field = ""
+            }
+        }
+        if t.kind is .EndTag {
+            if depth == 3 { author = false }
+            if depth == 2 { info = false }
+            if depth == 1 { description = false }
+        }
+        if description { continue }
         if key.is_empty() {
             if t.kind is .StartTag && p.stack.len() == 2 && t.named(b,"binary") &&
                 has(["image/png","image/jpeg","image/gif","image/webp"],attr(t,b,"content-type")) {
@@ -118,4 +160,27 @@ fn fb2_images(data: [u8],mut assets: BookAssets) fails { xml.Error,std.Malformed
             key = ""
         } else { fail std.Malformed { at:t.start } }
     }
+}
+
+/// Keep a single generated filename per referenced source asset. Never
+/// use an FB2 binary ID as a ZIP path or an OPF href as an XML ID.
+fn BookAssets.reference(mut assets: BookAssets,key: str) -> u64 {
+    if assets.numbers.lookup(key) is .Some(n) { return n }
+    let .Some(data) = assets.encoded.lookup(key) else { return 0 }
+    if data.is_empty() { return 0 }
+    assets.references.push(key.clone())
+    let n = assets.references.len()
+    assets.numbers.insert(key.clone(),n)
+    n
+}
+
+fn BookAssets.load(mut assets: BookAssets,book: zip.Archive,document: str,src: str) -> str
+    fails { zip.Error,SheetError } {
+    let key = asset_path(document,src)
+    if !assets.declared.contains(key) || !book.find(key).is_some() { return "" }
+    if !assets.encoded.contains(key) {
+        let bytes = book.bytes(key,office_limits())?
+        assets.embed(key,bytes.view_of())?
+    }
+    move key
 }

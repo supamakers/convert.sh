@@ -13,11 +13,16 @@ fn report(status: str, engine: str, output: str, bytes: u64, note: str, code: u8
 
 
 fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str, frame: u64) -> Vec<u8> needs { std.tasks.Tasks }
-    fails { mpeg2.Error, ac3.Error, ac3enc.Error, mp2enc.Error, hevcinfo.Error, av1dec.Error, webm.Error, opus.Error, hevcdec.Error, hevcwrite.Error, vp8dec.Error, vp9dec.Error, svg.Error, tar.Error, xz.Error, avcenc.Error, mp3file.Error, mp4read.Error, mp4write.Error, aacenc.Error, ffv1.Error, SelectionError, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
+    fails { tswrite.Error, TransportError, mpeg2enc.Error, mpeg2.Error, ac3.Error, ac3enc.Error, mp2enc.Error, hevcinfo.Error, av1dec.Error, webm.Error, opus.Error, hevcdec.Error, hevcwrite.Error, vp8dec.Error, vp9dec.Error, svg.Error, tar.Error, xz.Error, avcenc.Error, mp3file.Error, mp4read.Error, mp4write.Error, aacenc.Error, ffv1.Error, SelectionError, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
         std.compress.gzip.Error, std.compress.deflate.Error, std.compress.zstd.Error, toml.Error } {
     let b = file.view_of()
     match engine {
         "blood.broadcast" => broadcast_audio(b,src,dst)?,
+        "blood.program" => program_stream(b,dst)?,
+        "blood.transport" => if src == "ts" { transport_read(b,dst)? } else { transport_write(b,src)? },
+        "blood.scene" => scene_convert(b,src,dst)?,
+        "blood.motion" => if dst == "m1v" || dst == "m2v" { mpeg_encode(animation_y4m(b,src,dst == "m1v")?.view_of(),dst == "m1v")? } else { animation_video(b,src,dst)? },
+        "blood.mpegenc" => mpeg_encode(b,dst == "m1v")?,
         "blood.mpegvideo" => mpeg_planes(b,src)?,
         "blood.frames" => video_frames(b,src,dst,frame)?,
         "blood.objects" => object_table(file,src,dst)?,
@@ -36,7 +41,7 @@ fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str, frame: u64) -
         "blood.hevc" => if dst == "hevc" { hevc_encode(b)? } else { hevc_decode(b)? },
         "blood.opusenc" => flac_opus(b)?,
         "blood.opus" => opus_audio(b,src,dst)?,
-        "blood.archive" => archive(b,src,dst)?,
+        "blood.archive" => if dst == "xlsx" || dst == "ods" { archive_sheet(b,src,dst)? } else { archive(b,src,dst)? },
         "blood.avc" => y4m_mp4(b,.None)?,
         "blood.mpeg" => mpeg_audio(b,src,dst)?,
         "blood.docx" => write_docx(file)?,
@@ -100,7 +105,7 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
     let streaming = engine == "blood.mov" || engine == "blood.matroska" || (engine == "blood.avc" && dst == "y4m") ||
         has(["blood.annex","blood.audio","blood.remux","blood.ffv1"],engine) ||
         broadcast_stream(src,dst) || streaming_mp3(src,dst) || streams_aac(src,dst) || streams_aac_encode(src,dst)
-    let media = has(["blood.mpegvideo","blood.broadcast","blood.av1","blood.vp9","blood.webmp4","blood.webcopy","blood.webm","blood.opus",
+    let media = has(["blood.motion","blood.program","blood.transport","blood.mpegenc","blood.mpegvideo","blood.broadcast","blood.av1","blood.vp9","blood.webmp4","blood.webcopy","blood.webm","blood.opus",
         "blood.opusenc","blood.hevcmp4","blood.hevc","blood.matroska","blood.mov","blood.archive","blood.avc","blood.mpeg",
         "blood.image","blood.pdf","blood.frames","blood.mp3opus","blood.aacopus"],engine)
     let indexed = engine == "blood.frames" && file_frames(src)
@@ -138,6 +143,9 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
         }
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind,path),
+        tswrite.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        TransportError { message } => return report("invalid_or_unsupported_input",engine,output,0,message,5)?,
+        mpeg2enc.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         mpeg2.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         hevcinfo.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         av1dec.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
@@ -162,6 +170,9 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
         SheetError.Uncached => return report("uncached_formula",engine,output,0,"A formula lacks a cached result. Recalculate and save the workbook before exporting.",5)?,
         SheetError.Limit => return report("office_limit",engine,output,0,"Document exceeds the size or cell limits of this build.",5)?,
         _ => return report("invalid_or_unsupported_input", engine, output, 0, note, 5)?,
+    }
+    if engine == "blood.transport" && result.len() > 67108864 {
+        return report("too_large",engine,output,0,"Transport output exceeds 64 MiB.",3)?
     }
     if (engine == "blood.pdf" || engine == "blood.office" || engine == "blood.epub" || engine == "blood.fb2") && result.is_empty() {
         return report("no_usable_text", engine, output, 0, note, 6)?

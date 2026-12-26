@@ -63,8 +63,14 @@ fn glb_mesh(root: std.json.DocNode,b: [u8],id: u64,world: GlbTransform,mut m: Su
         let normals = glb_extra(root,b,attrs,"NORMAL",position.count)?
         let uv = glb_extra(root,b,attrs,"TEXCOORD_0",position.count)?
         let tint = glb_tint(root,prim)?
-        let shaded = tint.is_some() || colors.is_some() || !m.colors.is_empty()
-        let factor = tint ?? mesh_white()
+        if m.pack {
+            let material = if prim.get("material") is .Some(mat_id) { glb_index(mat_id)?+1 } else { 0u64 }
+            m.groups.push(MeshGroup { face:m.faces.len(), material, mapped:uv.is_some() })
+        }
+        // ZIP export writes the factor into MTL. Applying it to vertex colors
+        // as well would tint each textured material twice.
+        let shaded = (!m.pack && tint.is_some()) || colors.is_some() || !m.colors.is_empty()
+        let factor = if m.pack { mesh_white() } else { tint ?? mesh_white() }
         for i in 0..position.count {
             if shaded {
                 let color = factor
@@ -85,7 +91,7 @@ fn glb_mesh(root: std.json.DocNode,b: [u8],id: u64,world: GlbTransform,mut m: Su
                 if m.uv.len() == base+i {
                     m.uv.push(MeshPoint { x:tex.component(b,i,0)?,y:1.0-tex.component(b,i,1)?,z:0.0 })
                 }
-            }
+            } else if m.pack { m.uv.push(mesh_zero()) }
             m.points.push(world.point(position.vec3(b,i)?)?)
         }
         glb_faces(prim,root,b,base,position.count,world.det() < 0.0,mut m)?
@@ -160,7 +166,7 @@ fn glb_scene(root: std.json.DocNode,b: [u8],mut m: SurfaceMesh) fails { std.Malf
     if implicit && visits.len() != nodes.len() { fail std.Malformed { at:0 } }
 }
 
-fn read_glb(data: [u8],mut m: SurfaceMesh) fails { std.Malformed } {
+fn glb_chunks(data: [u8]) -> u64 fails { std.Malformed } {
     if data.len < 32 || !std.bytes.eq(data[..8],b"glTF\x02\x00\x00\x00") ||
         std.bytes.load_u32_le(data,8).to_u64() != data.len || !std.bytes.eq(data[16..20],"JSON") {
         fail std.Malformed { at:0 }
@@ -171,6 +177,12 @@ fn read_glb(data: [u8],mut m: SurfaceMesh) fails { std.Malformed } {
     }
     let size = std.bytes.load_u32_le(data,end).to_u64()
     if size%4 != 0 || end+8+size != data.len { fail std.Malformed { at:end } }
+    end
+}
+
+fn read_glb(data: [u8],mut m: SurfaceMesh) fails { std.Malformed } {
+    let end = glb_chunks(data)?
+    let size = data.len-end-8
     let doc = std.json.Doc.parse_bytes_with(data[20..end],std.json.ParseOptions { surrogates:.Reject }) ?? fail std.Malformed { at:20 }
     let root = doc.root()
     let asset = glb_get(root,"asset")?

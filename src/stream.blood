@@ -87,6 +87,7 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
         else if src == "flac" { stream_decode(input,output,stat.len,dst)? }
         else {
             let s = read_pcm(input,stat.len,src)?
+            if s.channels > 2 && (src != "wav" || dst != "ac3") { fail std.Malformed { at:s.start } }
             if broadcast_output(dst) { broadcast_from_pcm(input,output,s,src != "wav",dst)? }
             else if dst == "opus" {
                 let data = std.sys.Fs.read_exact_at(input,s.start,s.size)?

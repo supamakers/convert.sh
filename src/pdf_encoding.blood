@@ -14,7 +14,7 @@ fn pdf_entries(doc: pdf.Doc,id: pdf.ObjId,mut budget: u64) -> (u64,u64) fails { 
 
 /// The extractor exposes byte runs without font identifiers. Only transcode
 /// when all declared fonts agree, including any inherited page resources.
-/// Custom differences require one font and a named single-byte base encoding.
+/// Request per-operator decoding if fonts have different character mappings.
 fn pdf_encoding(data: [u8],mut doc: pdf.Doc,page: pdf.PageInfo,mut glyphs: [u32],mut budget: u64)
     -> PdfEncoding fails { pdf.Error, std.Malformed } {
     let .Some(r) = page.inh_resources else { return .Unknown }
@@ -39,34 +39,35 @@ fn pdf_encoding(data: [u8],mut doc: pdf.Doc,page: pdf.PageInfo,mut glyphs: [u32]
         let entry = doc.arena.entries()[i].val
         let font = pdf.resolve_obj(data,mut doc,entry)?
         let _ = pdf_entries(doc,font,mut budget)?
-        let .Some(id) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),font,"Encoding") else { uncertain = true; continue }
-        let code = pdf.resolve_obj(data,mut doc,id)?
-        let custom = false
-        if pdf.arena_get(doc.arena,code) is .Dict { .. } {
-            let _ = pdf_entries(doc,code,mut budget)?
-            let base = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),code,"BaseEncoding")
-            if pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),code,"Differences") is .Some(diff) {
-                if n != 1 { fail std.Malformed { at:i } }
-                custom = true
-                pdf_differences(data,mut doc,diff,mut glyphs,mut budget)?
-                if base.is_none() { fail std.Malformed { at:i } }
-            }
-            let .Some(name) = base else { uncertain = true; continue }
-            code = pdf.resolve_obj(data,mut doc,name)?
-        }
-        let current = if pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),code,"WinAnsiEncoding") {
-            PdfEncoding.WinAnsi
-        } else if pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),code,"MacRomanEncoding") {
-            PdfEncoding.MacRoman
-        } else {
-            if custom { fail std.Malformed { at:i } }
-            uncertain = true
-            continue
-        }
-        if i > start && current != encoding { uncertain = true }
+        let current = simple_encoding(data,mut doc,font,n > 1,mut glyphs,mut budget)?
+        if i > start && current != encoding { fail pdf.Error.Unsupported { what:"mixed font encodings" } }
+        if current == PdfEncoding.Unknown { uncertain = true }
         encoding = current
     }
     if uncertain { PdfEncoding.Unknown } else { encoding }
+}
+
+fn simple_encoding(data: [u8],mut doc: pdf.Doc,font: pdf.ObjId,shared: bool,mut glyphs: [u32],mut budget: u64)
+    -> PdfEncoding fails { pdf.Error,std.Malformed } {
+    let .Some(id) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),font,"Encoding") else { return .Unknown }
+    let code = pdf.resolve_obj(data,mut doc,id)?
+    let custom = false
+    if pdf.arena_get(doc.arena,code) is .Dict { .. } {
+        let _ = pdf_entries(doc,code,mut budget)?
+        let base = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),code,"BaseEncoding")
+        if pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),code,"Differences") is .Some(diff) {
+            if shared { fail pdf.Error.Unsupported { what:"mixed font differences" } }
+            custom = true
+            pdf_differences(data,mut doc,diff,mut glyphs,mut budget)?
+            if base.is_none() { fail std.Malformed { at:0 } }
+        }
+        let .Some(name) = base else { return .Unknown }
+        code = pdf.resolve_obj(data,mut doc,name)?
+    }
+    if pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),code,"WinAnsiEncoding") { return .WinAnsi }
+    if pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),code,"MacRomanEncoding") { return .MacRoman }
+    if custom { fail std.Malformed { at:0 } }
+    .Unknown
 }
 
 /// ISO 32000-1, Annex D. WinAnsi unused high codes map to a bullet.

@@ -39,14 +39,8 @@ fn ebook_markup(mut p: Part,mut out: std.bytes.Bytes,limit: u64,book: zip.Archiv
             }
         }
         if tag == "img" && !document.is_empty() && !(t.kind is .EndTag) {
-            let key = asset_path(document,attr(t,b,"src"))
-            if assets.declared.contains(key) && book.find(key).is_some() {
-                if !assets.encoded.contains(key) {
-                    let bytes = book.bytes(key,office_limits())?
-                    assets.embed(key,bytes.view_of())?
-                }
-                if assets.render(key,attr(t,b,"alt"),mut out)? { visible = true }
-            }
+            let key = assets.load(book,document,attr(t,b,"src"))?
+            if assets.render(key,attr(t,b,"alt"),mut out)? { visible = true }
             continue
         }
         match tag {

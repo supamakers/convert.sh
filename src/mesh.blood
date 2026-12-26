@@ -4,7 +4,10 @@ namespace convertsh
 struct MeshPoint { x: f64, y: f64, z: f64 }
 @derive(Copy)
 struct MeshFace { a: u64, b: u64, c: u64 }
+@derive(Copy)
+struct MeshGroup { face:u64, material:u64, mapped:bool }
 struct SurfaceMesh {
+    pack: bool = false, groups: Vec<MeshGroup> = [],
     points: Vec<MeshPoint>, faces: Vec<MeshFace>,
     colors: Vec<MeshColor> = [], translucent: bool = false,
     normals: Vec<MeshPoint> = [], uv: Vec<MeshPoint> = [], index_count: u64 = 0,
@@ -222,11 +225,20 @@ fn mesh_convert(b: [u8], src: str, dst: str) -> Vec<u8> fails { std.Malformed } 
         "glb" => read_glb(b,mut m)?,
         _ => fail std.Malformed { at: 0 },
     }
+    mesh_write(m,dst)?
+}
+
+fn mesh_write(m: SurfaceMesh,dst: str) -> Vec<u8> fails { std.Malformed } {
     if m.faces.is_empty() { fail std.Malformed { at: 0 } }
     let out = std.bytes.Bytes.new()
+    if m.pack { out.push_str("mtllib model.mtl\n") }
     let colored = m.colors.len() == m.points.len()
     let normals = m.normals.len() == m.points.len()
     let uv = m.uv.len() == m.points.len()
+    if m.pack {
+        uv = false
+        for g in m.groups { if g.mapped { uv = true; break } }
+    }
     if dst == "stl" {
         for _ in 0..80 { out.push_byte(0) }
         out.push_u32_le(m.faces.len().to_u32())
@@ -276,7 +288,15 @@ fn mesh_convert(b: [u8], src: str, dst: str) -> Vec<u8> fails { std.Malformed } 
             }
         }
     }
-    for face in m.faces {
+    let group = 0u64
+    let mapped = uv
+    for i in 0..m.faces.len() {
+        let face = m.faces[i]
+        if group < m.groups.len() && m.groups[group].face == i {
+            out.push_str("usemtl mat-${m.groups[group].material}\n")
+            mapped = m.groups[group].mapped
+            group += 1
+        }
         let a = m.points[face.a].single()
         let v = m.points[face.b].single()
         let w = m.points[face.c].single()
@@ -298,7 +318,7 @@ fn mesh_convert(b: [u8], src: str, dst: str) -> Vec<u8> fails { std.Malformed } 
             out.push_byte('f')
             for k in [face.a+1,face.b+1,face.c+1] {
                 out.push_str(" $k")
-                if uv { out.push_str("/$k") }
+                if mapped { out.push_str("/$k") }
                 else if normals { out.push_byte('/') }
                 if normals { out.push_str("/$k") }
             }

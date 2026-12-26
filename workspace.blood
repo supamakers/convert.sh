@@ -1,1 +1,1 @@
-Workspace { toolchain: "0.0.23", members: [".","vendor/hevcinfo","vendor/mp4read","vendor/mp4write","vendor/aacenc","vendor/mp3file","vendor/mkvread","vendor/opus","vendor/opusdec","vendor/webm","vendor/mkvwrite"] }
+Workspace { toolchain: "0.0.23", members: [".","vendor/hevcinfo","vendor/mp4read","vendor/mp4write","vendor/aacenc","vendor/mp3file","vendor/mkvread","vendor/opus","vendor/opusdec","vendor/webm","vendor/mkvwrite","vendor/mpeg2enc","vendor/tswrite"] }

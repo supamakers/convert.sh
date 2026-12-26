@@ -64,8 +64,8 @@ def audio(exercise, convert, ff):
     convert("low16.aiff", "low16.ac3", 5)
     assert not Path("low16.ac3").exists()
     ff("-i", "air16.wav", "-ac", "6", "surround16.ac3")
-    convert("surround16.ac3", "no16.wav", 5)
-    assert not Path("no16.wav").exists()
+    convert("surround16.ac3", "no16.flac", 5)
+    assert not Path("no16.flac").exists()
     # Reference libFLAC, mono 8-bit silence. Do not pass 8-bit samples into a 16/24-bit reader.
     Path("tiny16.flac").write_bytes(
         bytes.fromhex(

@@ -9,21 +9,25 @@ fn extract_pdf(data: [u8], dst: str) -> Vec<u8> fails { pdf.Error, std.Malformed
     let doc = pdf.parse_doc(data)?
     let pages = pdf.collect_pages(data, mut doc)?
     let text = std.bytes.Bytes.new()
-    let mapped = try {
+    try {
         if dst == "txt" {
             pdf.extract_all_text(data,mut doc,pages.view_of(),mut text)?
         } else {
             pdf.extract_all_text_with_limits(data,mut doc,pages.view_of(),mut text,67108864,16777216)?
         }
-        false
+        pdf_output(data,mut doc,pages.view_of(),text,dst,false)?
     } catch {
         pdf.Error.Unsupported { .. } => {
             text.clear()
             mapped_pdf(data,mut doc,pages.view_of(),mut text)?
-            true
+            pdf_output(data,mut doc,pages.view_of(),text,dst,true)?
         },
         _ => ?,
     }
+}
+
+fn pdf_output(data: [u8],mut doc: pdf.Doc,pages: [pdf.PageInfo],text: std.bytes.Bytes,dst: str,mapped: bool)
+    -> Vec<u8> fails { pdf.Error,std.Malformed } {
     let font_budget = 1048576u64
     let limit = if dst == "txt" { pdf.MAX_DOC_TEXT_OUTPUT } else { 67108864u64 }
     let out = std.bytes.Bytes.new()
@@ -35,7 +39,7 @@ fn extract_pdf(data: [u8], dst: str) -> Vec<u8> fails { pdf.Error, std.Malformed
     if dst == "json" { out.push_str("[") }
     for i in 0..raw.len {
         if raw[i] != 12 { continue }
-        if count >= pages.len() { fail std.Malformed { at: i } }
+        if count >= pages.len { fail std.Malformed { at: i } }
         let glyphs: [u32;256] = [0u32;256]
         let encoding = if !mapped && i > start { pdf_encoding(data,mut doc,pages[count],mut glyphs[0..256],mut font_budget)? } else { PdfEncoding.Unknown }
         let value = pdf_utf8(raw[start..i],encoding,glyphs[0..256],limit-out.len())?
@@ -60,7 +64,7 @@ fn extract_pdf(data: [u8], dst: str) -> Vec<u8> fails { pdf.Error, std.Malformed
         }
         if out.len() > limit { fail std.Malformed { at: i } }
     }
-    if count != pages.len() || start != raw.len { fail std.Malformed { at: start } }
+    if count != pages.len || start != raw.len { fail std.Malformed { at: start } }
     if !usable { return [] }
     if dst == "json" { out.push_str("]\n") }
     if dst == "html" { out.push_str("</body></html>\n") }

@@ -60,11 +60,8 @@ fn write_epub(file: std.bytes.Bytes,markdown: bool) -> Vec<u8> fails { xml.Error
         }
     }
     let uid = std.enc.hex_str(std.crypto.sha256(file.view_of()))
-    let doc = Publication { book:zip.Archive.new(),opf:std.bytes.Bytes.new(),spine:std.bytes.Bytes.new(),
-        source:std.bytes.Bytes.new(),nav:std.bytes.Bytes.new(),body:std.bytes.Bytes.new(),count:0,expanded:0 }
-    doc.book.put("mimetype",EPUB_MIME,.Stored)?
-    package_xml(mut doc.book,"META-INF/container.xml","<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"EPUB/book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>")?
-    doc.nav.push_str("<html xmlns=\"$XHTML_NS\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>Contents</title></head><body><nav epub:type=\"toc\"><h1>Contents</h1><ol>")
+    let doc = Publication.new()
+    doc.prepare()?
     let start = 0u64
     let fence = 0u8
     let run = 0u64
@@ -101,11 +98,35 @@ fn write_epub(file: std.bytes.Bytes,markdown: bool) -> Vec<u8> fails { xml.Error
         }
         if doc.body.len() > 16777000 { fail SheetError.Limit }
     }
+    doc.finish(title,uid,BookAssets.new())?
+}
+
+fn Publication.new() -> Publication {
+    Publication { book:zip.Archive.new(),opf:std.bytes.Bytes.new(),spine:std.bytes.Bytes.new(),
+        source:std.bytes.Bytes.new(),nav:std.bytes.Bytes.new(),body:std.bytes.Bytes.new(),count:0,expanded:0 }
+}
+
+fn Publication.prepare(mut doc: Publication) fails { zip.Error } {
+    doc.book.put("mimetype",EPUB_MIME,.Stored)?
+    package_xml(mut doc.book,"META-INF/container.xml","<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"EPUB/book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>")?
+    doc.nav.push_str("<html xmlns=\"$XHTML_NS\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>Contents</title></head><body><nav epub:type=\"toc\"><h1>Contents</h1><ol>")
+}
+
+fn Publication.finish(mut doc: Publication,title: str,uid: str,assets: BookAssets) -> Vec<u8>
+    fails { xml.Error,std.Malformed,zip.Error,SheetError } {
     doc.finish_item()?
     let meta = std.bytes.Bytes.new()
     meta.push_str("<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"uid\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"uid\">urn:sha256:$uid</dc:identifier><dc:title>")
     literal(mut meta,if title.is_empty() { "Converted text" } else { title },false)?
-    meta.push_str("</dc:title><dc:language>und</dc:language><meta property=\"dcterms:modified\">2026-12-26T00:00:00Z</meta></metadata><manifest><item id=\"nav\" properties=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\"/>")
+    meta.push_str("</dc:title><dc:language>")
+    literal(mut meta,if assets.language.is_empty() { "und" } else { assets.language },false)?
+    meta.push_str("</dc:language>")
+    if !assets.creator.is_empty() {
+        meta.push_str("<dc:creator>")
+        literal(mut meta,assets.creator,false)?
+        meta.push_str("</dc:creator>")
+    }
+    meta.push_str("<meta property=\"dcterms:modified\">2026-12-26T00:00:00Z</meta></metadata><manifest><item id=\"nav\" properties=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\"/>")
     meta.push_bytes(doc.opf.view_of())
     meta.push_str("</manifest><spine>")
     meta.push_bytes(doc.spine.view_of())
@@ -196,12 +217,14 @@ fn chapter_paths(book: zip.Archive,mut assets: BookAssets) -> Vec<str> fails { z
     move paths
 }
 
-fn chapter(mut p: Part, dst: str) -> str fails { xml.Error, std.Malformed,SheetError } {
+fn chapter(mut p: Part,dst: str,book: zip.Archive,document: str,mut assets: BookAssets)
+    -> str fails { zip.Error,xml.Error,std.Malformed,SheetError } {
     let body = false
     let ignore = 0u64
     let level = 0u64
     let out = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()
+    let fragment = std.bytes.Bytes.new()
     while p.read()? is .Some(t) {
         let b = p.scan.buffer()
         if !body && t.kind is .StartTag && t.named(b,"body") { body = true; continue }
@@ -211,24 +234,46 @@ fn chapter(mut p: Part, dst: str) -> str fails { xml.Error, std.Malformed,SheetE
             continue
         }
         if t.kind is .Text || t.kind is .Cdata { text_token(t,b,mut line); continue }
-        if t.kind is .StartTag && (t.named(b,"script") || t.named(b,"style") || t.named(b,"svg") ||
-            t.named(b,"nav") || t.attr(b,"hidden").is_some()) { ignore = p.stack.len(); continue }
+        if t.kind is .StartTag || t.kind is .EmptyTag {
+            if t.named(b,"script") || t.named(b,"style") || t.named(b,"svg") || t.named(b,"nav") ||
+                t.named(b,"object") || t.named(b,"iframe") || t.named(b,"template") ||
+                t.attr(b,"hidden").is_some() || attr(t,b,"aria-hidden") == "true" {
+                if t.kind is .StartTag { ignore = p.stack.len() }
+                continue
+            }
+            if dst == "fb2" && t.named(b,"img") {
+                let key = assets.load(book,document,attr(t,b,"src"))?
+                let n = assets.reference(key)
+                if n == 0 { continue }
+                let alt = attr(t,b,"alt")
+                if alt.len() > 4096 { fail SheetError.Limit }
+                literal(mut fragment,line.to_str()?,false)?
+                line.clear()
+                fragment.push_str("<image l:href=\"#art$n\" alt=\"")
+                xml.escape_attr(mut fragment,alt)
+                fragment.push_str("\"/>")
+                if out.len()+fragment.len() > 8388608 { fail SheetError.Limit }
+                continue
+            }
+        }
         let heading = 0u64
         for n in 1u64..7u64 { if t.named(b,"h$n") { heading = n } }
         if heading != 0 || t.named(b,"p") || t.named(b,"li") || t.named(b,"div") || t.named(b,"br") ||
             t.named(b,"body") || t.named(b,"section") || t.named(b,"td") || t.named(b,"pre") || t.named(b,"blockquote") {
             let text = line.to_str()?.trim()
-            if dst == "fb2" && !text.is_empty() {
+            if dst == "fb2" && (!text.is_empty() || fragment.len() > 0) {
+                literal(mut fragment,if fragment.len() == 0 { text } else { line.to_str()? },false)?
                 if level > 0 && out.len() == 0 {
                     out.push_str("<title><p>")
-                    literal(mut out,text,false)?
+                    out.push_bytes(fragment.view_of())
                     out.push_str("</p></title>")
                 } else {
                     let tag = if level > 0 { "subtitle" } else { "p" }
                     out.push_str("<$tag>")
-                    literal(mut out,text,false)?
+                    out.push_bytes(fragment.view_of())
                     out.push_str("</$tag>")
                 }
+                fragment.clear()
                 if out.len() > 8388608 { fail SheetError.Limit }
             } else { paragraph(mut out,text,dst == "md",level) }
             line.clear()
@@ -261,7 +306,7 @@ fn read_epub(b: [u8], dst: str) -> Vec<u8> fails { zip.Error, xml.Error, std.Mal
             out.push_str("</section>")
             continue
         }
-        let value = chapter(mut p,dst)?
+        let value = chapter(mut p,dst,book,paths[i],mut assets)?
         if !value.trim().is_empty() { usable = true }
         if dst == "fb2" {
             if !value.is_empty() {
@@ -279,7 +324,7 @@ fn read_epub(b: [u8], dst: str) -> Vec<u8> fails { zip.Error, xml.Error, std.Mal
         if out.len() > 67108864 { fail SheetError.Limit }
     }
     if !usable { return [] }
-    if dst == "fb2" { out.push_str("</body></FictionBook>") }
+    if dst == "fb2" { fb2_footer(mut out,assets)? }
     if dst == "html" { out.push_str("</body></html>") }
     if dst == "json" { out.push_str("]") }
     if dst == "docx" { return write_docx(out)? }

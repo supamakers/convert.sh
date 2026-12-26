@@ -70,7 +70,9 @@ def check(exercise, convert):
     assert md == "## Page 1\n\nCafé €25  \n“Quotes” — …\n\n## Page 2\n\nCrème\n\n"
     sample("mixed14.pdf", extra=b"/G 8 0 R")
     sample("formfeed14.pdf", code="A\fB")
-    for stem in ["mixed14", "formfeed14"]:
+    assert exercise("mixed14.pdf", "mixed14.txt").decode() == text
+    assert json.loads(exercise("mixed14.pdf", "mixed14.json")) == records
+    for stem in ["formfeed14"]:
         for ext in ["json", "txt"]:
             target = f"{stem}.{ext}"
             convert(stem + ".pdf", target, 5)

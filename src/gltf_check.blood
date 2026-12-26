@@ -1,0 +1,86 @@
+namespace convertsh
+
+/// Repacking does not flatten the mesh, so it can retain animation tracks
+/// and skinning. Check the core accessor bounds independently of rendering.
+fn SceneData.validate(s:SceneData,root:std.json.DocNode) fails { std.Malformed } {
+    let views = glb_get(root,"bufferViews")?
+    let accessors = glb_get(root,"accessors")?
+    if !accessors.is_array() || accessors.len() == 0 || accessors.len() > 65536 { fail std.Malformed { at:0 } }
+    let it = accessors.elems()
+    while it.next(accessors) is .Some(a) {
+        let width = match glb_index(glb_get(a,"componentType")?)? {
+            5120 | 5121 => 1u64,
+            5122 | 5123 => 2u64,
+            5125 | 5126 => 4u64,
+            _ => fail std.Malformed { at:0 },
+        }
+        let kind = glb_get(a,"type")?.as_str() ?? fail std.Malformed { at:0 }
+        let size = match kind {
+            "SCALAR" => width,
+            "VEC2" => 2*width,
+            "VEC3" => 3*width,
+            "VEC4" => 4*width,
+            "MAT2" => 2*std.num.max(4,width*2),
+            "MAT3" => 3*((width*3+3)/4)*4,
+            "MAT4" => 16*width,
+            _ => fail std.Malformed { at:0 },
+        }
+        let count = glb_index(glb_get(a,"count")?)?
+        if count == 0 { fail std.Malformed { at:0 } }
+        if a.get("bufferView") is .Some(view_ref) {
+            let index = glb_index(view_ref)?
+            let v = glb_item(views,index)?
+            let step = glb_uint(v,"byteStride",size)?
+            let offset = glb_uint(a,"byteOffset",0)?
+            if step < size || step > 252 || (v.get("byteStride").is_some() && step%4 != 0) ||
+                offset%width != 0 || (s.slices[index].start+offset)%width != 0 ||
+                offset+step*(count-1)+size > s.slices[index].size {
+                fail std.Malformed { at:index }
+            }
+        }
+    }
+    if root.get("materials") is .Some(materials) {
+        if !materials.is_array() || materials.len() > 4096 { fail std.Malformed { at:0 } }
+        let mt = materials.elems()
+        while mt.next(materials) is .Some(m) {
+            if !m.is_object() { fail std.Malformed { at:0 } }
+            for name in ["normalTexture","occlusionTexture","emissiveTexture"] {
+                s.check_map(m,name)?
+            }
+            if m.get("pbrMetallicRoughness") is .Some(pbr) {
+                if !pbr.is_object() { fail std.Malformed { at:0 } }
+                s.check_map(pbr,"baseColorTexture")?
+                s.check_map(pbr,"metallicRoughnessTexture")?
+            }
+        }
+    }
+    if root.get("meshes") is .Some(meshes) {
+        if !meshes.is_array() { fail std.Malformed { at:0 } }
+        let mt = meshes.elems()
+        while mt.next(meshes) is .Some(mesh) {
+            let primitives = glb_get(mesh,"primitives")?
+            if !primitives.is_array() || primitives.len() == 0 { fail std.Malformed { at:0 } }
+            let pt = primitives.elems()
+            while pt.next(primitives) is .Some(p) {
+                let attrs = glb_get(p,"attributes")?
+                if !attrs.is_object() || attrs.len() == 0 { fail std.Malformed { at:0 } }
+                let at = attrs.fields()
+                while at.next(attrs) is .Some(f) {
+                    if glb_index(f.value)? >= accessors.len() { fail std.Malformed { at:0 } }
+                }
+                if p.get("indices") is .Some(index) {
+                    if glb_index(index)? >= accessors.len() { fail std.Malformed { at:0 } }
+                }
+                if p.get("material") is .Some(index) {
+                    if glb_index(index)? >= glb_get(root,"materials")?.len() { fail std.Malformed { at:0 } }
+                }
+            }
+        }
+    }
+}
+
+fn SceneData.check_map(s:SceneData,n:std.json.DocNode,key:str) fails { std.Malformed } {
+    if n.get(key) is .Some(info) {
+        if glb_index(glb_get(info,"index")?)? >= s.sources.len() { fail std.Malformed { at:0 } }
+    }
+}

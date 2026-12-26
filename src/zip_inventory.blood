@@ -1,0 +1,17 @@
+namespace convertsh
+
+/// Keep the validated, normalized member order from archive_listing. CSV is
+/// an in-memory interchange only. Both workbook writers use literal strings
+/// for every field, including paths beginning with formula characters.
+fn archive_sheet(data: [u8],src: str,dst: str) -> Vec<u8>
+    fails { zip.Error,tar.Error,xz.Error,std.compress.gzip.Error,std.compress.zstd.Error,
+        csv.Error,std.Malformed,SheetError } {
+    let listing = archive(data,src,"csv")?
+    let book = match dst {
+        "xlsx" => write_xlsx(listing.view_of(),"csv")?,
+        "ods" => write_ods(listing.view_of(),"csv")?,
+        _ => fail std.Malformed { at:0 },
+    }
+    if book.len() > 8388608 { fail SheetError.Limit }
+    move book
+}

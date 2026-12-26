@@ -12,9 +12,21 @@ fn office_package(word: bool) -> zip.Archive fails { zip.Error } {
     let book = zip.Archive.new()
     let main = if word { "word/document.xml" } else { "xl/workbook.xml" }
     let mime = if word { "wordprocessingml.document" } else { "spreadsheetml.sheet" }
-    let sheet = if word { "" } else { "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>" }
+    let sheet = if word { "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>" } else { "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>" }
     package_xml(mut book,"[Content_Types].xml","<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/$main\" ContentType=\"application/vnd.openxmlformats-officedocument.$mime.main+xml\"/>$sheet</Types>")?
     package_xml(mut book,"_rels/.rels","<Relationships xmlns=\"$REL_NS\"><Relationship Id=\"rId1\" Type=\"$OFFICE_REL/officeDocument\" Target=\"$main\"/></Relationships>")?
+    if word {
+        package_xml(mut book,"word/_rels/document.xml.rels","<Relationships xmlns=\"$REL_NS\"><Relationship Id=\"rId1\" Type=\"$OFFICE_REL/styles\" Target=\"styles.xml\"/></Relationships>")?
+        let styles = std.bytes.Bytes.new()
+        styles.push_str("<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style>")
+        for i in 1u64..7 {
+            let level = i-1
+            let size = 38-i*3
+            styles.push_str("<w:style w:type=\"paragraph\" w:styleId=\"Heading$i\"><w:name w:val=\"heading $i\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:pPr><w:keepNext/><w:outlineLvl w:val=\"$level\"/></w:pPr><w:rPr><w:b/><w:sz w:val=\"$size\"/></w:rPr></w:style>")
+        }
+        styles.push_str("</w:styles>")
+        book.put("word/styles.xml",styles.view_of(),.Deflated)?
+    }
     book
 }
 

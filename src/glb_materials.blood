@@ -1,0 +1,118 @@
+namespace convertsh
+
+/// Synthetic file and material names keep input labels, filesystem paths
+/// and line breaks out of OBJ, MTL and ZIP names.
+fn SceneData.filename(s:SceneData,index:u64) -> str {
+    let ext = if s.pictures[index].mime == "image/jpeg" { "jpg" } else { "png" }
+    "textures/image-$index.$ext"
+}
+
+fn scene_factor(n:std.json.DocNode,key:str,fallback:f64) -> f64 fails { std.Malformed } {
+    let .Some(value) = n.get(key) else { return fallback }
+    let v = value.as_f64() ?? fail std.Malformed { at:0 }
+    if v < 0.0 || v > 1.0 { fail std.Malformed { at:0 } }
+    v
+}
+
+fn SceneData.map_line(s:SceneData,o:std.json.DocNode,key:str,kind:str,mapped:bool,mut out:std.bytes.Bytes)
+    fails { std.Malformed } {
+    let .Some(info) = o.get(key) else { return }
+    let i = glb_index(glb_get(info,"index")?)?
+    if i >= s.sources.len() || !mapped || glb_uint(info,"texCoord",0)? != 0 { fail std.Malformed { at:i } }
+    if info.get("extensions") is .Some(ext) {
+        if ext.get("KHR_texture_transform").is_some() { fail std.Malformed { at:i } }
+    }
+    out.push_str("$kind ${s.filename(s.sources[i])}\n")
+}
+
+fn SceneData.material(s:SceneData,root:std.json.DocNode,g:MeshGroup,mut out:std.bytes.Bytes) fails { std.Malformed } {
+    out.push_str("newmtl mat-${g.material}\n")
+    if g.material == 0 { out.push_str("Kd 1 1 1\nd 1\n\n"); return }
+    let materials = glb_get(root,"materials")?
+    let mat = glb_item(materials,g.material-1)?
+    let c = mesh_white()
+    let rough = 1.0f64
+    let metal = 1.0f64
+    if mat.get("pbrMetallicRoughness") is .Some(pbr) {
+        let f = glb_array(pbr,"baseColorFactor",[1.0,1.0,1.0,1.0])?
+        c = MeshColor { r:f[0],g:f[1],b:f[2],a:f[3] }.checked()?
+        rough = scene_factor(pbr,"roughnessFactor",1.0)?
+        metal = scene_factor(pbr,"metallicFactor",1.0)?
+        s.map_line(pbr,"baseColorTexture","map_Kd",g.mapped,mut out)?
+    }
+    let mode = if mat.get("alphaMode") is .Some(v) { v.as_str() ?? fail std.Malformed { at:0 } } else { "OPAQUE" }
+    if !has(["OPAQUE","BLEND","MASK"],mode) { fail std.Malformed { at:g.material } }
+    let opacity = if mode == "OPAQUE" { 1.0 } else { c.a }
+    out.push_str("Kd ${c.r} ${c.g} ${c.b}\nd $opacity\nPr $rough\nPm $metal\n")
+    let glow = glb_array(mat,"emissiveFactor",[0.0,0.0,0.0])?
+    for v in glow { if v < 0.0 || v > 1.0 { fail std.Malformed { at:g.material } } }
+    out.push_str("Ke ${glow[0]} ${glow[1]} ${glow[2]}\n")
+    s.map_line(mat,"emissiveTexture","map_Ke",g.mapped,mut out)?
+    s.map_line(mat,"normalTexture","norm",g.mapped,mut out)?
+    out.push_byte('\n')
+}
+
+fn SceneData.package_obj(s:SceneData,root:std.json.DocNode,data:[u8]) -> Vec<u8>
+    fails { std.Malformed,zip.Error } {
+    let mesh = SurfaceMesh { points:[],faces:[],pack:true }
+    read_glb(data,mut mesh)?
+    let geometry = mesh_write(mesh,"obj")?
+    let mtl = std.bytes.Bytes.new()
+    let done:Set<u64> = Set.new()
+    let mapped:Set<u64> = Set.new()
+    for g in mesh.groups {
+        // A material with a texture needs UVs in every primitive using it.
+        // Export each definition only once, even if multiple nodes share it.
+        let first = done.insert(g.material)
+        if first {
+            if done.len() > 4096 { fail std.Malformed { at:g.material } }
+            s.material(root,g,mut mtl)?
+            if g.mapped { let _ = mapped.insert(g.material) }
+        } else if !g.mapped && mapped.contains(g.material) {
+            let check = std.bytes.Bytes.new()
+            s.material(root,g,mut check)?
+            let _ = mapped.remove(g.material)
+        }
+    }
+    let total = geometry.len()+mtl.len()
+    if total > 67108864 { fail std.Malformed { at:0 } }
+    let book = zip.Archive.new()
+    book.put("model.obj",geometry.view_of(),.Deflated)?
+    book.put("model.mtl",mtl.view_of(),.Deflated)?
+    for i in 0..s.pictures.len() {
+        let part = s.pictures[i].slice
+        total += part.size
+        if total > 67108864 { fail std.Malformed { at:i } }
+        book.put(s.filename(i),s.binary.view_of()[part.start..part.start+part.size],.Stored)?
+    }
+    let bytes = book.to_bytes()
+    if bytes.len() > 67108864 { fail std.Malformed { at:0 } }
+    move bytes
+}
+
+fn scene_convert(b:[u8],src:str,dst:str) -> Vec<u8> fails { std.Malformed,zip.Error } {
+    if src != "glb" && src != "gltf" {
+        let data = mesh_convert(b,src,"glb")?
+        return scene_repack(data.view_of(),"glb","gltf")?
+    }
+    scene_repack(b,src,dst)?
+}
+
+fn scene_repack(b:[u8],src:str,dst:str) -> Vec<u8> fails { std.Malformed,zip.Error } {
+    let start = if src == "glb" { 20u64 } else { 0u64 }
+    let end = if src == "glb" { glb_chunks(b)? } else { b.len }
+    let bin = if src == "glb" { b[end+8..] } else { b[..0] }
+    let doc = std.json.Doc.parse_bytes_with(b[start..end],std.json.ParseOptions { surrogates:.Reject }) ?? fail std.Malformed { at:start }
+    let root = doc.root()
+    let asset = glb_get(root,"asset")?
+    if (glb_get(asset,"version")?.as_str() ?? "") != "2.0" { fail std.Malformed { at:start } }
+    let scene = SceneData { binary:std.bytes.Bytes.new(),views:std.bytes.Bytes.new(),images:std.bytes.Bytes.new() }
+    scene.buffers(root,bin)?
+    scene.textures(root)?
+    scene.validate(root)?
+    if dst == "gltf" { return scene.json(root,true)?.into_vec() }
+    let data = scene.glb(root)?
+    if dst == "glb" { return move data }
+    if dst == "zip" { return scene.package_obj(root,data.view_of())? }
+    mesh_convert(data.view_of(),"glb",dst)?
+}

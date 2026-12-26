@@ -108,7 +108,7 @@ fn html_table(t: xml.Token,b: [u8],mut depth: u64,mut pending: bool,mut out: std
     }
 }
 
-fn office_html(book: zip.Archive,slides: bool,styles: WordStyles) -> Vec<u8> fails { xml.Error,zip.Error,std.Malformed } {
+fn office_html(book: zip.Archive,slides: bool,styles: WordStyles) -> Vec<u8> fails { xml.Error,zip.Error,std.Malformed,SheetError } {
     let out = std.bytes.Bytes.new()
     let count = 0u64
     if slides {

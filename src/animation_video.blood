@@ -1,0 +1,184 @@
+namespace convertsh
+
+/// Composite straight alpha over white before chroma subsampling. Limited
+/// range BT.601 is the inverse of the video frame exporter's RGB transform.
+fn matte_white(value:u8,alpha:i32) -> i32 {
+    255-((255-value.to_i32())*alpha+127)/255
+}
+
+fn motion_planes(frame:view image.Image) -> Vec<u8> {
+    let w = frame.w.to_u64()
+    let h = frame.h.to_u64()
+    let n = w*h
+    let planes = Vec.zeroed_u8(n*3/2)
+    let pixels = frame.pixels.view_of()
+    for row in 0..h/2 {
+        for col in 0..w/2 {
+            let rr = 0i32
+            let gg = 0i32
+            let bb = 0i32
+            for i in 0u64..4 {
+                let at = (row*2+i/2)*w+col*2+i%2
+                let a = pixels[at*4+3].to_i32()
+                let r = matte_white(pixels[at*4],a)
+                let g = matte_white(pixels[at*4+1],a)
+                let b = matte_white(pixels[at*4+2],a)
+                planes[at] = (16+(66*r+129*g+25*b+128)/256).to_u8()
+                rr += r
+                gg += g
+                bb += b
+            }
+            let uv = n+row*(w/2)+col
+            planes[uv] = ((131584-38*rr-74*gg+112*bb)/1024).to_u8()
+            planes[uv+n/4] = ((131584+112*rr-94*gg-18*bb)/1024).to_u8()
+        }
+    }
+    move planes
+}
+
+struct AnimationTrack {
+    w:u64
+    h:u64
+    duration:u64 = 0
+    ends:Vec<u64> = []
+    frames:Vec<Vec<u8>> = []
+}
+
+fn AnimationTrack.add(mut track:AnimationTrack,frame:view image.Image,ns:u64) fails { std.Malformed } {
+    let n = track.ends.len()+1
+    if track.w < 16 || track.h < 16 || track.w > 4096 || track.h > 4096 || (track.w|track.h)%2 != 0 ||
+        frame.w.to_u64() != track.w || frame.h.to_u64() != track.h || ns == 0 || n > 4095 ||
+        ns > 10000000000000-track.duration || n*(6+track.w*track.h*3/2) > 67108864 { fail std.Malformed { at:n } }
+    track.duration += ns
+    track.ends.push(track.duration)
+    track.frames.push(motion_planes(frame))
+}
+
+/// Select the slowest exact clock first. A second pass accepts boundaries
+/// within half a millisecond, e.g. WebP delays of 33, 34, 33 ms at 30 fps.
+/// Never turn a short delay into a zero-length frame to make a clock fit.
+fn motion_tick(rate:Rate,ns:u64) -> u64 {
+    (ns*rate.num+500000000*rate.den)/(1000000000*rate.den)
+}
+
+fn motion_rate(ends:[u64],mpeg1:bool) -> Rate fails { std.Malformed } {
+    if ends.len == 0 { fail std.Malformed { at:0 } }
+    for tolerance in [ends.len,500000u64] {
+        for fps in 1u64..121 {
+            for den in [1u64,1001u64] {
+                // MPEG-1 signals just eight rates. Repeat frames at the
+                // slowest compatible one, e.g. a 10 fps GIF at 30 fps.
+                if mpeg1 && fps != 24 && fps != 30 && fps != 60 &&
+                    (den != 1 || (fps != 25 && fps != 50)) { continue }
+                let rate = Rate { num:if den == 1 { fps } else { fps*1000 },den }
+                let prev = 0u64
+                let valid = true
+                for end in ends {
+                    let tick = motion_tick(rate,end)
+                    let ns = rate.time(tick,1000000000)
+                    if tick <= prev || tick > 10000 || ns > end+tolerance || end > ns+tolerance {
+                        valid = false
+                        break
+                    }
+                    prev = tick
+                }
+                if valid { return rate }
+            }
+        }
+    }
+    fail std.Malformed { at:ends.len }
+}
+
+fn AnimationTrack.y4m(track:AnimationTrack,mpeg1:bool) -> Vec<u8> fails { std.Malformed } {
+    let rate = motion_rate(track.ends.view_of(),mpeg1)?
+    let count = motion_tick(rate,track.duration)
+    let line = "YUV4MPEG2 W${track.w} H${track.h} F${rate.num}:${rate.den} Ip A1:1 C420jpeg\n"
+    let bytes = line.len()+count*(6+track.w*track.h*3/2)
+    if bytes > 67108864 { fail std.Malformed { at:count } }
+    let out = std.bytes.Bytes.with_capacity(bytes)
+    out.push_str(line)
+    let tick = 0u64
+    for i in 0..track.ends.len() {
+        let end = motion_tick(rate,track.ends[i])
+        while tick < end {
+            out.push_str("FRAME\n")
+            out.push_bytes(track.frames[i].view_of())
+            tick += 1
+        }
+    }
+    out.into_vec()
+}
+
+fn animation_y4m(data:[u8],src:str,mpeg1:bool) -> Vec<u8> fails { image.Error,std.Malformed } {
+    if src == "gif" {
+        let reader = image.gif_open(data,image.Caps { max_pixels:16777216 })?
+        let track = AnimationTrack { w:reader.frame().w.to_u64(),h:reader.frame().h.to_u64() }
+        while image.gif_next(data,mut reader)? is .Some(info) {
+            track.add(reader.frame(),info.delay_ms.to_u64()*1000000)?
+        }
+        return track.y4m(mpeg1)?
+    }
+    if src == "webp" {
+        let r = WebpCursor.open(data)?
+        if r.pos == 0 { fail image.Error.Unsupported }
+        let track = AnimationTrack { w:r.canvas.w.to_u64(),h:r.canvas.h.to_u64() }
+        while r.next(data)? is .Some(delay) {
+            track.add(r.canvas,delay.to_u64()*1000000)?
+        }
+        return track.y4m(mpeg1)?
+    }
+    let a = png_animation(data)?
+    let track = AnimationTrack { w:a.w,h:a.h }
+    let canvas = image.Image { w:a.w.to_u32(),h:a.h.to_u32(),pixels:Vec.zeroed_u8(a.w*a.h*4) }
+    for f in a.frames {
+        let patch = png_patch(data,a.shared.view_of(),f)?
+        let saved = png_draw(mut canvas,patch,f)
+        let den = f.den.to_u64()
+        track.add(canvas,(1000000000*f.num.to_u64()+den/2)/den)?
+        png_dispose(mut canvas,f,saved.view_of())
+    }
+    track.y4m(mpeg1)?
+}
+
+/// Wrap FFV1 frames in finite Matroska clusters with the same clock and
+/// header layout as the file-based writer, bounded before each append.
+fn animation_mkv(data:[u8]) -> Vec<u8> fails { ffv1.Error,std.Malformed } {
+    let m = y4m_header(data)?
+    let (stride,n) = raw_frames(data,m)?
+    let encoder = ffv1.Encoder.new(m.size,ffv1.EncoderOptions {})?
+    let config = encoder.configuration()
+    let out = std.bytes.Bytes.new()
+    let segment = std.bytes.Bytes.new()
+    movie_header(mut out,mut segment,m,n,config.view_of())
+    let block = std.bytes.Bytes.new()
+    let cluster = std.bytes.Bytes.new()
+    let packet:Vec<u8> = []
+    for i in 0..n {
+        let at = m.start+i*stride
+        encoder.encode_into(data[at+6..at+stride],mut packet)?
+        block.clear()
+        block.push_u32_be(0x81000080)
+        block.push_bytes(packet.view_of())
+        cluster.clear()
+        unsigned(mut cluster,0xe7,m.rate.time(i,1000))
+        ebml(mut cluster,0xa3,block.view_of())
+        if out.len()+segment.len()+cluster.len()+16 > 67108864 { fail std.Malformed { at:i } }
+        ebml(mut segment,0x1f43b675,cluster.view_of())
+    }
+    ebml(mut out,0x18538067,segment.view_of())
+    out.into_vec()
+}
+
+fn animation_video(data:[u8],src:str,dst:str) -> Vec<u8> needs { std.tasks.Tasks }
+    fails { image.Error,std.Malformed,ffv1.Error,avcenc.Error,mp4write.Error,hevcwrite.Error,webm.Error } {
+    let raw = animation_y4m(data,src,false)?
+    if dst == "y4m" { return move raw }
+    if dst == "mp4" { return y4m_mp4(raw.view_of(),.None)? }
+    if dst == "mkv" { return animation_mkv(raw.view_of())? }
+    if dst == "hevc" { return hevc_encode(raw.view_of())? }
+    let ivf = encode_ivf(raw.view_of(),"vp8")?
+    if dst == "ivf" { return move ivf }
+    let web = webm.from_ivf(ivf.view_of())?
+    if web.len() > 67108864 { fail std.Malformed { at:web.len() } }
+    move web
+}

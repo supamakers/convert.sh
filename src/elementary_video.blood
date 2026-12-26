@@ -39,3 +39,28 @@ fn mpeg_planes(data:[u8],src:str) -> Vec<u8> needs { std.tasks.Tasks } fails { m
     if count != n { fail std.Malformed { at:count } }
     out.into_vec()
 }
+
+fn mpeg_encode(b:[u8],one:bool) -> Vec<u8> needs { std.tasks.Tasks }
+    fails { mpeg2enc.Error,ffv1.Error,std.Malformed } {
+    let m = y4m_header(b)?
+    let (stride,n) = raw_frames(b,m)?
+    let enc = mpeg2enc.Encoder.new(mpeg2enc.Settings {
+        one,width:m.size.width,height:m.size.height,frame_ns:m.rate.time(1,1000000000),
+        quality:3,between:2
+    })?
+    let out = std.bytes.Bytes.new()
+    let count = 0u64
+    for i in 0..n+1 {
+        let packets = if i == n { enc.finish() } else {
+            let at = m.start+i*stride
+            enc.push(b[at+6..at+stride])?
+        }
+        for packet in packets {
+            if out.len()+packet.data.len() > 67108864 { fail std.Malformed { at:i } }
+            out.push_bytes(packet.data.view_of())
+            count += 1
+        }
+    }
+    if count != n { fail std.Malformed { at:count } }
+    out.into_vec()
+}

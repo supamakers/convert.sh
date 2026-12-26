@@ -1,0 +1,7 @@
+Package {
+    name: "mpeg2enc"
+    deps: [
+        Dep { name: "jpeg", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "jpeg" }, caps: [] }
+        Dep { name: "mpeg2", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "mpeg2" }, caps: [.Scheduler] }
+    ]
+}
