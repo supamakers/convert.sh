@@ -1,14 +1,16 @@
 namespace convertsh
 
-pub const VERSION: str = "0.1.0-alpha.2"
+pub const VERSION: str = "0.1.0-alpha.3"
 
 fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm"] }
+fn audio_formats() -> Vec<str> { ["wav","flac","aiff","au"] }
 fn binary() -> Vec<str> { ["bin","base64","hex","gz","zlib","deflate","zst"] }
 
 fn formats() -> Vec<str> {
     let all = images()
     for name in binary() { all.push(name.clone()) }
-    for name in ["wav","flac","pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","pgm","pbm","ff","docx","pptx","xlsx"] {
+    for name in audio_formats() { all.push(name.clone()) }
+    for name in ["pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","pgm","pbm","ff","docx","pptx","xlsx","y4m","mkv"] {
         all.push(name.clone())
     }
     all
@@ -16,6 +18,8 @@ fn formats() -> Vec<str> {
 
 fn canonical(name: str) -> str {
     match std.text.ascii_lower_str(name) {
+        "aif" => "aiff",
+        "snd" => "au",
         "jpg" => "jpeg",
         "b64" => "base64",
         "markdown" => "md",
@@ -41,8 +45,8 @@ fn has(names: Vec<str>, name: str) -> bool {
 fn engine_for(src: str, dst: str) -> str {
     if src == dst { return "" }
     if has(images(),src) && (has(images(),dst) || dst == "pgm" || dst == "pbm" || dst == "ff") { return "blood.image" }
-    if src == "wav" && dst == "flac" { return "blood.flac" }
-    if src == "flac" && dst == "wav" { return "blood.wav" }
+    if (src == "y4m" && dst == "mkv") || (src == "mkv" && dst == "y4m") { return "blood.ffv1" }
+    if has(audio_formats(),src) && has(audio_formats(),dst) { return "blood.audio" }
     if (src == "docx" || src == "pptx") && (dst == "txt" || dst == "md") { return "blood.office" }
     if src == "txt" && dst == "docx" { return "blood.docx" }
     if (src == "csv" || src == "tsv") && dst == "xlsx" { return "blood.xlsx" }
@@ -71,8 +75,8 @@ fn explain(engine: str, dst: str) -> str {
         return "${common}${extra}"
     }
     match engine {
-        "blood.flac" => "Simple PCM16 WAV only, mono or stereo. Metadata discarded.",
-        "blood.wav" => "PCM16 FLAC only, mono or stereo. Metadata discarded.",
+        "blood.ffv1" => "Single silent FFV1 v3 video track. Progressive constant-rate 8-bit YUV420 only. Metadata omitted.",
+        "blood.audio" => "Lossless 16/24-bit PCM, mono or stereo. Sample rate preserved. Metadata discarded.",
         "blood.office" => "Body paragraphs in document or slide order. Layout, images, notes and formatting omitted. No OCR.",
         "blood.docx" => "Plain UTF-8 text to Word. One paragraph per line.",
         "blood.xlsx" => "One worksheet with literal text cells. All rows must have equal width.",
@@ -113,8 +117,8 @@ fn catalog(filter: str) -> Capabilities {
 
 test "aliases are canonical and unsupported pairs are absent" {
     assert extension("/tmp/MY PHOTO.JPG") == "jpeg"
-    assert engine_for("flac","wav") == "blood.wav"
+    assert engine_for("flac","wav") == "blood.audio"
     assert engine_for("wav","mp3").is_empty()
     assert engine_for("png","png").is_empty()
-    assert catalog("wav").pairs == 1
+    assert catalog("wav").pairs == 3
 }

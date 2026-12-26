@@ -13,12 +13,12 @@ fn report(status: str, engine: str, output: str, bytes: u64, note: str, code: u8
 
 
 fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str) -> Vec<u8>
-    fails { SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
+    fails { ffv1.Error, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
         std.compress.gzip.Error, std.compress.deflate.Error, std.compress.zstd.Error, toml.Error } {
     let b = file.view_of()
     match engine {
-        "blood.flac" => wav_to_flac(file)?,
-        "blood.wav" => flac_to_wav(b)?,
+        "blood.ffv1" => if dst == "mkv" { write_mkv(b)? } else { read_mkv(b)? },
+        "blood.audio" => write_audio(read_audio(b,src)?,dst)?,
         "blood.docx" => write_docx(file)?,
         "blood.xlsx" => write_xlsx(b,src)?,
         "blood.workbook" => read_xlsx(b,dst)?,
@@ -57,7 +57,7 @@ fn run(input: str, output: str, preview: bool) -> u8
     let engine = engine_for(src, dst)
     if engine.is_empty() { return report("unsupported", engine, output, 0, "Run convert.sh formats for supported routes.", 2)? }
     if std.sys.Fs.exists(output)? { return report("output_exists", engine, output, 0, "Choose a new path.", 4)? }
-    let limit = if engine == "blood.image" || engine == "blood.wav" || engine == "blood.flac" || engine == "blood.pdf" { 67108864u64 } else { 8388608u64 }
+    let limit = if engine == "blood.image" || engine == "blood.audio" || engine == "blood.ffv1" || engine == "blood.pdf" { 67108864u64 } else { 8388608u64 }
     let stat = std.sys.Fs.lstat(input)?
     if stat.kind != std.sys.FileKind.File { return report("not_regular_file",engine,output,0,"Use a regular file.",3)? }
     if stat.len > limit { return report("too_large",engine,output,0,"Input limit $limit bytes.",3)? }

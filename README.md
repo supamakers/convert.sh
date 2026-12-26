@@ -8,7 +8,7 @@ convert.sh plan "sales.csv" --to jsonl
 convert.sh "sales.csv" --to jsonl
 ```
 
-One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.2 supports **33 canonical formats and 134 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
+One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.3 supports **37 canonical formats and 146 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
 
 ## Try the alpha
 
@@ -55,14 +55,32 @@ Run an installer only once. It refuses existing paths. For a custom location set
 | Raw bytes | 42 | BIN, Base64, hex, gzip, zlib, raw DEFLATE and Zstandard to one another |
 | Tables | 6 | CSV ↔ TSV, plus either to JSON arrays and JSONL objects |
 | JSON | 2 | JSON arrays ↔ JSON Lines |
-| Audio | 2 | PCM16 WAV ↔ FLAC, mono or stereo |
+| Audio | 12 | WAV, FLAC, AIFF and AU to each other, signed 16-bit or 24-bit PCM |
+| Video | 2 | Y4M ↔ single-track FFV1 v3 Matroska (.mkv) |
 | Captions | 2 | Simple SRT ↔ WebVTT |
 | Word and PowerPoint | 5 | DOCX and PPTX → TXT or Markdown, TXT → DOCX |
 | Workbooks | 6 | XLSX → CSV, TSV, JSON or JSONL, CSV and TSV → XLSX |
 | PDF | 4 | PDF → TXT, Markdown, JSON or JSONL |
 | Markup and configuration | 2 | Markdown → HTML fragment, TOML → JSON |
 
-Aliases include jpg, b64, markdown, htm, ndjson, gzip, zstd, webvtt and farbfeld. Use bin for unstructured bytes. There is no automatic file upload or fallback installation.
+Aliases include aif, snd, jpg, b64, markdown, htm, ndjson, gzip, zstd, webvtt and farbfeld. Use bin for unstructured bytes. There is no automatic file upload or fallback installation.
+
+## Lossless media
+
+```sh
+convert.sh "recording.aiff" --to flac
+convert.sh "master.flac" --to wav
+convert.sh "frames.y4m" --to mkv
+convert.sh "archive.mkv" --to y4m
+```
+
+Audio conversions preserve integer samples, bit depth, channel count and sample rate. Inputs must be mono or stereo with a whole-number rate up to 384 kHz. Supported profiles include classic PCM WAV, common PCM WAVE_FORMAT_EXTENSIBLE layouts, FLAC, uncompressed AIFF and signed linear PCM AU. Tags, cues and other metadata are omitted. There is no resampling, float PCM, AIFF-C, MP3 or AAC support.
+
+The video pair is for short, silent clips. The writer encodes lossless FFV1 v3 keyframes with slice checksums. The reader also accepts compatible FFmpeg FFV1 v3 streams with inter frames. It rejects extra tracks, so attempting to convert a movie with audio fails before writing. A successful plan only checks the extension pair and file constraints. The codec and timing checks run during conversion.
+
+- Use progressive, square-pixel, 8-bit planar 4:2:0 video with even dimensions of 16–4,096 pixels per axis. Y4M requires explicit `Ip`, `C420jpeg` or `C420`, and plain frame markers. The output assumes square pixels and JPEG chroma placement. Color, aspect and other metadata can be lost. Some readers warn that the FFV1 sample aspect ratio is unspecified.
+- Use integer rates from 1 to 120 fps, or multiples of 1000/1001 up to 120000/1001. Each packet timestamp is rounded independently to milliseconds. The Matroska reader requires a finite segment, one video track numbered 1, default frame duration, a millisecond time base, and unlaced SimpleBlocks on the expected timeline starting at zero. Variable frame rates and live streams are unsupported.
+- Both the input and output video files must fit in 64 MiB with at most 10,000 frames. This build uses in-memory buffers. A compressed clip can exceed the limit when decoded.
 
 ## Working with documents
 
@@ -86,10 +104,10 @@ CSV, TSV and JSONL require one worksheet. Multiple sheets return `multiple_sheet
 
 ## Limits worth checking
 
-- This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Conversion is in memory. Maximum input is 64 MiB for audio, images and PDFs and 8 MiB otherwise. Decoded audio and decompressed streams are capped at 64 MiB. Peak RAM can exceed these limits.
+- This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Conversion is in memory. Maximum input is 64 MiB for audio, video, images and PDFs and 8 MiB otherwise. Decoded audio and decompressed streams are capped at 64 MiB. Peak RAM can exceed these limits.
 - The CLI creates outputs exclusively with private permissions and refuses final-component input symlinks. Parent directories must already exist. Interruption or disk failure during a write may leave an incomplete new file. Verify contents before deleting any originals.
 - Raster conversion uses 8-bit channels and at most 16,777,216 pixels. It takes the first frame and ignores orientation, metadata and color profiles. JPEG is lossy at quality 90. JPEG and Netpbm require opaque input. GIF output is exact and limited to a representable palette of at most 256 colors. PBM thresholds luminance at 128. PGM writes grayscale. Farbfeld expands each channel to 16 bits.
-- Simple PCM16 audio only, up to 384 kHz. Audio tags are omitted. PDF extraction is limited to compatible text streams without OCR or complete font mapping. Review the text.
+- PDF extraction is limited to compatible text streams without OCR or complete font mapping. Review the text.
 - CSV and TSV to JSON or JSONL require unique nonempty headers and uniform row widths. All cell values are strings. JSONL skips blank lines. TOML dates, times and nonfinite floats become strings. Captions require full hour timestamps, numeric or absent identifiers, and simple text. Layout settings are unsupported.
 - No MP4, Office layout, 3D, general archive extraction or external media engine is included in this build. Track progress with [ROADMAP.md](ROADMAP.md).
 
@@ -105,6 +123,6 @@ python3 -m pip install -r tests/requirements.txt  # in a test virtual environmen
 python3 tests/verify.py
 ```
 
-The build runs type checking, lint and Blood tests. The independent test harness uses Python 3, the Office libraries in `tests/requirements.txt`, FFmpeg and zstd for fixtures and reference decoding. It runs the converter with an empty executable search path, compares actual coverage to the CLI registry and tests installation under a temporary prefix. The archive includes the [upstream notices](notices/).
+The build runs type checking, lint and Blood tests. The independent test harness uses Python 3, the Office libraries in `tests/requirements.txt`, FFmpeg, FFprobe and zstd for fixtures and reference decoding. It runs the converter with an empty executable search path, compares actual coverage to the CLI registry and tests installation under a temporary prefix. The archive includes the [upstream notices](notices/).
 
 The project uses the [MIT license](LICENSE).

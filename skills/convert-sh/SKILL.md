@@ -1,6 +1,6 @@
 ---
 name: convert-sh
-description: Convert local images, WAV or FLAC audio, subtitles, Excel XLSX workbooks, Word DOCX documents, PowerPoint PPTX slides, text PDFs, Markdown, JSON Lines, tables and compressed byte streams with the convert.sh CLI. Use when an agent needs an offline format conversion or a supported-route check.
+description: Convert local images, WAV, FLAC, AIFF or AU audio, silent Y4M and FFV1 MKV video, subtitles, Excel XLSX workbooks, Word DOCX documents, PowerPoint PPTX slides, text PDFs, Markdown, JSON Lines, tables and compressed byte streams with the convert.sh CLI. Use when an agent needs an offline format conversion or a supported-route check.
 ---
 
 # convert.sh
@@ -25,3 +25,9 @@ Use trusted local files. Animated inputs may yield only a first frame. PDF extra
 - XLSX → JSON preserves worksheet names and rows as strings in `sheets`. Hidden sheets and cells may be included. Check scope before sharing any extracted values. Dates may be serial numbers. Formula results can be stale.
 - XLSX → CSV, TSV or JSONL requires a single sheet. On `multiple_sheets`, offer JSON if the requested format is fixed, or use it if the user allows a workbook export. On `uncached_formula`, report that recalculation and saving are needed. Never invent a value. JSONL requires unique nonempty headers.
 - CSV or TSV → XLSX creates one sheet with literal text cells. Preserve leading zeros. Check fields starting with formula syntax before opening delimited text in spreadsheet software.
+
+## Media
+
+- WAV, FLAC, AIFF and AU conversions require signed 16-bit or 24-bit integer samples, mono or stereo, up to 384 kHz. Samples are preserved and tags are dropped. Verify channel count, sample rate and duration if relevant.
+- Only use MKV ↔ Y4M for short silent progressive 8-bit 4:2:0 clips with a constant frame rate and a single FFV1 v3 Matroska video track. Each file must fit in 64 MiB. Other codecs, movies with audio, and variable timing are unsupported. An MKV suffix alone does not establish compatibility.
+- Report omitted metadata. Check decoded frame count and duration when available. Never remove a track, change the rate or invoke another converter silently to force a conversion.

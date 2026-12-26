@@ -373,6 +373,10 @@ with tempfile.TemporaryDirectory() as d:
     office.documents(exercise, convert)
     office.workbook(exercise, convert)
     audio()
+    import media
+
+    media.audio(exercise, convert, ff)
+    media.video(exercise, convert, ff)
     visited.update([("pdf", "txt"), ("wav", "flac"), ("flac", "wav")])
     images()
     errors()

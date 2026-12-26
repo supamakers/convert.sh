@@ -18,6 +18,15 @@ Lock {
       path: "pkg/csv"
     }
     LockedDep {
+      name: "ffv1"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:e0c828eec72648e7ee934f5de34f8caff97a0d7169d3b9a1b1a6b1c87136abf0"
+      path: "pkg/ffv1"
+    }
+    LockedDep {
       name: "flac"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

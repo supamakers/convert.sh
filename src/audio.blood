@@ -1,73 +1,186 @@
 namespace convertsh
 
-/// Only simple PCM16 WAV, 1 or 2 channels. Skip RIFF metadata chunks and padding.
-fn wav_to_flac(file: std.bytes.Bytes) -> Vec<u8> fails { flac.Error } {
-    let b = file.view_of()
-    if b.len() < 12 || std.bytes.load_u32_le(b, 0) != 0x46464952 ||
-        std.bytes.load_u32_le(b, 8) != 0x45564157 ||
-        std.bytes.load_u32_le(b, 4).to_u64() + 8 != b.len() { fail .InvalidInput }
+/// Signed interleaved samples, little endian, with no resampling or depth conversion.
+struct Sound { hz: u32, channels: u16, bits: u16, samples: Vec<u8> }
+
+fn frame_bytes(hz: u32, channels: u16, bits: u16) -> u16 fails { std.Malformed } {
+    if hz == 0 || hz > 384000 || channels < 1 || channels > 2 || (bits != 16 && bits != 24) {
+        fail std.Malformed { at: 0 }
+    }
+    channels * (bits / 8)
+}
+
+fn swap_pcm(data: [u8], bits: u16, mut out: std.bytes.Bytes) {
+    let i = 0u64
+    let step = bits.to_u64()/8
+    while i < data.len {
+        if step == 3 { out.push_byte(data[i+2]) }
+        out.push_byte(data[i+1])
+        out.push_byte(data[i])
+        i += step
+    }
+}
+
+fn sound(data: [u8], hz: u32, channels: u16, bits: u16, big: bool) -> Sound fails { std.Malformed } {
+    let step = frame_bytes(hz,channels,bits)?
+    if data.len == 0 || data.len % step.to_u64() != 0 { fail std.Malformed { at: 0 } }
+    let pcm = std.bytes.Bytes.with_capacity(data.len)
+    if big { swap_pcm(data,bits,mut pcm) } else { pcm.push_bytes(data) }
+    Sound { hz, channels, bits, samples: pcm.into_vec() }
+}
+
+/// AIFF stores an integral rate here as a normalized 80-bit extended float.
+fn aiff_rate(b: [u8], pos: u64) -> u32 fails { std.Malformed } {
+    let exp = std.bytes.load_u16_be(b,pos)
+    let mant = std.bytes.load_u64_be(b,pos+2)
+    if exp < 16383 || exp > 16401 || mant >> 63 != 1 { fail std.Malformed { at: pos } }
+    let shift = 16446u64 - exp.to_u64()
+    let rate = mant >> shift
+    if (rate << shift) != mant { fail std.Malformed { at: pos } }
+    rate.to_u32()
+}
+
+/// RIFF and IFF both use length-prefixed, word-aligned chunks.
+fn read_chunks(b: [u8], aiff: bool) -> Sound fails { std.Malformed } {
+    if b.len < 12 { fail std.Malformed { at: 0 } }
+    if aiff {
+        if !std.bytes.eq(b[0..4],"FORM") || !std.bytes.eq(b[8..12],"AIFF") ||
+            std.bytes.load_u32_be(b,4).to_u64()+8 != b.len { fail std.Malformed { at: 0 } }
+    } else if !std.bytes.eq(b[0..4],"RIFF") || !std.bytes.eq(b[8..12],"WAVE") ||
+        std.bytes.load_u32_le(b,4).to_u64()+8 != b.len { fail std.Malformed { at: 0 } }
     let at = 12u64
     let channels = 0u16
+    let bits = 0u16
     let hz = 0u32
     let start = 0u64
     let size = 0u64
-    while at + 8 <= b.len() {
-        let tag = std.bytes.load_u32_le(b, at)
-        let n = std.bytes.load_u32_le(b, at+4).to_u64()
-        at = at + 8
-        if n > b.len() - at { fail .InvalidInput }
-        if tag == 0x20746d66 {
-            if channels != 0 || n < 16 || std.bytes.load_u16_le(b, at) != 1 ||
-                std.bytes.load_u16_le(b, at+14) != 16 { fail .InvalidInput }
-            channels = std.bytes.load_u16_le(b, at+2)
-            hz = std.bytes.load_u32_le(b, at+4)
-            if channels < 1 || channels > 2 || hz == 0 || hz > 384000 ||
-                std.bytes.load_u16_le(b, at+12) != channels*2 ||
-                std.bytes.load_u32_le(b, at+8) != hz*channels.to_u32()*2 { fail .InvalidInput }
-        } else if tag == 0x61746164 {
-            if start != 0 || n == 0 { fail .InvalidInput }
+    let frames = 0u64
+    while at+8 <= b.len {
+        let tag = b[at..at+4]
+        let n = if aiff { std.bytes.load_u32_be(b,at+4).to_u64() } else { std.bytes.load_u32_le(b,at+4).to_u64() }
+        at += 8
+        if n > b.len-at { fail std.Malformed { at } }
+        if aiff && std.bytes.eq(tag,"COMM") {
+            if channels != 0 || n != 18 { fail std.Malformed { at } }
+            channels = std.bytes.load_u16_be(b,at)
+            frames = std.bytes.load_u32_be(b,at+2).to_u64()
+            bits = std.bytes.load_u16_be(b,at+6)
+            hz = aiff_rate(b,at+8)?
+            let _ = frame_bytes(hz,channels,bits)?
+        } else if !aiff && std.bytes.eq(tag,"fmt ") {
+            if channels != 0 || n < 16 { fail std.Malformed { at } }
+            let codec = std.bytes.load_u16_le(b,at)
+            channels = std.bytes.load_u16_le(b,at+2)
+            hz = std.bytes.load_u32_le(b,at+4)
+            bits = std.bytes.load_u16_le(b,at+14)
+            let step = frame_bytes(hz,channels,bits)?
+            if codec == 65534 {
+                let guid: Vec<u8> = [1u8,0,0,0,0,0,16,0,128,0,0,170,0,56,155,113]
+                if n < 40 || std.bytes.load_u16_le(b,at+16) != 22 || std.bytes.load_u16_le(b,at+18) != bits ||
+                    !std.bytes.eq(b[at+24..at+40],guid.view_of()) { fail std.Malformed { at } }
+                let mask = std.bytes.load_u32_le(b,at+20)
+                if mask != 0 && mask != (if channels == 1 { 4u32 } else { 3u32 }) { fail std.Malformed { at } }
+            } else if codec != 1 { fail std.Malformed { at } }
+            if std.bytes.load_u16_le(b,at+12) != step || std.bytes.load_u32_le(b,at+8) != hz*step.to_u32() {
+                fail std.Malformed { at }
+            }
+        } else if aiff && std.bytes.eq(tag,"SSND") {
+            if start != 0 || n < 8 || std.bytes.load_u32_be(b,at+4) != 0 { fail std.Malformed { at } }
+            let offset = std.bytes.load_u32_be(b,at).to_u64()
+            if offset > n-8 { fail std.Malformed { at } }
+            start = at+8+offset
+            size = n-8-offset
+        } else if !aiff && std.bytes.eq(tag,"data") {
+            if start != 0 { fail std.Malformed { at } }
             start = at
             size = n
         }
-        at = at + n + n % 2
+        at += n + n%2
     }
-    if at != b.len() || channels == 0 || size == 0 { fail .InvalidInput }
-    let fmt = flac.Format { sample_rate: hz, channels: channels.to_u8(), bits_per_sample: 16 }
-    flac.encode(fmt, file.view_range(start, start+size))?
+    if at != b.len || start == 0 || (aiff && frames*frame_bytes(hz,channels,bits)?.to_u64() != size) {
+        fail std.Malformed { at }
+    }
+    sound(b[start..start+size],hz,channels,bits,aiff)?
 }
 
-fn wav(pcm: [u8], hz: u32, ch: u16) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    b.push_str("RIFF")
-    b.push_u32_le(36 + pcm.len().to_u32())
-    b.push_str("WAVEfmt ")
-    b.push_u32_le(16)
-    b.push_u16_le(1)
-    b.push_u16_le(ch)
-    b.push_u32_le(hz)
-    b.push_u32_le(hz * ch.to_u32() * 2)
-    b.push_u16_le(ch * 2)
-    b.push_u16_le(16)
-    b.push_str("data")
-    b.push_u32_le(pcm.len().to_u32())
-    b.push_bytes(pcm)
-    b.into_vec()
+fn read_audio(b: [u8], src: str) -> Sound fails { flac.Error, std.Malformed } {
+    if src == "flac" {
+        let pcm: Vec<u8> = []
+        let f = flac.decode_into(b,67108864,mut pcm)?
+        let step = frame_bytes(f.sample_rate,f.channels.to_u16(),f.bits_per_sample.to_u16())?
+        if pcm.is_empty() || pcm.len()%step.to_u64() != 0 { fail std.Malformed { at: 0 } }
+        return Sound { hz: f.sample_rate, channels: f.channels.to_u16(), bits: f.bits_per_sample.to_u16(), samples: move pcm }
+    }
+    if src == "au" {
+        if b.len < 24 || !std.bytes.eq(b[0..4],".snd") { fail std.Malformed { at: 0 } }
+        let pos = std.bytes.load_u32_be(b,4).to_u64()
+        let n = std.bytes.load_u32_be(b,8)
+        let code = std.bytes.load_u32_be(b,12)
+        let ch = std.bytes.load_u32_be(b,20)
+        if pos < 24 || pos > b.len || (n != 0xffffffff && n.to_u64() != b.len-pos) ||
+            (code != 3 && code != 4) || ch > 2 { fail std.Malformed { at: 4 } }
+        return sound(b[pos..b.len],std.bytes.load_u32_be(b,16),ch.to_u16(),if code == 3 { 16 } else { 24 },true)?
+    }
+    read_chunks(b,src == "aiff")?
 }
 
-fn flac_to_wav(data: [u8]) -> Vec<u8> fails { flac.Error } {
-    let decoded = flac.decode(data, 67108864)?
-    let f = decoded.format
-    if f.channels > 2 || f.bits_per_sample != 16 || f.sample_rate > 384000 ||
-        decoded.pcm_le.len() == 0 { fail .InvalidInput }
-    wav(decoded.pcm_le.view_of(), f.sample_rate, f.channels.to_u16())
+fn write_audio(s: Sound, dst: str) -> Vec<u8> fails { flac.Error, std.Malformed } {
+    let step = frame_bytes(s.hz,s.channels,s.bits)?
+    let n = s.samples.len().to_u32()
+    let pad = n%2
+    let out = std.bytes.Bytes.new()
+    if dst == "flac" {
+        let fmt = flac.Format { sample_rate: s.hz, channels: s.channels.to_u8(), bits_per_sample: s.bits.to_u8() }
+        return flac.encode(fmt,s.samples.view_of())?
+    }
+    if dst == "wav" {
+        out.push_str("RIFF")
+        out.push_u32_le(36+n+pad)
+        out.push_str("WAVEfmt ")
+        out.push_u32_le(16)
+        out.push_u16_le(1)
+        out.push_u16_le(s.channels)
+        out.push_u32_le(s.hz)
+        out.push_u32_le(s.hz*step.to_u32())
+        out.push_u16_le(step)
+        out.push_u16_le(s.bits)
+        out.push_str("data")
+        out.push_u32_le(n)
+        out.push_bytes(s.samples.view_of())
+    } else if dst == "aiff" {
+        out.push_str("FORM")
+        out.push_u32_be(46+n+pad)
+        out.push_str("AIFFCOMM")
+        out.push_u32_be(18)
+        out.push_u16_be(s.channels)
+        out.push_u32_be(n/step.to_u32())
+        out.push_u16_be(s.bits)
+        let exponent = 0u64
+        while (s.hz.to_u64() >> (exponent+1)) != 0 { exponent += 1 }
+        out.push_u16_be(16383+exponent.to_u16())
+        out.push_u64_be(s.hz.to_u64() << (63-exponent))
+        out.push_str("SSND")
+        out.push_u32_be(n+8)
+        out.push_u64_be(0)
+        swap_pcm(s.samples.view_of(),s.bits,mut out)
+    } else {
+        out.push_str(".snd")
+        out.push_u32_be(24)
+        out.push_u32_be(n)
+        out.push_u32_be(if s.bits == 16 { 3 } else { 4 })
+        out.push_u32_be(s.hz)
+        out.push_u32_be(s.channels.to_u32())
+        swap_pcm(s.samples.view_of(),s.bits,mut out)
+    }
+    if pad != 0 && dst != "au" { out.push_byte(0) }
+    out.into_vec()
 }
 
-test "audio preserves signed PCM frames" {
-    let samples: Vec<u8> = [0u8,128,255,127,7,0,0,0]
-    let input = wav(samples.view_of(), 44100, 2)
-    let buf = std.bytes.Bytes.new()
-    buf.push_bytes(input.view_of())
-    let encoded = wav_to_flac(buf)?
-    let back = flac_to_wav(encoded.view_of())?
-    assert back == input
+test "odd mono PCM24 preserves alignment and signed extrema" {
+    let s = Sound { hz: 44100, channels: 1, bits: 24, samples: [0u8,0,128,255,255,127,1,0,0] }
+    for ext in ["aiff","au","wav","flac"] {
+        let wire = write_audio(s,ext)?
+        let back = read_audio(wire.view_of(),ext)?
+        assert back.samples == s.samples && back.bits == s.bits && back.hz == s.hz
+    }
 }
