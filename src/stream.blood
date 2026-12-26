@@ -72,11 +72,14 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
     if stat.kind != std.sys.FileKind.File || stat != expected || stat.len > PCM_LIMIT {
         fail std.sys.io(.Invalid,"")
     }
-    let s = read_pcm(input,stat.len,src)?
     let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
     let size = try {
-        if dst == "flac" { stream_flac(input,output,s,src != "wav")? }
-        else { stream_pcm(input,output,s,src,dst)? }
+        if src == "flac" { stream_decode(input,output,stat.len,dst)? }
+        else {
+            let s = read_pcm(input,stat.len,src)?
+            if dst == "flac" { stream_flac(input,output,s,src != "wav")? }
+            else { stream_pcm(input,output,s,src,dst)? }
+        }
         if std.sys.Fs.stat_fd(input)? != stat { fail std.sys.io(.Invalid,"") }
         std.sys.Fs.size(output)?
     } catch {

@@ -8,13 +8,14 @@ fn wrap_aac(track: mp4read.Audio, dst: str) -> Vec<u8> fails { mp4read.Error, mp
     mp4write.audio_only(track)?
 }
 
-fn encode_aac(samples: [u8], hz: u32, channels: u16, bits: u16, dst: str) -> Vec<u8>
+fn encode_lossy(samples: [u8], hz: u32, channels: u16, bits: u16, dst: str) -> Vec<u8>
     fails { aacenc.Error, mp4write.Error, mp4read.Error, std.Malformed } {
     let step = frame_bytes(hz,channels,bits)?
     if samples.len == 0 || samples.len%step.to_u64() != 0 { fail std.Malformed { at: 0 } }
     let rate = hz.to_u64()
     let ch = channels.to_u64()
     let bitrate = if rate < 20000 { 4*rate*ch } else { 80000*ch }
+    if bits == 16 && dst == "mp3" { return encode_mp3(samples,hz,channels)? }
     if bits == 16 { return wrap_aac(aacenc.encode(samples,rate,ch,bitrate)?,dst)? }
     // The encoder accepts PCM16. Retain the two most significant bytes per signed sample.
     let pcm = std.bytes.Bytes.with_capacity(samples.len/3*2)
@@ -24,6 +25,7 @@ fn encode_aac(samples: [u8], hz: u32, channels: u16, bits: u16, dst: str) -> Vec
         pcm.push_byte(samples[i+2])
         i += 3
     }
+    if dst == "mp3" { return encode_mp3(pcm.view_of(),hz,channels)? }
     wrap_aac(aacenc.encode(pcm.view_of(),rate,ch,bitrate)?,dst)?
 }
 
@@ -40,11 +42,11 @@ fn encode_pcm(input: str, expected: std.sys.Stat, src: str, dst: str) -> Vec<u8>
         let data = std.sys.Fs.read_exact_at(fd,format.start,format.size)?
         if std.sys.Fs.stat_fd(fd)? != stat { fail std.sys.io(.Invalid,input) }
         if src == "wav" {
-            encode_aac(data.view_of(),format.hz,format.channels,format.bits,dst)?
+            encode_lossy(data.view_of(),format.hz,format.channels,format.bits,dst)?
         } else {
             let little = std.bytes.Bytes.with_capacity(format.size)
             swap_pcm(data.view_of(),format.bits,mut little)
-            encode_aac(little.view_of(),format.hz,format.channels,format.bits,dst)?
+            encode_lossy(little.view_of(),format.hz,format.channels,format.bits,dst)?
         }
     } catch {
         e => { std.sys.Fs.close_quiet(move fd); fail e },
@@ -60,7 +62,7 @@ fn render_s16(samples: [u8], rate: u32, channels: u16, dst: str) -> Vec<u8>
         let format = flac.Format { sample_rate: rate,channels: channels.to_u8(),bits_per_sample: 16 }
         return flac.encode(format,samples)?
     }
-    if aac_target(dst) { return encode_aac(samples,rate,channels,16,dst)? }
+    if aac_target(dst) || dst == "mp3" { return encode_lossy(samples,rate,channels,16,dst)? }
     let out = pcm_header(s,dst)?
     if dst == "wav" { out.push_bytes(samples) } else { swap_pcm(samples,16,mut out) }
     out.into_vec()
@@ -105,7 +107,7 @@ fn mpeg_audio(data: [u8], src: str, dst: str) -> Vec<u8>
     if src == "flac" {
         let samples: Vec<u8> = []
         let fmt = flac.decode_into(data,67108864,mut samples)?
-        return encode_aac(samples.view_of(),fmt.sample_rate,fmt.channels.to_u16(),fmt.bits_per_sample.to_u16(),dst)?
+        return encode_lossy(samples.view_of(),fmt.sample_rate,fmt.channels.to_u16(),fmt.bits_per_sample.to_u16(),dst)?
     }
     let track = if src == "aac" { mp4read.read_adts(data)? } else { mp4read.extract_audio(data)? }
     if aac_target(dst) { return wrap_aac(track,dst)? }

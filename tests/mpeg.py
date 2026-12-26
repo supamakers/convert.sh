@@ -73,6 +73,21 @@ def mpeg(exercise, convert, ff):
     for src in ("mp3", "aac", "m4a", "mp4", *pcm):
         source = "signal." + src
         reference = samples(source)
+        if src != "mp3":
+            out = f"native-{src}.mp3"
+            exercise(source, out)
+            meta = audio_info(out)
+            assert (meta["codec_name"], meta["sample_rate"], meta["channels"]) == (
+                "mp3",
+                "48000",
+                2,
+            )
+            result = samples(out)
+            assert len(result) == len(reference), (src, len(result), len(reference))
+            assert correlation(reference, result) > 0.85, (
+                src,
+                correlation(reference, result),
+            )
         if src not in pcm:
             for dst in pcm:
                 out = f"decoded-{src}.{dst}"
@@ -156,10 +171,40 @@ def mpeg(exercise, convert, ff):
     ):
         convert(path, "refused-mpeg.wav", 5)
         assert not Path("refused-mpeg.wav").exists()
-    convert("signal.wav", "refused.mp3", 2)
+    for rate in [32000, 44100]:
+        source = f"tone-{rate}.wav"
+        ff(
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=932:sample_rate={rate}:duration=0.417",
+            source,
+        )
+        exercise(source, source + ".mp3")
+        result = samples(source + ".mp3")
+        assert (
+            len(result) == len(samples(source))
+            and correlation(samples(source), result) > 0.999
+        )
+        exercise(source + ".mp3", source + "-back.wav")
+        assert len(samples(source + "-back.wav")) == len(result)
+    ff(
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=0.15*sin(932*2*PI*t)|0.12*sin(3210*2*PI*t):s=48000:d=0.273",
+        "channels.wav",
+    )
+    exercise("channels.wav", "channels.mp3")
+    before = samples("channels.wav")
+    after = samples("channels.mp3")
+    assert len(after) == len(before)
+    for c in range(2):
+        assert correlation(before[c::2], after[c::2]) > 0.999
+    convert("a24x2.wav", "refused.mp3", 5)
     assert not Path("refused.mp3").exists()
     print(
-        "30 MPEG directions, AAC packet preservation, trimmed PCM, lossy quality and invalid tracks OK"
+        "37 MPEG audio directions, AAC packet preservation, trimmed PCM, lossy quality and invalid tracks OK"
     )
 
 
@@ -237,6 +282,10 @@ def remux(exercise, convert, ff):
         or remuxed[2048 : 2048 + samples] == original[:samples]
     )
     ff("-i", "av.mp4", "-an", "-c:v", "copy", "video-only.mp4")
+    exercise("video-only.mp4", "video-only.y4m")
+    assert video("video-only.y4m") == video("video-only.mp4")
+    convert("av.mp4", "no-loss.y4m", 5)
+    assert not Path("no-loss.y4m").exists()
     exercise("video-only.mp4", "video-only.mkv")
     assert video("video-only.mkv") == video("av.mp4")
     ff(

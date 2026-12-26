@@ -33,14 +33,22 @@ fn raster(img: image.Image, dst: str) -> Vec<u8> {
     out.into_vec()
 }
 
-fn picture(data: [u8], dst: str) -> Vec<u8> fails { image.Error } {
-    let img = image.decode(data, image.Caps { max_pixels: 16777216 })?
+fn picture(data: [u8], src: str, dst: str) -> Vec<u8> fails { image.Error, xml.Error, svg.Error, std.Malformed } {
+    let img = match src {
+        "svg" => render_svg(data)?,
+        "ff" => read_farbfeld(data)?,
+        "ico" => read_icon(data)?,
+        "tga" => read_tga(data)?,
+        _ => image.decode(data, image.Caps { max_pixels: 16777216 })?,
+    }
     if dst == "jpeg" || dst == "ppm" || dst == "pbm" || dst == "pgm" {
         for i in 0..(img.pixels.len()/4) {
             if img.pixels[i*4 + 3] != 255 { fail image.Error.Unsupported }
         }
     }
     match dst {
+        "ico" => write_icon(img)?,
+        "tga" => write_tga(img)?,
         "jpeg" => image.jpeg_encode(img, 90)?,
         "png" => image.png_encode(img)?,
         "bmp" => image.bmp_encode(img)?,

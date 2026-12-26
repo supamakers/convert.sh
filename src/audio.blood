@@ -176,17 +176,6 @@ fn pcm_header(s: Pcm, dst: str) -> std.bytes.Bytes fails { std.Malformed } {
     out
 }
 
-/// Retain whole-stream validation of frame order and the stream checksum for FLAC input.
-fn decode_flac(b: [u8], dst: str) -> Vec<u8> fails { flac.Error, std.Malformed } {
-    let pcm: Vec<u8> = []
-    let f = flac.decode_into(b,67108864,mut pcm)?
-    let s = pcm_span(f.sample_rate,f.channels.to_u16(),f.bits_per_sample.to_u16(),0,pcm.len())?
-    let out = pcm_header(s,dst)?
-    if dst == "wav" { out.push_bytes(pcm.view_of()) } else { swap_pcm(pcm.view_of(),s.bits,mut out) }
-    if s.size%2 != 0 && dst != "au" { out.push_byte(0) }
-    out.into_vec()
-}
-
 test "odd mono PCM24 headers exclude the pad byte from the sample count" {
     let s = pcm_span(44100,1,24,0,9)?
     let wav = pcm_header(s,"wav")?

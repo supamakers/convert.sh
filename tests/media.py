@@ -86,6 +86,18 @@ def video(exercise, convert, ff):
         raw = Path(src).read_bytes().split(b"\n", 1)[1]
         pixels = ff("-i", src, "-f", "rawvideo", "-")
         exercise(src, mkv)
+        for origin in (src, mkv):
+            output = origin + ".mp4"
+            exercise(origin, output)
+            movie = probe(output)
+            assert (
+                movie["streams"][0]["codec_name"] == "h264"
+                and len(movie["packets"]) == frames
+            )
+            for i, packet in enumerate(movie["packets"]):
+                assert abs(float(packet["pts_time"]) - i * den / num) <= 0.000501
+            assert ff("-i", output, "-f", "rawvideo", "-") == pixels
+            assert exercise(output, output + ".y4m").split(b"\n", 1)[1] == raw
         info = probe(mkv)
         assert len(info["streams"]) == 1
         s = info["streams"][0]
@@ -165,5 +177,5 @@ def video(exercise, convert, ff):
         Path("broken.y4m").write_bytes(content)
         refuse("broken.y4m")
     print(
-        "FFV1 frames, independent encoding, fractional timing, corruption and extra-track refusal OK"
+        "FFV1 and H.264 frames, independent encoding, fractional timing, corruption and extra-track refusal OK"
     )

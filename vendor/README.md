@@ -8,7 +8,10 @@ We use a reduced workspace because the upstream MP4 packages combine in-memory A
 - `mp4write` includes `mp4write/src/mp4write.blood`. It exposes the existing AVC keyframe check for the MKV writer.
 - `aacenc` includes the upstream production sources in `aacenc/src` with a mutable iterator in the frame writer for Blood 0.0.23 lint compatibility.
 - `mp3file` adapts the scanner and decode path of `mp3/src/mp3.blood` to return PCM, enforce a 64 MiB decode limit and exclude the foreign encoder service and adapter.
+- The native MP3 writer in `src/mp3_encode.blood` uses a filter bank and Huffman table in `src/mp3_bank.blood` adapted from `mp2enc/src/filter.blood` and `mp3dec/src/codes.blood`. The Info tag writes the compatibility marker `LavfBlood` for gapless readers that recognize the Lavf prefix. The encoder runs entirely in Blood.
 
-The build also fetches the pinned AAC and MP3 decoders, shared helpers and Matroska writer directly from that commit. The upstream Matroska package declares filesystem operations for separate streaming APIs. The CLI uses its in-memory `mux_tracks` function. No C adapters are built.
+The build also fetches the pinned AVC encoder and decoder, AAC, Layer II and Layer III decoders, shared helpers and Matroska writer directly from that commit. The AVC package declares scheduler access for its batch API. The CLI decodes frames sequentially. The upstream Matroska package declares filesystem operations for separate streaming APIs. The CLI uses its in-memory `mux_tracks` function. No C adapters are built.
+
+The incremental FLAC signature verifier in `src/flac_checksum.blood` comes from `flac/md5.blood` in the locked Blood package. Only the namespace, header comment and visibility were adapted. See the [Blood license](../notices/Blood-MIT.txt).
 
 For updates, review upstream changes against the pinned revision, retain the local restrictions and run the full interoperability and streaming tests.

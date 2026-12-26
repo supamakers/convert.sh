@@ -1,0 +1,90 @@
+namespace convertsh
+
+const ARCHIVE_CAP: u64 = 67108864
+
+/// Rebuild regular files and directories in memory. The TAR reader and writer
+/// both enforce extraction path rules even though members never touch disk.
+fn zip_to_tar(b: [u8]) -> Vec<u8> fails { zip.Error, tar.Error, std.Malformed } {
+    let opts = zip.Options { max_entries: 4096, max_archive_bytes: ARCHIVE_CAP,
+        max_entry_bytes: ARCHIVE_CAP, max_inflated_bytes: ARCHIVE_CAP, max_inflate_bytes: ARCHIVE_CAP }
+    let book = zip.Archive.from_bytes_with(b,opts)?
+    let writer = tar.Writer.with_options(tar.Options.extract())
+    let out: Vec<u8> = []
+    let entries = book.entries()
+    for i in 0..entries.len {
+        let e = entries[i]
+        let kind = (e.external_attrs >> 28)&15
+        let dir = e.path.ends_with("/")
+        if (kind != 0 && kind != (if dir { 4u32 } else { 8u32 })) || (dir && e.uncompressed_size != 0) ||
+            e.uncompressed_size > ARCHIVE_CAP-out.len() { fail std.Malformed { at: i } }
+        let data = book.bytes_at(i,opts)?
+        let h = if dir { tar.Header.dir(e.path) } else { tar.Header.file(e.path,data.len()) }
+        writer.write_entry(h,data.view_of(),mut out)?
+        if out.len() > ARCHIVE_CAP { fail std.Malformed { at: i } }
+    }
+    writer.finish(mut out)?
+    if out.len() > ARCHIVE_CAP { fail std.Malformed { at: out.len() } }
+    move out
+}
+
+fn repack_tar(b: [u8], as_zip: bool) -> Vec<u8> fails { zip.Error, tar.Error, std.Malformed } {
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(b)
+    let book = zip.Archive.new()
+    let writer = tar.Writer.with_options(tar.Options.extract())
+    let out: Vec<u8> = []
+    let name = ""
+    let dir = false
+    let count = 0u64
+    let data = std.bytes.Bytes.new()
+    loop {
+        match reader.next()? {
+            .Entry(h) => {
+                count += 1
+                if count > 4096 || !(h.kind is .Regular | .Directory) { fail std.Malformed { at: reader.offset() } }
+                name = h.path.clone()
+                dir = h.kind is .Directory
+                if dir && !name.ends_with("/") { name.push("/") }
+                data.clear()
+            },
+            .Data { at,len } => data.push_bytes(reader.buffer()[at..at+len]),
+            .EntryEnd => {
+                if as_zip {
+                    book.put(name,data.view_of(),if dir { .Stored } else { .Deflated })?
+                } else {
+                    let h = if dir { tar.Header.dir(name) } else { tar.Header.file(name,data.len()) }
+                    writer.write_entry(h,data.view_of(),mut out)?
+                    if out.len() > ARCHIVE_CAP { fail std.Malformed { at: reader.offset() } }
+                }
+            },
+            .NeedMore | .End => break,
+        }
+    }
+    reader.expect_end()?
+    if as_zip { return book.to_bytes() }
+    writer.finish(mut out)?
+    move out
+}
+
+fn archive(b: [u8], src: str, dst: str) -> Vec<u8>
+    fails { zip.Error, tar.Error, xz.Error, std.compress.gzip.Error, std.compress.zstd.Error, std.Malformed } {
+    let rebuilt = if src == "zip" { zip_to_tar(b)? }
+        else if src == "tar" { repack_tar(b,dst == "zip")? }
+        else {
+            let decoded = match src {
+                "tgz" => std.compress.gzip.decompress(b,ARCHIVE_CAP)?,
+                "txz" => xz.decompress(b,ARCHIVE_CAP)?,
+                "tzst" => std.compress.zstd.decompress(b,ARCHIVE_CAP)?,
+                _ => fail std.Malformed { at: 0 },
+            }
+            repack_tar(decoded.view_of(),dst == "zip")?
+        }
+    if rebuilt.len() > ARCHIVE_CAP { fail std.Malformed { at: rebuilt.len() } }
+    let result = match dst {
+        "tgz" => std.compress.gzip.compress(rebuilt.view_of()),
+        "tzst" => std.compress.zstd.compress(rebuilt.view_of()),
+        _ => move rebuilt,
+    }
+    if result.len() > ARCHIVE_CAP { fail std.Malformed { at: result.len() } }
+    move result
+}

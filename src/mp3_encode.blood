@@ -1,0 +1,174 @@
+namespace convertsh
+
+/// MPEG-1 Layer III, constant 320 kbit/s, independent long blocks and no bit reservoir.
+struct BitSink { data: Vec<u8>, bits: u64 }
+
+fn BitSink.put(mut w: BitSink, value: u64, count: u64) {
+    for i in 0..count {
+        let index = w.bits/8
+        if w.bits%8 == 0 { w.data.push(0) }
+        let bit = (value >> (count-i-1)) & 1
+        w.data[index] = w.data[index] | (bit << (7-w.bits%8)).to_u8()
+        w.bits += 1
+    }
+}
+
+fn mp3_basis() -> Vec<f64> {
+    let basis: Vec<f64> = []
+    for k in 0u64..18 {
+        for n in 0u64..36 {
+            let win = std.f64.sin(std.f64.PI*(n.to_f64()+0.5)/36.0)
+            let phase = std.f64.PI*(n.to_f64()+9.5)*(k.to_f64()+0.5)/18.0
+            basis.push(win*std.f64.cos(phase)/9.0)
+        }
+    }
+    basis
+}
+
+/// Include both the polyphase history and the preceding half of the MDCT window.
+fn spectrum(bank: Split, basis: Vec<f64>, pcm: [u8], ch: u64, channel: u64, first: u64) -> Vec<f64> {
+    let input: [f64;1632] = [0.0;1632]
+    for i in 0u64..1632 {
+        if first+i < 1056 { continue }
+        let at = ((first+i-1056)*ch+channel)*2
+        if at+2 > pcm.len { break }
+        input[i] = std.bytes.load_u16_le(pcm,at).to_i16().to_f64()/32768.0
+    }
+    let bands: [f64;1152] = [0.0;1152]
+    let frame: [f64;32] = [0.0;32]
+    for slot in 0u64..36 {
+        bank.block(input,512+slot*32,mut frame)
+        for j in 0u64..32 {
+            bands[j*36+slot] = if (j & slot & 1) != 0 { -frame[j] } else { frame[j] }
+        }
+    }
+    let lines: Vec<f64> = Vec.with_capacity(576)
+    for band in 0u64..32 {
+        for k in 0u64..18 {
+            let sum = 0.0
+            for n in 0u64..36 { sum += bands[band*36+n]*basis[k*36+n] }
+            lines.push(sum)
+        }
+    }
+    let cross: [f64;8] = [-0.6,-0.535,-0.33,-0.185,-0.095,-0.041,-0.0142,-0.0037]
+    for band in 1u64..32 {
+        for i in 0u64..8 {
+            let a = band*18-i-1
+            let b = band*18+i
+            let factor = 1.0/std.f64.sqrt(1.0+cross[i]*cross[i])
+            let lo = lines[a]
+            let hi = lines[b]
+            lines[a] = (lo+cross[i]*hi)*factor
+            lines[b] = (hi-cross[i]*lo)*factor
+        }
+    }
+    lines
+}
+
+@derive(Copy)
+struct Quantized { pairs: u64, book: u64, extra: u64, cost: u64 }
+
+fn quantize(powers: Vec<f64>, gain: u64, mut q: [u64]) -> Quantized {
+    let factor = std.f64.pow(2.0,(210.0-gain.to_f64())*0.1875)
+    let peak = 0u64
+    let pairs = 0u64
+    for i in 0u64..576 {
+        let v = (powers[i]*factor+0.4054).to_u64()
+        if v > 8206 { return Quantized { pairs: 0,book: 0,extra: 0,cost: 10000 } }
+        q[i] = v
+        if v > peak { peak = v }
+        if v > 0 { pairs = i/2+1 }
+    }
+    let linbits: [u64;8] = [1,2,3,4,6,8,10,13]
+    let idx = 0u64
+    while peak >= 15+(1u64 << linbits[idx]) { idx += 1 }
+    let extra = linbits[idx]
+    let cost = 0u64
+    for i in 0..pairs {
+        let x = q[i*2]
+        let y = q[i*2+1]
+        cost += PAIR_LENGTHS[std.num.min(x,15)*16+std.num.min(y,15)].to_u64()
+        if x > 0 { cost += 1 }
+        if y > 0 { cost += 1 }
+        if x >= 15 { cost += extra }
+        if y >= 15 { cost += extra }
+    }
+    Quantized { pairs,book: 16+idx,extra,cost }
+}
+
+fn write_granule(lines: Vec<f64>, budget: u64, mut side: BitSink, mut main: BitSink) {
+    let powers: Vec<f64> = []
+    for v in lines {
+        let a = std.f64.abs(v)
+        powers.push(std.f64.sqrt(a*std.f64.sqrt(a)))
+    }
+    let q: [u64;576] = [0;576]
+    let lo = 64u64
+    let hi = 255u64
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if quantize(powers,mid,mut q).cost <= budget { hi = mid } else { lo = mid+1 }
+    }
+    let plan = quantize(powers,lo,mut q)
+    side.put(plan.cost,12)
+    side.put(plan.pairs,9)
+    side.put(lo,8)
+    side.put(0,5)
+    for i in 0u64..3 { side.put(plan.book,5) }
+    side.put(0,10)
+    for i in 0..plan.pairs {
+        let pair = std.num.min(q[2*i],15)*16+std.num.min(q[2*i+1],15)
+        main.put(PAIR_CODES[pair].to_u64(),PAIR_LENGTHS[pair].to_u64())
+        for j in 2*i..2*i+2 {
+            if q[j] >= 15 { main.put(q[j]-15,plan.extra) }
+            if q[j] > 0 { main.put(if lines[j] < 0.0 { 1 } else { 0 },1) }
+        }
+    }
+}
+
+fn encode_mp3(pcm: [u8], hz: u32, channels: u16) -> Vec<u8> fails { std.Malformed } {
+    let rate = hz.to_u64()
+    let freq = match rate { 44100 => 0u64, 48000 => 1u64, 32000 => 2u64, _ => fail std.Malformed { at: 0 } }
+    let ch = channels.to_u64()
+    if ch < 1 || ch > 2 || pcm.len == 0 || pcm.len%(ch*2) != 0 { fail std.Malformed { at: 0 } }
+    let count = pcm.len/(ch*2)
+    let frames = (count+1057+1151)/1152
+    let padding = frames*1152-count-528
+    let header = 0xfffbe000u64 | (freq << 10) | (if ch == 1 { 192u64 } else { 0u64 })
+    let overhead = if ch == 1 { 21u64 } else { 36u64 }
+    let bank = split_new()
+    let basis = mp3_basis()
+    let out = std.bytes.Bytes.new()
+    // The Info frame records the encoder delay and end padding for gapless readers.
+    out.push_u32_be(header.to_u32())
+    while out.len() < overhead { out.push_byte(0) }
+    out.push_str("Info")
+    out.push_u32_be(3)
+    out.push_u32_be(frames.to_u32())
+    let base = 46080000/rate
+    out.push_u32_be((base+frames*46080000/rate).to_u32())
+    out.push_str("LavfBlood")
+    for i in 0u64..12 { out.push_byte(0) }
+    out.push_u24_be(((528u64 << 12) | padding).to_u32())
+    while out.len() < base { out.push_byte(0) }
+    for f in 0..frames {
+        let size = ((f+1)*46080000)/rate - (f*46080000)/rate
+        let end = out.len()+size
+        out.push_u32_be((header | ((size-base)<<9)).to_u32())
+        let side = BitSink { data: [], bits: 0 }
+        let main = BitSink { data: [], bits: 0 }
+        side.put(0,if ch == 1 { 18 } else { 20 })
+        let budget = std.num.min(4095u64,(size-overhead)*8/(2*ch))
+        for g in 0u64..2 {
+            for c in 0..ch {
+                let lines = spectrum(bank,basis,pcm,ch,c,f*1152+g*576)
+                write_granule(lines,budget,mut side,mut main)
+            }
+        }
+        out.push_bytes(side.data.view_of())
+        out.push_bytes(main.data.view_of())
+        if out.len() > end { fail std.Malformed { at: f } }
+        while out.len() < end { out.push_byte(0) }
+    }
+    out.into_vec()
+}

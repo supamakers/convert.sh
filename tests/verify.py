@@ -195,12 +195,20 @@ def all_images():
     Path("grid.ppm").write_bytes(
         b"P6\n97 65\n255\n" + bytes(v for v in gray for _ in range(3))
     )
-    group = ["png", "jpeg", "webp", "gif", "bmp", "qoi", "ppm"]
+    group = ["png", "jpeg", "webp", "gif", "bmp", "qoi", "ico", "tga", "ff", "ppm"]
     for f in group[:-1]:
         convert("grid.ppm", "grid." + f)
-    for src in group:
-        expected = pixels("grid." + src)
-        for dst in group + ["ff", "pbm", "pgm"]:
+    Path("grid.svg").write_text(
+        '<svg width="97" height="65" xmlns="http://www.w3.org/2000/svg"><rect width="97" height="65" fill="black"/><rect width="48" height="65" fill="white"/></svg>'
+    )
+    for src in group + ["svg"]:
+        if src == "svg":
+            expected = (bytes([255]) * 4 * 48 + bytes([0, 0, 0, 255]) * 49) * 65
+        elif src == "ff":
+            expected = pixels("grid.ppm")
+        else:
+            expected = pixels("grid." + src)
+        for dst in group + ["pbm", "pgm"]:
             if src == dst:
                 continue
             output = "grid-" + src + "." + dst
@@ -223,7 +231,43 @@ def all_images():
                 dst,
                 diff,
             )
-    print("All 63 image routes OK")
+    Path("vector.svg").write_text(
+        """<svg viewBox="0 0 256 32" xmlns="http://www.w3.org/2000/svg">
+        <defs><linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs>
+        <g transform="translate(8,8)"><path d="M0 0H240V16H0Z" fill="url(#g)"/></g></svg>"""
+    )
+    convert("vector.svg", "vector.png")
+    rgba = pixels("vector.png")
+    assert len(rgba) == 256 * 32 * 4 and rgba[3] == 0
+    left = (256 * 12 + 10) * 4
+    right = (256 * 12 + 245) * 4
+    assert rgba[left] > 240 and rgba[right + 2] > 240
+    for ext in ["tga", "ff", "ico"]:
+        convert("vector.png", "vector." + ext)
+        convert("vector." + ext, "back-" + ext + ".png")
+        assert pixels("back-" + ext + ".png") == rgba
+        Path("bad." + ext).write_bytes(Path("vector." + ext).read_bytes()[:-1])
+        convert("bad." + ext, "reject.png", 5)
+        assert not Path("reject.png").exists()
+    for doc in [
+        "<svg><text>Hello</text></svg>",
+        "<svg><g></svg>",
+        '<svg><image href="https://example.org/x"/></svg>',
+        '<svg width="8192" height="8192"/>',
+    ]:
+        Path("bad.svg").write_text(doc)
+        convert("bad.svg", "reject.png", 5)
+        assert not Path("reject.png").exists()
+    Path("bottom.tga").write_bytes(
+        struct.pack("<BBB9xHHBB", 0, 0, 2, 1, 2, 24, 0) + bytes([255, 0, 0, 0, 0, 255])
+    )
+    convert("bottom.tga", "top.png")
+    assert pixels("top.png") == bytes([255, 0, 0, 255, 0, 0, 255, 255])
+    Path("wide.svg").write_text('<svg width="257" height="1"/>')
+    convert("wide.svg", "wide.ico", 5)
+    print(
+        "122 image routes, gradients, transparency, dimensions and unsupported SVG elements OK"
+    )
 
 
 def byte_pairs():
@@ -349,6 +393,8 @@ def agent_flow():
         )
 
     assert call("doctor")["native"]
+    assert call("plan", "compound.tar.gz", "--to", "tar")["output"] == "compound.tar"
+    assert call("plan", "bundle.tar", "--to", "tar.gz")["output"] == "bundle.tar.gz"
     assert "webp" in call("formats", "--from", "JPG")["routes"][0]["targets"]
     dest = Path("sample.jsonl")
     assert (
@@ -387,6 +433,9 @@ with tempfile.TemporaryDirectory() as d:
     data_files()
     byte_pairs()
     all_images()
+    import archives
+
+    archives.archives(exercise, convert)
     negative_cases()
     agent_flow()
     catalog = json.loads(subprocess.check_output([exe, "formats"]))

@@ -1,6 +1,6 @@
 Package {
     name: "convertsh"
-    version: "0.1.0-alpha.5"
+    version: "0.1.0-alpha.6"
     entry: "convertsh.main"
     deps: [
         Dep { name: "toml", source: .Blood, caps: [] }
@@ -15,6 +15,12 @@ Package {
         Dep { name: "mp3file", caps: [] }
         Dep { name: "mp4read", caps: [] }
         Dep { name: "aac", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "aac" }, caps: [] }
+        Dep { name: "avcenc", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "avcenc" }, caps: [] }
+        Dep { name: "avc", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "avc" }, caps: [.Scheduler] }
+        Dep { name: "mp2dec", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "mp2dec" }, caps: [] }
+        Dep { name: "tar", source: .Blood, caps: [] }
+        Dep { name: "svg", source: .Blood, caps: [] }
+        Dep { name: "xz", source: .Blood, caps: [] }
         Dep { name: "mkvwrite", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "mkvwrite" }, caps: [.Fs] }
         Dep { name: "aacenc", caps: [] }
         Dep { name: "mp4write", caps: [] }

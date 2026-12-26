@@ -1,0 +1,111 @@
+namespace convertsh
+
+fn render_svg(data: [u8]) -> image.Image fails { svg.Error, xml.Error, std.Malformed } {
+    let skip = if data.len >= 3 && std.bytes.eq(data[..3],b"\xef\xbb\xbf") { 3u64 } else { 0u64 }
+    let doc = data[skip..]
+    let scan = xml.Scanner.new()
+    scan.try_push(doc)?
+    scan.finish()
+    let p = Part { scan: move scan, stack: [], root: "svg", started: false }
+    let supported: Vec<str> = ["svg","g","defs","title","desc","symbol","a","use","path","rect","circle","ellipse",
+        "line","polygon","polyline","linearGradient","stop"]
+    while p.read()? is .Some(t) {
+        if !(t.kind is .StartTag || t.kind is .EmptyTag) { continue }
+        let b = p.scan.buffer()
+        if !has(supported,std.text.from_utf8_slice(t.qualified(b))?) { fail std.Malformed { at: t.start } }
+        let attrs = t.attrs(b)
+        while attrs.next(b) is .Some(a) {
+            if (a.named(b,"href") && !a.value(b).starts_with("#")) || a.named(b,"filter") ||
+                a.named(b,"mask") || a.named(b,"clip-path") || a.named(b,"stroke-dasharray") {
+                fail std.Malformed { at: t.start }
+            }
+        }
+    }
+    let vp = svg.probe_svg_viewport(doc,0,0)?
+    if vp.width == 0 || vp.height == 0 || vp.width > 16777216/vp.height { fail std.Malformed { at: 0 } }
+    let surf = svg.render(doc,vp.width,vp.height)?
+    image.Image { w: surf.width.to_u32(), h: surf.height.to_u32(), pixels: move surf.pixels }
+}
+
+fn read_farbfeld(b: [u8]) -> image.Image fails { std.Malformed } {
+    if b.len < 16 || !std.bytes.eq(b[..8],"farbfeld") { fail std.Malformed { at: 0 } }
+    let w = std.bytes.load_u32_be(b,8)
+    let h = std.bytes.load_u32_be(b,12)
+    let count = w.to_u64()*h.to_u64()
+    if count == 0 || count > 16777216 || b.len != 16+8*count { fail std.Malformed { at: 8 } }
+    let pixels: Vec<u8> = Vec.with_capacity(4*count)
+    for i in 0..4*count {
+        pixels.push(((std.bytes.load_u16_be(b,16+2*i).to_u32()+128)/257).to_u8())
+    }
+    image.Image { w,h,pixels: move pixels }
+}
+
+/// One PNG-backed Windows icon. Zero encodes a dimension of 256 in ICONDIRENTRY.
+fn read_icon(b: [u8]) -> image.Image fails { std.Malformed, image.Error } {
+    if b.len < 30 || !std.bytes.eq(b[..6],b"\x00\x00\x01\x00\x01\x00") ||
+        b[9] != 0 || std.bytes.load_u32_le(b,18) != 22 || std.bytes.load_u32_le(b,14).to_u64() != b.len-22 ||
+        !std.bytes.eq(b[22..30],b"\x89PNG\r\n\x1a\n") { fail std.Malformed { at: 0 } }
+    let img = image.decode(b[22..],image.Caps { max_pixels: 65536 })?
+    if img.w > 256 || img.h > 256 || img.w%256 != b[6].to_u32() || img.h%256 != b[7].to_u32() {
+        fail std.Malformed { at: 6 }
+    }
+    move img
+}
+
+fn write_icon(img: image.Image) -> Vec<u8> fails { image.Error } {
+    if img.w > 256 || img.h > 256 { fail image.Error.Unsupported }
+    let png = image.png_encode(img)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x00\x00\x01\x00\x01\x00")
+    out.push_byte((img.w%256).to_u8())
+    out.push_byte((img.h%256).to_u8())
+    out.push_bytes(b"\x00\x00\x01\x00\x20\x00")
+    out.push_u32_le(png.len().to_u32())
+    out.push_u32_le(22)
+    out.push_bytes(png.view_of())
+    out.into_vec()
+}
+
+/// Uncompressed true-color TGA with either vertical or horizontal origin.
+fn read_tga(b: [u8]) -> image.Image fails { std.Malformed } {
+    if b.len < 18 || b[1] != 0 || b[2] != 2 || b[17]&192 != 0 ||
+        !((b[16] == 24 && b[17]&15 == 0) || (b[16] == 32 && b[17]&15 == 8)) { fail std.Malformed { at: 0 } }
+    let w = std.bytes.load_u16_le(b,12).to_u64()
+    let h = std.bytes.load_u16_le(b,14).to_u64()
+    let start = 18+b[0].to_u64()
+    let step = b[16].to_u64()/8
+    if w*h == 0 || w*h > 16777216 || start+step*w*h > b.len { fail std.Malformed { at: 12 } }
+    let pixels: Vec<u8> = Vec.with_capacity(w*h*4)
+    for y in 0..h {
+        let row = if b[17]&32 == 0 { h-1-y } else { y }
+        for x in 0..w {
+            let col = if b[17]&16 == 0 { x } else { w-1-x }
+            let pos = start+(row*w+col)*step
+            pixels.push(b[pos+2])
+            pixels.push(b[pos+1])
+            pixels.push(b[pos])
+            pixels.push(if step == 4 { b[pos+3] } else { 255 })
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+}
+
+fn write_tga(img: image.Image) -> Vec<u8> fails { image.Error } {
+    if img.w > 65535 || img.h > 65535 { fail image.Error.Unsupported }
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(0)
+    out.push_byte(2)
+    for _ in 0..9 { out.push_byte(0) }
+    out.push_u16_le(img.w.to_u16())
+    out.push_u16_le(img.h.to_u16())
+    out.push_byte(32)
+    out.push_byte(40)
+    for i in 0..img.pixels.len()/4 {
+        let p = i*4
+        out.push_byte(img.pixels[p+2])
+        out.push_byte(img.pixels[p+1])
+        out.push_byte(img.pixels[p])
+        out.push_byte(img.pixels[p+3])
+    }
+    out.into_vec()
+}

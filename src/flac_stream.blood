@@ -1,0 +1,105 @@
+namespace convertsh
+
+/// The frame API consumes one complete packet. Search a bounded window for the
+/// next sync word with a zero CRC-16 remainder, then let the decoder validate it.
+fn flac_crc_table() -> [u32; 256] {
+    let table: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let v = i.to_u32() << 8
+        for _ in 0..8 {
+            v = ((v << 1) ^ (if (v & 32768) != 0 { 32773u32 } else { 0u32 })) & 65535
+        }
+        table[i] = v
+    }
+    table
+}
+
+fn next_frame(b: [u8], eof: bool, table: [u32], mut decoder: flac.Decoder, mut pcm: Vec<u8>)
+    -> (u64,flac.FrameInfo) fails { std.Malformed, flac.Error } {
+    let crc = 0u32
+    let attempts = 0u64
+    for i in 0..b.len {
+        if i >= 8 && crc == 0 && b[i] == 255 && i+1 < b.len && (b[i+1]&254) == 248 {
+            attempts += 1
+            if attempts > 16 { fail std.Malformed { at: i } }
+            let frame = try { decoder.decode_frame_into(b[..i],mut pcm)? } catch { flac.Error.Truncated | flac.Error.Malformed | flac.Error.ChecksumMismatch => continue, _ => ? }
+            return (i,frame)
+        }
+        crc = ((crc << 8)&65535) ^ table[((crc >> 8)^b[i].to_u32()).to_u64()]
+    }
+    if !eof { fail std.Malformed { at: b.len } }
+    (b.len,decoder.decode_frame_into(b,mut pcm)?)
+}
+
+fn stream_decode(input: std.os.Fd, output: std.os.Fd, length: u64, dst: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, flac.Error, std.Malformed } {
+    if length < 44 { fail std.Malformed { at: 0 } }
+    let at = 4u64
+    let blocks = 0u64
+    loop {
+        if at+4 > length || blocks >= 4096 { fail std.Malformed { at } }
+        let meta = std.sys.Fs.read_exact_at(input,at,4)?
+        at += 4+(std.bytes.load_u32_be(meta.view_of(),0)&0xffffff).to_u64()
+        if at >= length || at > 16777216 { fail std.Malformed { at } }
+        blocks += 1
+        if meta[0] >= 128 { break }
+    }
+    let header = std.sys.Fs.read_exact_at(input,0,at)?
+    let decoder = flac.Decoder.from_stream_header(header.view_of())?
+    let info = decoder.info()
+    let fmt = info.format
+    let min_block = std.bytes.load_u16_be(header.view_of(),8).to_u64()
+    let stride = frame_bytes(fmt.sample_rate,fmt.channels.to_u16(),fmt.bits_per_sample.to_u16())?.to_u64()
+    if info.samples_per_channel > PCM_LIMIT/stride { fail std.Malformed { at } }
+    let span = Pcm { hz: fmt.sample_rate, channels: fmt.channels.to_u16(), bits: fmt.bits_per_sample.to_u16(), start: 0, size: 0 }
+    let initial = pcm_header(span,dst)?
+    std.sys.Fs.write_all(output,initial.view_of())?
+    let checksum = StreamMd5 {}
+    let table = flac_crc_table()
+    let buf = std.bytes.Bytes.with_capacity(2097152)
+    let swapped = std.bytes.Bytes.new()
+    let pcm: Vec<u8> = []
+    let frames = 0u64
+    let samples = 0u64
+    let strategy = 0u8
+    while at < length {
+        let n = if length-at > 2097152 { 2097152u64 } else { length-at }
+        read_block(input,at,n,mut buf)?
+        let b = buf.view_of()
+        let i = 0u64
+        let eof = at+n == length
+        while i < n && (eof || i < 1048576) {
+            if n-i < 8 { fail std.Malformed { at } }
+            if frames == 0 { strategy = b[i+1] }
+            if b[i+1] != strategy { fail std.Malformed { at } }
+            let (used,frame) = next_frame(b[i..],eof,table,mut decoder,mut pcm)?
+            i += used
+            let valid = match frame.position {
+                .Frame(index) => index == frames,
+                .Sample(index) => index == samples,
+            }
+            if !valid || (at+i < length && frame.samples_per_channel < min_block) ||
+                pcm.len() > PCM_LIMIT-span.size { fail std.Malformed { at } }
+            samples += frame.samples_per_channel
+            frames += 1
+            span.size += pcm.len()
+            md5_update(mut checksum,pcm.view_of())
+            if dst == "wav" { std.sys.Fs.write_all(output,pcm.view_of())? }
+            else {
+                swapped.clear()
+                swap_pcm(pcm.view_of(),span.bits,mut swapped)
+                std.sys.Fs.write_all(output,swapped.view_of())?
+            }
+        }
+        at += i
+    }
+    let none: [u8;16] = [0;16]
+    let digest = header.view_of()[26..42]
+    if (info.samples_per_channel != 0 && samples != info.samples_per_channel) ||
+        (!std.bytes.eq(digest,none) && !std.bytes.eq(digest,md5_digest(checksum))) {
+        fail std.Malformed { at }
+    }
+    if span.size%2 != 0 && dst != "au" { std.sys.Fs.write_all(output,b"\x00")? }
+    let final_header = pcm_header(span,dst)?
+    if std.sys.Fs.write_at(output,0,final_header.view_of())? != initial.len() { fail std.sys.io(.Invalid,"") }
+}

@@ -1,16 +1,18 @@
 namespace convertsh
 
-pub const VERSION: str = "0.1.0-alpha.5"
+pub const VERSION: str = "0.1.0-alpha.6"
 
-fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm"] }
+fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm","ff","ico","tga"] }
 fn audio_formats() -> Vec<str> { ["wav","flac","aiff","au"] }
+fn archives() -> Vec<str> { ["zip","tar","tgz","tzst","txz"] }
 fn binary() -> Vec<str> { ["bin","base64","hex","gz","zlib","deflate","zst"] }
 
 fn formats() -> Vec<str> {
     let all = images()
+    for name in archives() { all.push(name.clone()) }
     for name in binary() { all.push(name.clone()) }
     for name in audio_formats() { all.push(name.clone()) }
-    for name in ["pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","pgm","pbm","ff","docx","pptx","xlsx","y4m","mkv","mp3","aac","m4a","mp4"] {
+    for name in ["pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","pgm","pbm","svg","docx","pptx","xlsx","y4m","mkv","mp3","aac","m4a","mp4"] {
         all.push(name.clone())
     }
     all
@@ -25,6 +27,9 @@ fn canonical(name: str) -> str {
         "markdown" => "md",
         "htm" => "html",
         "ndjson" => "jsonl",
+        "tar.gz" => "tgz",
+        "tar.zst" => "tzst",
+        "tar.xz" => "txz",
         "gzip" => "gz",
         "zstd" => "zst",
         "webvtt" => "vtt",
@@ -34,6 +39,10 @@ fn canonical(name: str) -> str {
 }
 
 fn extension(path: str) -> str {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".tar.gz") { return "tgz" }
+    if lower.ends_with(".tar.xz") { return "txz" }
+    if lower.ends_with(".tar.zst") { return "tzst" }
     canonical(std.path.extension(path) ?? "")
 }
 
@@ -44,8 +53,11 @@ fn has(names: Vec<str>, name: str) -> bool {
 
 fn engine_for(src: str, dst: str) -> str {
     if src == dst { return "" }
+    if has(archives(),src) && has(archives(),dst) && dst != "txz" { return "blood.archive" }
+    if dst == "mp3" && (has(audio_formats(),src) || aac_target(src) || src == "mp4") { return "blood.mpeg" }
+    if ((src == "mkv" || src == "y4m") && dst == "mp4") || (src == "mp4" && dst == "y4m") { return "blood.avc" }
     if src == "mp4" && dst == "mkv" { return "blood.remux" }
-    if has(images(),src) && (has(images(),dst) || dst == "pgm" || dst == "pbm" || dst == "ff") { return "blood.image" }
+    if (src == "svg" || has(images(),src)) && (has(images(),dst) || dst == "pgm" || dst == "pbm") { return "blood.image" }
     if (src == "y4m" && dst == "mkv") || (src == "mkv" && dst == "y4m") { return "blood.ffv1" }
     if has(["mp3","aac","m4a","mp4"],src) && (has(audio_formats(),dst) || aac_target(dst)) { return "blood.mpeg" }
     if has(audio_formats(),src) && aac_target(dst) { return "blood.mpeg" }
@@ -67,6 +79,7 @@ fn engine_for(src: str, dst: str) -> str {
 fn explain(engine: str, src: str, dst: str) -> str {
     if engine == "blood.mpeg" {
         let intro = if src == "mp4" || src == "m4a" { "Extract one AAC track. Video and other tracks omitted. " } else { "" }
+        if dst == "mp3" { return "${intro}Experimental lossy MP3 at 320 kbps. Mono or stereo, 32, 44.1 or 48 kHz only. 24-bit reduced to 16. Tags omitted. 64 MiB input and PCM limits." }
         if aac_target(dst) {
             let method = if src == "mp4" || aac_target(src) { "Copy AAC packets without re-encoding." } else { "Lossy AAC-LC encoding from PCM16. 24-bit inputs reduced to 16 bits." }
             let tail = if dst == "aac" { " ADTS cannot retain gapless trimming." } else { "" }
@@ -75,8 +88,10 @@ fn explain(engine: str, src: str, dst: str) -> str {
         return "${intro}Decode to 16-bit mono or stereo. Tags omitted. Input and decoded PCM each limited to 64 MiB."
     }
     if engine == "blood.image" {
-        let common = "First frame, 8-bit channels. Orientation, profiles and metadata omitted."
+        let common = if src == "svg" { "SVG subset at intrinsic size. Unsupported styling may be omitted. Check the rendering." }
+            else { "First frame, 8-bit channels. Orientation, profiles and metadata omitted." }
         let extra = match dst {
+            "ico" => " Single PNG icon up to 256 by 256.",
             "jpeg" => " Lossy quality 90. Requires opaque pixels.",
             "gif" => " Requires up to 256 exact colors and binary alpha.",
             "ppm" => " Requires opaque pixels.",
@@ -87,9 +102,11 @@ fn explain(engine: str, src: str, dst: str) -> str {
         return "${common}${extra}"
     }
     match engine {
+        "blood.archive" => "Regular files and directories only. Paths normalized. Permissions, timestamps and metadata discarded. 4096 entries, 64 MiB archive and unpacked limit.",
+        "blood.avc" => "Silent constant-rate 8-bit YUV420 only. H.264 MP4, raw Y4M or FFV1 MKV input. No audio or metadata. 64 MiB input and raw video limit.",
         "blood.remux" => "Copy one H.264 video track and optional AAC-LC audio to MKV. Millisecond timing. Metadata omitted. 64 MiB input limit.",
         "blood.ffv1" => "Single silent FFV1 v3 video track. Progressive constant-rate 8-bit YUV420 only. Metadata omitted.",
-        "blood.audio" => "FLAC input and decoded samples each limited to 64 MiB. Lossless 16/24-bit mono or stereo. Sample rate preserved. Metadata discarded.",
+        "blood.audio" => "Streaming PCM or FLAC. Input and decoded samples each limited to 2 GiB. Lossless 16/24-bit mono or stereo. Sample rate preserved. Metadata discarded.",
         "blood.office" => "Body paragraphs in document or slide order. Layout, images, notes and formatting omitted. No OCR.",
         "blood.docx" => "Plain UTF-8 text to Word. One paragraph per line.",
         "blood.xlsx" => "One worksheet with literal text cells. All rows must have equal width.",
@@ -131,7 +148,7 @@ fn catalog(filter: str) -> Capabilities {
 test "aliases are canonical and unsupported pairs are absent" {
     assert extension("/tmp/MY PHOTO.JPG") == "jpeg"
     assert engine_for("flac","wav") == "blood.audio"
-    assert engine_for("wav","mp3").is_empty()
+    assert engine_for("wav","mp3") == "blood.mpeg"
     assert engine_for("png","png").is_empty()
-    assert catalog("wav").pairs == 5
+    assert catalog("wav").pairs == 6
 }

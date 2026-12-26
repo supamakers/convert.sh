@@ -97,6 +97,7 @@ def check(exe):
         ("large.aiff", "large.au"),
         ("large.au", "large.wav"),
         ("large.aiff", "encoded.flac"),
+        ("encoded.flac", "decoded.wav"),
     ]:
         res = call(inp, out)
         assert res["status"] == "ok" and res["bytes"] == Path(out).stat().st_size
@@ -107,12 +108,48 @@ def check(exe):
         f.truncate(2**31 + 1)
     assert call("plan", "cap.au", "cap.wav", code=3)["status"] == "too_large"
     assert not Path("cap.wav").exists()
-    # The old decoder limit still applies to FLAC files, including compressed data.
+    # Force an independently encoded FLAC beyond the previous input ceiling.
+    with open("noise.raw", "wb") as f:
+        rng = random.Random(45)
+        for _ in range(69):
+            f.write(rng.randbytes(1048576))
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "s24le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-i",
+            "noise.raw",
+            "noise.flac",
+        ],
+        check=True,
+    )
+    assert Path("noise.flac").stat().st_size > 67108864
+    call("noise.flac", "noise.au")
+    assert decoded_hash("noise.au") == decoded_hash("noise.flac")
+    with open("encoded.flac", "r+b") as f:
+        f.seek(26)
+        f.write(bytes([17]) * 16)
+    assert (
+        call("encoded.flac", "bad.wav", code=5)["status"]
+        == "invalid_or_unsupported_input"
+    )
+    assert not Path("bad.wav").exists()
+    with open("noise.flac", "r+b") as f:
+        f.truncate(f.seek(0, 2) - 1)
+    call("noise.flac", "bad.aiff", code=5)
+    assert not Path("bad.aiff").exists()
     with open("cap.flac", "wb") as f:
-        f.truncate(67108865)
+        f.truncate(2**31 + 1)
     assert call("plan", "cap.flac", "cap.wav", code=3)["status"] == "too_large"
     print(
-        "72 MiB PCM24 streaming, decoded hashes, failed-write cleanup and file limits OK"
+        "Streaming PCM24 and FLAC over 64 MiB, decoded hashes, failed-write cleanup and limits OK"
     )
 
 
