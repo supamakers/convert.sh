@@ -285,7 +285,29 @@ def large_media(call, decoded_hash):
     assert digest("restored.mp4") == digest("over.mp4")
     call("over.mkv", "partial.mp4", code=3, limited=True)
     assert not Path("partial.mp4").exists()
+    ff("-i", "over.mp4", "-c", "copy", "large11.mov")
+    assert Path("large11.mov").stat().st_size > 67108864
+    assert call("large11.mov", "mov11.mp4")["bytes"] > 67108864
+    assert digest("mov11.mp4") == digest("large11.mov")
+    for src, target in [
+        ("large11.mov", "partial.mp4"),
+        ("over.mkv", "partial.m4a"),
+        ("over.mkv", "partial.wav"),
+        ("over.mkv", "partial.mp3"),
+    ]:
+        call(src, target, code=3, limited=True)
+        assert not Path(target).exists()
     call("over.mp4", "over.m4a")
+    call("over.mkv", "extracted11.m4a")
+    call("over.mkv", "extracted11.wav")
+    call("over.mkv", "extracted11.mp3")
+    call("over.mp4", "reference11.wav")
+    assert Path("extracted11.wav").read_bytes() == Path("reference11.wav").read_bytes()
+    call("reference11.wav", "reference11.mp3")
+    assert Path("extracted11.mp3").read_bytes() == Path("reference11.mp3").read_bytes()
+    print(
+        "Large MOV and MKV streaming, MP3 window boundaries and failed-write cleanup OK"
+    )
     for stream in ["v", "a"]:
 
         def packet_hash(p):
@@ -305,8 +327,10 @@ def large_media(call, decoded_hash):
 
         assert packet_hash("over.mkv") == packet_hash("over.mp4")
         assert packet_hash("restored.mp4") == packet_hash("over.mp4")
+        assert packet_hash("mov11.mp4") == packet_hash("large11.mov")
         if stream == "a":
             assert packet_hash("over.m4a") == packet_hash("over.mp4")
+            assert packet_hash("extracted11.m4a") == packet_hash("over.mp4")
     call("over.mp4", "partial.mkv", code=3, limited=True)
     assert not Path("partial.mkv").exists()
     print(

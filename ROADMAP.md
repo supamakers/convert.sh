@@ -14,7 +14,8 @@ The project prioritizes trusted local files, a consistent JSON interface and nat
    - **Streaming, video codecs and EPUB · alpha.8** — 55 labels, 308 tested directions. Fifty routes stream, including AAC-LC, H.264 MP4/MOV → MKV and Y4M → FFV1. Native VP8, VP9, Opus and raw HEVC support is directional. EPUB 3 creation and linear XHTML reading landed.
    - **Native codec options and large reverse conversions · alpha.9** — 55 labels, 318 tested directions. 55 routes accept 2 GiB inputs. HEVC container support, WebM audio preservation, native lossless VP9 and AV1 keyframes, AV1 decoding, experimental mono Opus encoding and streaming MP4, MOV and MKV → Y4M.
    - **Stereo and inter-frame video · alpha.10** — 55 labels, 319 tested directions. 57 routes accept 2 GiB inputs. Stereo Opus, lossless VP9 and AV1 previous-frame prediction, streaming MKV → MP4 with AAC, HEVC in MKV and quarter-turn camera orientation.
-   - **Next** — stream MKV audio extraction, stream MOV → MP4, add 44.1 kHz → 48 kHz resampling for Opus, support animated GIF frame extraction and add TIFF image input.
+   - **Streaming audio and camera files, GIF and TIFF · alpha.11** — 56 labels, 332 tested directions. 69 routes accept 2 GiB inputs. MKV audio extraction, streaming MOV → MP4, streaming AAC-LC → MP3, 44.1 kHz Opus input, GIF frame selection and ZIP export, and classic TIFF reading.
+   - **Next** — add TIFF output, multipage TIFF extraction, animated WebP frame extraction, JPEG orientation correction and FLAC → Opus.
 4. **Rendering and specialist formats** — expand SVG styling and text rendering, add Office layout, richer ebook structure and 3D formats, and test interoperability on real-world archives.
 
 ## How to count support

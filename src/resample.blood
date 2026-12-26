@@ -1,0 +1,44 @@
+namespace convertsh
+
+/// 44100 to 48000 Hz. The source advances by exactly 147 samples every
+/// 160 output samples. Cache one normalized Blackman-windowed sinc per
+/// fractional phase. Centering the kernel avoids adding filter delay.
+fn to_opus_rate(pcm: [u8],channels: u64) -> Vec<u8> fails { std.Malformed } {
+    if channels < 1 || channels > 2 || pcm.len == 0 || pcm.len%(2*channels) != 0 {
+        fail std.Malformed { at:0 }
+    }
+    let n = pcm.len/(2*channels)
+    let count = (n*160+73)/147
+    if count*channels*2 > 67108000 { fail std.Malformed { at:n } }
+    let pi = 3.141592653589793
+    let kernel: Vec<f64> = []
+    for phase in 0u64..160 {
+        let sum = 0.0
+        for k in 0u64..64 {
+            let x = k.to_f64()-31.0-phase.to_f64()/160.0
+            let a = pi*x/32.0
+            let window = 0.42+0.5*std.f64.cos(a)+0.08*std.f64.cos(2.0*a)
+            let t = pi*x*0.94
+            let weight = window*(if t == 0.0 { 1.0 } else { std.f64.sin(t)/t })
+            kernel.push(weight)
+            sum += weight
+        }
+        for i in phase*64..phase*64+64 { kernel[i] = kernel[i]/sum }
+    }
+    let out = std.bytes.Bytes.with_capacity(count*channels*2)
+    for i in 0..count {
+        let center = i*147/160
+        let base = (i*147%160)*64
+        for ch in 0..channels {
+            let sample = 0.0
+            for k in 0u64..64 {
+                let j = std.num.clamp(center+k,31,n+30)-31
+                let value = std.bytes.load_u16_le(pcm,2*(j*channels+ch)).to_i16()
+                sample += value.to_f64()*kernel[base+k]
+            }
+            let rounded = std.f64.clamp(std.f64.round_ties_even(sample),-32768.0,32767.0)
+            out.push_u16_le(rounded.to_i16().to_u16())
+        }
+    }
+    out.into_vec()
+}

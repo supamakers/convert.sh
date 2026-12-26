@@ -142,26 +142,6 @@ fn stream_movie(input: std.os.Fd,output: std.os.Fd,length: u64,raw: bool)
     else { stream_avc(input,output,idx)? }
 }
 
-/// Reconstruct exact CFR tick offsets from the validated presentation order.
-fn copy_hevc(move m: mp4read.Movie) -> Vec<u8> fails { mp4write.Error, std.Malformed } {
-    let rate = rate_for_duration(m.frame_ns)?
-    let slots = display_slots(m,rate)?
-    let prefix = mp4write.hevc_prefix(m.config.view_of())?
-    let keys: Vec<bool> = []
-    let offsets: Vec<i64> = []
-    let n = m.packets.len()
-    for i in 0..n {
-        keys.push((mp4write.hevc_kinds(m.packets[i].view_of(),prefix)? & 0x3F0000) != 0)
-        offsets.push((slots[i].to_i64()-i.to_i64())*rate.den.to_i64())
-    }
-    let video = mp4write.HevcVideo {
-        width: m.width,height: m.height,tag: move m.hevc_tag,config: move m.config,extra: [],
-        scale: rate.num,packets: move m.packets,deltas: Vec.filled<u64>(n,rate.den),
-        offsets,keys,wait: 0,from: 0,length: n*rate.den,matrix: []
-    }
-    mp4write.mux_hevc(video,m.audio)?
-}
-
 /// Rotate luma and both half-resolution chroma planes independently.
 /// Keep each little-endian 10-bit sample together.
 fn orient(move pixels: Vec<u8>,w: u64,h: u64,step: u64,angle: u64) -> Vec<u8> fails { std.Malformed } {

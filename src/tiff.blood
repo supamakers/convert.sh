@@ -1,0 +1,197 @@
+namespace convertsh
+
+/// Classic TIFF, first image directory. Read only numeric fields needed
+/// for the raster. Metadata pointers are never followed.
+@derive(Copy)
+struct TiffDirectory { big: bool, start: u64, count: u64 }
+
+fn tiff_word(b: [u8],at: u64,big: bool) -> u64 {
+    if big { std.bytes.load_u16_be(b,at).to_u64() } else { std.bytes.load_u16_le(b,at).to_u64() }
+}
+
+fn tiff_long(b: [u8],at: u64,big: bool) -> u64 {
+    if big { std.bytes.load_u32_be(b,at).to_u64() } else { std.bytes.load_u32_le(b,at).to_u64() }
+}
+
+fn TiffDirectory.values(d: TiffDirectory,b: [u8],tag: u64,limit: u64) -> Vec<u64> fails { std.Malformed } {
+    let out: Vec<u64> = []
+    for i in 0..d.count {
+        let at = d.start+12*i
+        if tiff_word(b,at,d.big) != tag { continue }
+        let kind = tiff_word(b,at+2,d.big)
+        let n = tiff_long(b,at+4,d.big)
+        if !out.is_empty() || n == 0 || n > limit || (kind != 3 && kind != 4) { fail std.Malformed { at } }
+        let size = if kind == 3 { 2u64 } else { 4u64 }
+        let pos = if size*n <= 4 { at+8 } else { tiff_long(b,at+8,d.big) }
+        if pos+size*n > b.len { fail std.Malformed { at } }
+        for j in 0..n {
+            let p = pos+size*j
+            out.push(if size == 2 { tiff_word(b,p,d.big) } else { tiff_long(b,p,d.big) })
+        }
+    }
+    move out
+}
+
+fn TiffDirectory.value(d: TiffDirectory,b: [u8],tag: u64,fallback: u64) -> u64 fails { std.Malformed } {
+    let v = d.values(b,tag,1)?
+    if v.is_empty() { fallback } else { v[0] }
+}
+
+fn read_tiff(b: [u8]) -> image.Image fails { std.Malformed,std.compress.deflate.Error } {
+    if b.len < 14 { fail std.Malformed { at:0 } }
+    let big = std.bytes.eq(b[..2],"MM")
+    if (!big && !std.bytes.eq(b[..2],"II")) || tiff_word(b,2,big) != 42 { fail std.Malformed { at:0 } }
+    let at = tiff_long(b,4,big)
+    if at < 8 || at+2 > b.len { fail std.Malformed { at } }
+    let count = tiff_word(b,at,big)
+    if count > 4096 || at+6+count*12 > b.len { fail std.Malformed { at } }
+    let d = TiffDirectory { big,start:at+2,count }
+    let w = d.value(b,256,0)?
+    let h = d.value(b,257,0)?
+    let photo = d.value(b,262,99)?
+    let channels = d.value(b,277,1)?
+    let color = if photo == 2 { 3u64 } else { 1u64 }
+    let rows = d.value(b,278,h)?
+    let turn = d.value(b,274,1)?
+    let predictor = d.value(b,317,1)?
+    let codec = d.value(b,259,1)?
+    if w == 0 || h == 0 || w*h > 16777216 || rows == 0 || photo > 3 ||
+        turn < 1 || turn > 8 || channels < color || channels > color+1 ||
+        d.value(b,284,1)? != 1 || d.value(b,266,1)? != 1 || d.value(b,322,0)? != 0 {
+        fail std.Malformed { at }
+    }
+    let bits = d.values(b,258,channels)?
+    let depth = if bits.is_empty() { 1u64 } else { bits[0] }
+    for v in bits { if v != depth { fail std.Malformed { at } } }
+    for v in d.values(b,339,channels)? { if v != 1 { fail std.Malformed { at } } }
+    let extra = d.value(b,338,0)?
+    if (channels > color && extra != 1 && extra != 2) || (channels == color && extra != 0) ||
+        (depth != 8 && depth != 16 && !(channels == 1 && (depth == 1 || depth == 2 || depth == 4))) ||
+        (predictor != 1 && !(predictor == 2 && depth >= 8)) { fail std.Malformed { at } }
+    let levels = 1u64 << depth
+    let palette = d.values(b,320,3*levels)?
+    if photo == 3 && (palette.len() != levels*3 || channels != 1) { fail std.Malformed { at } }
+    for v in palette { if v > 65535 { fail std.Malformed { at } } }
+    let strips = (h+rows-1)/rows
+    if strips > 65536 { fail std.Malformed { at } }
+    let offsets = d.values(b,273,strips)?
+    let sizes = d.values(b,279,strips)?
+    if offsets.len() != strips || sizes.len() != strips { fail std.Malformed { at } }
+    let stride = (w*channels*depth+7)/8
+    let pixels = Vec.zeroed_u8(w*h*4)
+    let used = 0u64
+    for strip in 0..strips {
+        let offset = offsets[strip]
+        let size = sizes[strip]
+        let first = strip*rows
+        let lines = std.num.min(rows,h-first)
+        let expected = stride*lines
+        used += size
+        if offset < 8 || size == 0 || offset+size > b.len || used > 67108864 || expected > 67108864 {
+            fail std.Malformed { at:offset }
+        }
+        let data = b[offset..offset+size]
+        let raw = match codec {
+            1 => std.slice.to_vec(data),
+            5 => tiff_lzw(data,expected)?,
+            8 | 32946 => std.compress.deflate.inflate_zlib(data,std.compress.deflate.Options { max_out:expected })?,
+            32773 => unpack_bits(data,expected)?,
+            _ => fail std.Malformed { at:offset },
+        }
+        if raw.len() != expected { fail std.Malformed { at:offset } }
+        for row in 0..lines {
+            let y = first+row
+            let sample: [u64;4] = [0;4]
+            for x in 0..w {
+                for c in 0..channels {
+                    let bit = (x*channels+c)*depth
+                    let p = row*stride+bit/8
+                    let v = if depth == 16 { tiff_word(raw.view_of(),p,big) }
+                        else { (raw[p].to_u64() >> (8-depth-bit%8)) & (levels-1) }
+                    sample[c] = if predictor == 2 { (v+sample[c])%levels } else { v }
+                }
+                let dest = match turn {
+                    1 => y*w+x, 2 => y*w+(w-1-x), 3 => (h-1-y)*w+(w-1-x), 4 => (h-1-y)*w+x,
+                    5 => x*h+y, 6 => x*h+(h-1-y), 7 => (w-1-x)*h+(h-1-y), _ => (w-1-x)*h+y,
+                }
+                let max = levels-1
+                let alpha = if channels > color { sample[color] } else { max }
+                for c in 0u64..3 {
+                    if photo == 3 {
+                        pixels[4*dest+c] = (palette[levels*c+sample[0]] >> 8).to_u8()
+                    } else {
+                        let v = if photo == 2 { sample[c] } else if photo == 0 { max-sample[0] } else { sample[0] }
+                        if extra == 1 { v = if alpha == 0 { 0u64 } else { std.num.min(max,(v*max+alpha/2)/alpha) } }
+                        pixels[4*dest+c] = ((v*255+max/2)/max).to_u8()
+                    }
+                }
+                pixels[4*dest+3] = ((alpha*255+max/2)/max).to_u8()
+            }
+        }
+    }
+    image.Image { w:(if turn < 5 { w } else { h }).to_u32(),h:(if turn < 5 { h } else { w }).to_u32(),pixels:move pixels }
+}
+
+fn unpack_bits(b: [u8],expected: u64) -> Vec<u8> fails { std.Malformed } {
+    let out = Vec.with_capacity_u8(expected)
+    let at = 0u64
+    while at < b.len {
+        let cmd = b[at].to_u64()
+        at += 1
+        if cmd == 128 { continue }
+        let n = if cmd < 128 { cmd+1 } else { 257-cmd }
+        if out.len()+n > expected || at >= b.len { fail std.Malformed { at } }
+        if cmd < 128 {
+            if at+n > b.len { fail std.Malformed { at } }
+            out.push_bytes(b[at..at+n])
+            at += n
+        } else {
+            for _ in 0..n { out.push(b[at]) }
+            at += 1
+        }
+    }
+    move out
+}
+
+/// MSB-first TIFF LZW with early width changes. Each dictionary entry
+/// refers to an already expanded string followed by the next byte.
+/// Copying forward also handles the self-referencing next-code case.
+fn tiff_lzw(b: [u8],expected: u64) -> Vec<u8> fails { std.Malformed } {
+    let out = Vec.with_capacity_u8(expected)
+    let starts = Vec.filled<u64>(4096,0)
+    let lengths = Vec.filled<u64>(4096,0)
+    let next = 258u64
+    let width = 9u64
+    let bit = 0u64
+    let previous = 0u64
+    let have = false
+    loop {
+        if bit+width > b.len*8 { fail std.Malformed { at:bit/8 } }
+        let pos = bit/8
+        let word = (b[pos].to_u64()<<16) | (b[pos+1].to_u64()<<8)
+        if pos+2 < b.len { word = word | b[pos+2].to_u64() }
+        let code = (word >> (24-bit%8-width)) & ((1u64 << width)-1)
+        if bit == 0 && code != 256 { fail std.Malformed { at:0 } }
+        bit += width
+        if code == 257 { break }
+        if code == 256 { next = 258; width = 9; have = false; continue }
+        let start = out.len()
+        if start >= expected || code > next || (!have && code >= 256) { fail std.Malformed { at:pos } }
+        if code < 256 { out.push(code.to_u8()) }
+        else {
+            let from = if code == next { previous } else { starts[code] }
+            let n = if code == next { start-previous+1 } else { lengths[code] }
+            if n == 0 || from >= start || start+n > expected { fail std.Malformed { at:pos } }
+            for j in 0..n { out.push(out[from+j]) }
+        }
+        if have && next < 4096 {
+            starts[next] = previous
+            lengths[next] = start-previous+1
+            next += 1
+            if width < 12 && next+1 == (1u64 << width) { width += 1 }
+        }
+        previous = start
+        have = true
+    }
+    move out
+}

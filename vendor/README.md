@@ -27,6 +27,8 @@ The alpha.10 changes use the same Bloodmpeg sources and MIT notice.
 - The Matroska video index includes HEVC and AAC packet locations, delay and final padding. The new MP4 movie planner reuses track timing, sample tables and layout code without accumulating packet payloads.
 - The MP4 reader validates quarter-turn matrices. Container copies translate those rotations to and from Matroska projection roll. The CLI rotates decoded YUV planes for display.
 
+In alpha.11 the Matroska index can scan just the AAC track and skip video payloads. The MP4 layout planner now retains the source HEVC sample entry tag when streaming MOV into MP4. Both changes extend the existing pinned sources. GIF extraction uses the Blood image package. The TIFF decoder and PCM resampler are local implementations.
+
 The build also fetches the pinned AVC encoder and decoder, AAC, Layer II and Layer III decoders, VP8 encoder and decoder, VP9 and AV1 decoders, HEVC decoder and writer and shared helpers directly from that commit. The VP9, AV1 and HEVC implementations use the Blood task pool. No C adapters are built.
 
 The incremental FLAC signature verifier in `src/flac_checksum.blood` comes from `flac/md5.blood` in the locked Blood package. Only the namespace, header comment and visibility were adapted. See the [Blood license](../notices/Blood-MIT.txt).

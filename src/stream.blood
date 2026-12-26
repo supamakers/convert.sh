@@ -76,6 +76,10 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
     let size = try {
         if src == "y4m" { write_mkv(input,output,stat.len)? }
         else if src == "mkv" { stream_mkv(input,output,stat.len,dst)? }
+        else if src == "mov" && dst == "mp4" {
+            let idx = movie_index(input,stat.len,true)?
+            stream_mp4(input,output,idx,idx.movie.hevc_tag == "")?
+        }
         else if dst == "y4m" || dst == "hevc" { stream_movie(input,output,stat.len,dst == "hevc")? }
         else if dst == "mkv" { mp4_to_mkv(input,output,stat.len)? }
         else if streams_aac(src,dst) { stream_aac(input,output,stat.len,src,dst)? }
@@ -84,13 +88,16 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
         else {
             let s = read_pcm(input,stat.len,src)?
             if dst == "opus" {
-                if s.hz != 48000 || s.bits != 16 || s.size > 67108000 {
-                    fail opus.Error { reason: "Opus encoding requires 48 kHz mono or stereo PCM16 within 64 MiB" }
+                if (s.hz != 48000 && s.hz != 44100) || s.bits != 16 || s.size > 67108000 {
+                    fail opus.Error { reason: "Opus requires 44.1 or 48 kHz mono or stereo PCM16 within 64 MiB after resampling" }
                 }
                 let data = std.sys.Fs.read_exact_at(input,s.start,s.size)?
                 let pcm = std.bytes.Bytes.new()
                 little_pcm16(data.view_of(),s.bits,src != "wav",mut pcm)
-                let encoded = opus.encode_pcm(pcm.view_of(),s.channels.to_u64())?
+                let encoded = if s.hz == 44100 {
+                    let samples = to_opus_rate(pcm.view_of(),s.channels.to_u64())?
+                    opus.encode_pcm(samples.view_of(),s.channels.to_u64())?
+                } else { opus.encode_pcm(pcm.view_of(),s.channels.to_u64())? }
                 std.sys.Fs.write_all(output,encoded.view_of())?
             } else if aac_target(dst) { encode_aac_file(input,output,s,src != "wav",dst)? }
             else if dst == "mp3" { stream_mp3_encode(input,output,s,src != "wav")? }

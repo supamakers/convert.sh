@@ -33,8 +33,11 @@ fn raster(img: image.Image, dst: str) -> Vec<u8> {
     out.into_vec()
 }
 
-fn picture(data: [u8], src: str, dst: str) -> Vec<u8> fails { image.Error, xml.Error, svg.Error, std.Malformed } {
+fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { std.compress.deflate.Error, zip.Error, image.Error, xml.Error, svg.Error, std.Malformed } {
+    if src == "gif" && dst == "zip" { return gif_archive(data)? }
     let img = match src {
+        "gif" => gif_still(data,std.num.max(1,frame))?,
+        "tiff" => read_tiff(data)?,
         "svg" => render_svg(data)?,
         "ff" => read_farbfeld(data)?,
         "ico" => read_icon(data)?,

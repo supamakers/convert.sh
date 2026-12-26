@@ -15,6 +15,8 @@ pub struct VideoScan {
     packets: Vec<mp4read.Span> = []
     sound: Sound
     sounds: Vec<mp4read.Span> = []
+    audio_only: bool = false
+    video_number: u64 = 0
     steps: u64 = 0
 }
 
@@ -65,15 +67,15 @@ pub fn VideoScan.step(mut s: VideoScan,b: [u8],length: u64) fails { Error } {
             if time > MAX_CLUSTER_MS { fail Error { at,reason: "cluster timestamp too large" } }
             s.base = .Some(time)
         } else if e.id == 0xA0 && s.sound.number != 0 {
-            let .Some(track) = s.track else { fail Error { at,reason: "no track" } }
-            let (blk,pad) = group_block(b,e,s.base,track.number,s.sound)?
+            let (blk,pad) = group_block(b,e,s.base,s.video_number,s.sound)?
             s.add_audio(at,blk,pad)?
         } else if e.id == 0xAF || e.id == 0xA0 {
             fail Error { at,reason: "expected a video SimpleBlock" }
         } else if e.id == 0xA3 {
-            let .Some(track) = s.track else { fail Error { at,reason: "no track" } }
-            let block = read_block(b,e,s.base,track.number,s.sound.number)?
-            if block.track != track.number { s.add_audio(at,block,0)?; return }
+            let block = read_block(b,e,s.base,s.video_number,s.sound.number)?
+            if block.track == 0 { fail Error { at,reason:"invalid track number" } }
+            if block.track != s.video_number { s.add_audio(at,block,0)?; return }
+            if s.audio_only { return }
             let size = e.end-block.start
             if size > 67108864 || s.times.len() >= 1000000 { fail Error { at,reason: "video packet limit" } }
             s.times.push(block.time)
@@ -82,12 +84,16 @@ pub fn VideoScan.step(mut s: VideoScan,b: [u8],length: u64) fails { Error } {
     } else if e.id == INFO {
         check_info(b,e)?
     } else if e.id == TRACKS {
-        if s.track.is_some() { fail Error { at,reason: "duplicate tracks" } }
-        let (track,sound) = read_tracks(b,e)?
-        s.sound = move sound
-        s.track = .Some(move track)
+        if s.track.is_some() || s.sound.number != 0 { fail Error { at,reason: "duplicate tracks" } }
+        if s.audio_only { s.audio_tracks(b,e)? }
+        else {
+            let (track,sound) = read_tracks(b,e)?
+            s.video_number = track.number
+            s.sound = move sound
+            s.track = .Some(move track)
+        }
     } else if e.id == CLUSTER {
-        if s.track.is_none() { fail Error { at,reason: "cluster before tracks" } }
+        if s.track.is_none() && s.sound.number == 0 { fail Error { at,reason: "cluster before tracks" } }
         s.cluster_end = s.at
         s.unknown = e.unknown
         s.base = .None
@@ -106,4 +112,40 @@ pub fn finish_video(move s: VideoScan) -> (bool,mp4read.PacketIndex) fails { Err
     let m = mp4read.Movie { rotation:t.rotation,hevc_tag:if t.hevc { "hev1" } else { "" }, width:t.width,height:t.height,config:move t.config,frame_ns:t.frame_ns,
         times_ms:move s.times,packets:[],audio:move audio }
     (t.avc,mp4read.PacketIndex { movie:move m,video:move s.packets,sound:move s.sounds })
+}
+
+/// Audio extraction needs only the video track number. Avoid allocating
+/// video decoder state or collecting a potentially large video index.
+pub fn VideoScan.audio() -> VideoScan { VideoScan { sound:no_sound(),audio_only:true } }
+
+priv fn VideoScan.audio_tracks(mut s: VideoScan,b: [u8],tracks: Element) fails { Error } {
+    let at = tracks.start
+    while at < tracks.end {
+        let entry = child(b,at,tracks.end)?
+        if entry.id == 0xAE {
+            let kind = track_kind(b,entry)?
+            if kind == 2 && s.sound.number == 0 { s.sound = read_sound(b,entry)? }
+            else if kind == 1 && s.video_number == 0 {
+                let pos = entry.start
+                while pos < entry.end {
+                    let e = child(b,pos,entry.end)?
+                    if e.id == 0xD7 {
+                        if s.video_number != 0 { fail Error { at,reason:"duplicate track number" } }
+                        s.video_number = uint(b,e)?
+                    }
+                    pos = e.end
+                }
+                if s.video_number == 0 { fail Error { at,reason:"missing track number" } }
+            } else { fail Error { at,reason:"expected a single AAC track and at most one video track" } }
+        }
+        at = entry.end
+    }
+    if s.sound.number == 0 || s.sound.number == s.video_number {
+        fail Error { at,reason:"missing or ambiguous AAC track" }
+    }
+}
+
+pub fn finish_audio(move s: VideoScan) -> (mp4read.Audio,Vec<mp4read.Span>) fails { Error } {
+    check_trim(s.sound)?
+    (move s.sound.audio,move s.sounds)
 }

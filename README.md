@@ -8,7 +8,7 @@ convert.sh plan "sales.csv" --to jsonl
 convert.sh "sales.csv" --to jsonl
 ```
 
-One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.10 supports **55 canonical formats and 319 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
+One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.11 supports **56 canonical formats and 332 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
 
 ## Try the alpha
 
@@ -51,7 +51,7 @@ Run an installer only once. It refuses existing paths. For a custom location set
 
 | Area | Directions | What to expect |
 |---|---:|---|
-| Images | 122 | PNG, JPEG, WebP, BMP, QOI, GIF, PPM, TGA, ICO and farbfeld (.ff) to each other and to PGM or PBM. SVG to all 12 outputs |
+| Images | 135 | PNG, JPEG, WebP, BMP, QOI, GIF, PPM, TGA, ICO and farbfeld (.ff) to each other and to PGM or PBM. SVG and TIFF to all 12 outputs, GIF to a ZIP of PNG frames |
 | Archives | 16 | ZIP, TAR, TGZ and TZST to one another, plus TXZ input |
 | Raw bytes | 42 | BIN, Base64, hex, gzip, zlib, raw DEFLATE and Zstandard to one another |
 | Tables | 6 | CSV ↔ TSV, plus either to JSON arrays and JSONL objects |
@@ -69,7 +69,7 @@ Run an installer only once. It refuses existing paths. For a custom location set
 | PDF | 4 | PDF → TXT, Markdown, JSON or JSONL |
 | Markup and configuration | 2 | Markdown → HTML fragment, TOML → JSON |
 
-Aliases include aif, snd, jpg, b64, markdown, htm, ndjson, gzip, zstd, webvtt, farbfeld, h265 and 265. Use bin for unstructured bytes. There is no automatic file upload or fallback installation.
+Aliases include aif, snd, jpg, tif, b64, markdown, htm, ndjson, gzip, zstd, webvtt, farbfeld, h265 and 265. Use bin for unstructured bytes. There is no automatic file upload or fallback installation.
 
 ## Archives and graphics
 
@@ -78,23 +78,32 @@ convert.sh "logs.zip" --to tar.gz
 convert.sh "backup.tar.xz" --to zip
 convert.sh "mark.svg" --to png
 convert.sh "icon.png" --to ico
+convert.sh "scan.tif" --to png
+convert.sh plan "animation.gif" "third.png" --frame 3
+convert.sh "animation.gif" "third.png" --frame 3
+convert.sh "animation.gif" "frames.zip"
 ```
 
 Archive conversions rebuild regular files and directories in memory. No member is extracted to disk. Use ZIP (stored or deflated), TAR, TGZ (.tar.gz) or TZST (.tar.zst). TXZ (.tar.xz) is input only. Use plain .gz and .zst for single byte streams. The converter normalizes paths, drops timestamps, permissions and other attributes, and rejects links, conflicting entries and unsafe paths. Keep the original for backups and executable files. Limits are 4,096 entries and 64 MiB for the input, expanded contents, rebuilt archive and output separately. TAR headers and padding count toward the TAR limit.
 
 SVG input uses intrinsic dimensions or the viewBox. Paths, shapes, groups, transforms, inline styling and linear gradients are supported. Text, embedded images, stylesheet elements, scripts, masks, filters and external references are outside this subset. Unsupported styling and very complex drawings can render incompletely. Inspect the result. ICO uses one embedded PNG up to 256 × 256. TGA reads uncompressed 24-bit RGB and 32-bit RGBA and writes 32-bit RGBA. Farbfeld input rounds 16-bit samples to 8 bits.
 
+**Animated GIF.** Select a still with `--frame N` after the output or `--to EXT`. Counting starts at 1 and defaults to the first frame. The decoder applies preceding frames, transparency and disposal before exporting the full canvas. GIF → ZIP exports every composited frame as `frame-0001.png`, etc. The ordered `frames` array in `manifest.json` contains the file names and original `delay_ms` values. The manifest also records canvas dimensions and the GIF loop count (zero means forever, null means unspecified). Export is limited to 4,095 frames, 268,435,456 cumulative canvas pixels and 64 MiB for the PNGs and final ZIP separately. Planning does not check whether a requested frame exists.
+
+**TIFF input.** Use .tif or .tiff. Only the first page of classic, strip-based TIFF is read. Supported compression includes uncompressed, LZW, PackBits and zlib Deflate. Use interleaved unsigned 8-bit or 16-bit grayscale or RGB with optional alpha, or palette and low-bit grayscale images. Both byte orders, horizontal prediction and all eight orientations are supported. Output uses 8-bit channels. The reader limits each decoded strip to 64 MiB and the image to 65,536 strips. BigTIFF, tiles, JPEG or fax compression, CMYK and YCbCr are unsupported.
+
 ## Streaming limits
 
-57 routes accept regular input files up to 2 GiB. The converter holds file metadata, packet indexes and codec state in memory. Keep the input unchanged until the CLI returns success. A large output may exceed the input limit of the reverse route.
+69 routes accept regular input files up to 2 GiB. The converter holds file metadata, packet indexes and codec state in memory. Keep the input unchanged until the CLI returns success. A large output may exceed the input limit of the reverse route.
 
 | Input | Output | Directions |
 |---|---|---:|
 | WAV, AIFF, AU and FLAC | One another | 12 |
 | MP3 | WAV, AIFF, AU or FLAC | 4 |
 | WAV, AIFF or AU | MP3, AAC or M4A | 9 |
-| AAC and M4A | Each other, WAV, AIFF, AU or FLAC | 10 |
-| MP4 or MOV | AAC, M4A, WAV, AIFF, AU or FLAC | 12 |
+| AAC and M4A | Each other, WAV, AIFF, AU, FLAC or MP3 | 12 |
+| MP4, MOV or MKV | AAC, M4A, WAV, AIFF, AU, FLAC or MP3 | 21 |
+| MOV | MP4 | 1 |
 | MP4 or MOV | MKV, Y4M or HEVC | 6 |
 | MKV | Y4M, MP4 or HEVC | 3 |
 | Y4M | MKV | 1 |
@@ -124,7 +133,7 @@ convert.sh "capture.h265" --to y4m
 
 **Keeping sound.** WebM ↔ MKV copies VP8, VP9 or AV1 and an optional synchronized Opus track. WebM → MP4 encodes H.264 from 8-bit YUV420 and converts Opus to AAC-LC. Both encodes are lossy. IVF → MP4 is silent. Extra tracks, audio gaps and incompatible start times can cause refusal. Check synchronization after conversion. Metadata is omitted.
 
-**Opus.** WebM → .opus copies Opus packets into Ogg. Decode WebM with Opus or .opus to 48 kHz mono or stereo WAV, AU, AIFF or FLAC, or re-encode to MP3, AAC or M4A. WAV, AIFF and AU → .opus uses an experimental, lossy, fullband CELT encoder with 2.5 ms packets at about 259 kbit/s for mono or 515 kbit/s for stereo before Ogg overhead. It accepts 48 kHz signed 16-bit PCM with one or two channels. There is no automatic resampling or downmixing. Keep these files and decoded PCM within 64 MiB.
+**Opus.** WebM → .opus copies Opus packets into Ogg. Decode WebM with Opus or .opus to 48 kHz mono or stereo WAV, AU, AIFF or FLAC, or re-encode to MP3, AAC or M4A. WAV, AIFF and AU → .opus uses an experimental, lossy, fullband CELT encoder with 2.5 ms packets at about 259 kbit/s for mono or 515 kbit/s for stereo before Ogg overhead. It accepts signed 16-bit mono or stereo PCM at 44.1 or 48 kHz. A windowed sinc filter resamples 44.1 kHz to 48 kHz and rounds duration to the nearest output sample. Both input and resampled PCM must fit within 64 MiB.
 
 **HEVC.** Use .hevc, .h265 or .265 for Annex B. Raw HEVC → MP4 repackages video with signaled timing, including reordered pictures. MP4/MOV/MKV → HEVC extracts the video without sound or container timing. Raw playback or another remux may require timing information in the bitstream. For silent Y4M → MP4 append `--codec hevc` to choose H.265 over the default H.264. Both are lossy. Raw HEVC and HEVC-in-MP4 encoding use the ultrafast, zero-latency preset. MOV is input only.
 
@@ -151,7 +160,7 @@ convert.sh "frames.y4m" --to mp4
 | AAC ↔ M4A | Corresponding audio container | Copy AAC packets unchanged |
 | WAV, FLAC, AU, AIFF, AAC, M4A, MP4, MOV, MKV | MP3 | Experimental 320 kbit/s MPEG-1 Layer III. Video input uses one AAC track and omits video |
 | Y4M or FFV1 MKV | MP4 | Encode H.264 video and retain an optional AAC-LC track from MKV |
-| H.264 or HEVC in MKV or MOV | MP4 | Copy video and optional AAC-LC audio. HEVC in MOV requires constant frame rate |
+| H.264 or HEVC in MKV or MOV | MP4 | Copy video and optional AAC-LC audio. Millisecond timing |
 | MP4, MOV or MKV | Y4M | Decode silent H.264 or HEVC in presentation order. MKV also accepts FFV1 |
 | MP4 or MOV | MKV | Copy H.264 or HEVC video and optional AAC-LC audio without re-encoding |
 
@@ -159,13 +168,13 @@ The MP3 encoder accepts mono or stereo at 32, 44.1 or 48 kHz. It reduces 24-bit 
 
 Use M4A when trimming matters. Raw AAC uses ADTS framing and cannot preserve gapless edits. Re-encoding MP3 adds another lossy generation. Exporting decoded audio to FLAC preserves the decoded samples. It cannot recover detail lost during earlier compression.
 
-**Streaming MP3.** MP3 → WAV, AIFF, AU or FLAC accepts up to 2 GiB of input and 2 GiB of decoded PCM. A first pass checks packet boundaries and gapless trimming. The second pass decodes in windows. Leading tags and the first frame must fit in 16 MiB. WAV, AIFF and AU → MP3 also stream up to 2 GiB of input. FLAC → MP3 and MP3 → AAC/M4A still require input and decoded PCM within 64 MiB each.
+**Streaming MP3.** MP3 → WAV, AIFF, AU or FLAC accepts up to 2 GiB of input and 2 GiB of decoded PCM. A first pass checks packet boundaries and gapless trimming. The second pass decodes in windows. Leading tags and the first frame must fit in 16 MiB. WAV, AIFF and AU → MP3 also stream up to 2 GiB of input. For AAC, M4A and AAC-LC in MKV, MP4 or MOV, the MP3 encoder uses a rolling PCM window. Input and decoded PCM are limited to 2 GiB each. FLAC → MP3 and MP3 → AAC/M4A still require input and decoded PCM within 64 MiB each.
 
 **Video with audio.** For MP4 ↔ MKV or MOV → MP4/MKV, use one H.264 or HEVC video track and at most one AAC-LC track. Use nonfragmented MP4 or MOV. MKV → MP4 indexes packet offsets, checks the video, then copies both tracks in half-second chunks with the MP4 index at the front. AAC delay and final padding are retained. For progressive constant-rate FFV1 v3 YUV420, the converter instead runs two H.264 encoding passes to measure and then write the frames. That path is lossy and uses more CPU. The MKV input and MP4 output limits are 2 GiB each.
 
 **Camera orientation.** MP4, MOV and MKV support 90°, 180° and 270° rotations. Y4M output rotates the pixels, including both chroma planes and both bytes of 10-bit HEVC samples. Container copies keep the orientation in the display matrix or Matroska projection. Raw HEVC cannot carry the container rotation, so extraction refuses rotated tracks. Arbitrary angles, mirroring, scaling and spherical projections are unsupported.
 
-For FFV1, AVC or HEVC, MKV input requires a finite Matroska segment, a default frame duration, millisecond timestamps and unlaced video SimpleBlocks. Audio must start at zero before any declared codec delay. Other codecs, extra tracks, subtitles or unusual edit lists may cause refusal. Use M4A to preserve supported AAC timing gaps. Track copies use millisecond timestamps. Check sync against the presentation timeline, since some readers expose AAC priming samples with negative timestamps. Metadata and chapters are omitted. Y4M cannot carry audio and conversions to Y4M reject movies with sound.
+For audio extraction, MKV can contain just AAC-LC or AAC-LC with one video track. The audio scan skips video payloads. Use unlaced blocks. For FFV1, AVC or HEVC video conversions, MKV input requires a finite Matroska segment, a default frame duration, millisecond timestamps and unlaced video SimpleBlocks. Audio must start at zero before any declared codec delay. Other codecs, extra tracks, subtitles or unusual edit lists may cause refusal. Use M4A to preserve supported AAC timing gaps. Track copies use millisecond timestamps. Check sync against the presentation timeline, since some readers expose AAC priming samples with negative timestamps. Metadata and chapters are omitted. Y4M cannot carry audio and conversions to Y4M reject movies with sound.
 
 ## Lossless media
 
@@ -220,9 +229,9 @@ CSV, TSV and JSONL require one worksheet. Multiple sheets return `multiple_sheet
 
 ## Limits worth checking
 
-- This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB on the 57 streaming routes above, 64 MiB on other audio, video, image, archive and PDF routes, and 8 MiB otherwise. Decoded audio on non-streaming MPEG routes and expanded byte streams are capped at 64 MiB. Peak RAM can exceed these limits.
+- This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB on the 69 streaming routes above, 64 MiB on other audio, video, image, archive and PDF routes, and 8 MiB otherwise. Decoded audio on non-streaming MPEG routes and expanded byte streams are capped at 64 MiB. Peak RAM can exceed these limits.
 - The CLI creates outputs exclusively with private permissions and refuses final-component input symlinks. Parent directories must already exist. Interruption or disk failure during a write may leave an incomplete new file. Verify contents before deleting any originals.
-- Raster conversion uses 8-bit channels and at most 16,777,216 pixels. It takes the first frame and ignores orientation, metadata and color profiles. JPEG is lossy at quality 90. JPEG and Netpbm require opaque input. GIF output is exact and limited to a representable palette of at most 256 colors. PBM thresholds luminance at 128. PGM writes grayscale. Farbfeld expands each channel to 16 bits.
+- Raster conversion uses 8-bit channels and at most 16,777,216 pixels. It defaults to the first frame and drops color profiles and metadata. Only the TIFF reader applies image orientation. JPEG is lossy at quality 90. JPEG and Netpbm require opaque input. GIF output is exact and limited to a representable palette of at most 256 colors. PBM thresholds luminance at 128. PGM writes grayscale. Farbfeld expands each channel to 16 bits.
 - PDF extraction is limited to compatible text streams without OCR or complete font mapping. Review the text.
 - CSV and TSV to JSON or JSONL require unique nonempty headers and uniform row widths. All cell values are strings. JSONL skips blank lines. TOML dates, times and nonfinite floats become strings. Captions require full hour timestamps, numeric or absent identifiers, and simple text. Layout settings are unsupported.
 - No Office layout, 3D, general archive extraction or external media engine is included in this build. Track progress with [ROADMAP.md](ROADMAP.md).

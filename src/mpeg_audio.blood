@@ -47,33 +47,8 @@ fn trim_samples(ns: u64, rate: u64) -> u64 fails { std.Malformed } {
     (ns*rate+500000000)/1000000000
 }
 
-/// Take edit-list delay and padding from the container, never from the filename.
-fn decode_aac(track: mp4read.Audio, dst: str) -> Vec<u8>
-    fails { std.Malformed, aac.Error, flac.Error, aacenc.Error, mp4read.Error, mp4write.Error } {
-    if track.packets.is_empty() || track.channels < 1 || track.channels > 2 || track.wait_ns != 0 {
-        fail std.Malformed { at: 0 }
-    }
-    let decoder = aac.Decoder.open(track.rate,track.channels,track.config.view_of(),track.packets[0].view_of())?
-    let ch = decoder.channels()
-    let hz = decoder.rate()
-    if ch < 1 || ch > 2 || decoder.replicates() { fail std.Malformed { at: 0 } }
-    let total = track.packets.len()*decoder.samples()
-    let align = 2*ch
-    let skip = trim_samples(track.delay_ns,hz)?
-    let trim = trim_samples(track.padding_ns,hz)?
-    if total*align > 67108864 || skip+trim >= total { fail std.Malformed { at: 0 } }
-    let out = std.bytes.Bytes.with_capacity(total*align)
-    for packet in track.packets {
-        let samples = decoder.decode(packet.view_of())?
-        if samples.len() != decoder.samples()*ch { fail std.Malformed { at: 0 } }
-        for sample in samples { out.push_u16_le(sample.to_u16()) }
-    }
-    let pcm = out.view_of()
-    render_s16(pcm[skip*align..(total-trim)*align],hz.to_u32(),ch.to_u16(),dst)?
-}
-
 fn mpeg_audio(data: [u8], src: str, dst: str) -> Vec<u8>
-    fails { mkvread.Error, std.Malformed, flac.Error, mp3file.Error, mp4read.Error, mp4write.Error, aac.Error, aacenc.Error } {
+    fails { std.Malformed, flac.Error, mp3file.Error, mp4read.Error, mp4write.Error, aacenc.Error } {
     if src == "mp3" {
         let decoded = mp3file.decode(data)?
         return render_s16(decoded.pcm.view_of(),decoded.rate,decoded.channels,dst)?
@@ -83,22 +58,7 @@ fn mpeg_audio(data: [u8], src: str, dst: str) -> Vec<u8>
         let fmt = flac.decode_into(data,67108864,mut samples)?
         return encode_lossy(samples.view_of(),fmt.sample_rate,fmt.channels.to_u16(),fmt.bits_per_sample.to_u16(),dst)?
     }
-    let track = if src == "mkv" {
-        let m = mkvread.parse(data)?
-        let .Some(a) = move m.audio else { fail mkvread.Error { at: 0, reason: "no AAC audio track" } }
-        if dst != "m4a" {
-            // Raw ADTS and PCM cannot represent timeline gaps.
-            for i in 0..a.packets.len() {
-                let expected = (i*1024000+a.rate/2)/a.rate
-                if a.times_ms[i]+1 < expected || a.times_ms[i] > expected+1 {
-                    fail mkvread.Error { at: i, reason: "discontinuous audio. Choose M4A." }
-                }
-            }
-        }
-        move a
-    } else if src == "aac" { mp4read.read_adts(data)? } else { mp4read.extract_audio(data)? }
-    if aac_target(dst) { return wrap_aac(track,dst)? }
-    decode_aac(track,dst)?
+    fail std.Malformed { at:0 }
 }
 
 test "AAC trim rounds to the nearest sample" {

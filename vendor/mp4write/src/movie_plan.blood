@@ -9,9 +9,8 @@ pub struct MoviePlan { pub head: Vec<u8>, pub runs: Vec<Run> }
 /// timestamp, edit list and half-second chunk layout rules.
 pub fn movie_plan(m: mp4read.Movie,config: [u8],sizes: [u64],keys: [bool],sound: [mp4read.Span]) -> MoviePlan fails { Error } {
     let n = sizes.len
-    let hevc = m.hevc_tag != ""
     check(n > 0 && keys.len == n && keys[0], "expected an initial keyframe")?
-    let t = timed_cut(m.width,m.height,config,n,m.times_ms,m.frame_ns,0,hevc)?
+    let t = timed_cut(m.width,m.height,config,n,m.times_ms,m.frame_ns,0,m.hevc_tag)?
     for i in 0..n {
         check(sizes[i] > 0 && sizes[i] <= MAX_32,"bad frame size")?
         t.sizes.push(sizes[i])
