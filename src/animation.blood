@@ -2,11 +2,14 @@ namespace convertsh
 
 /// The Blood GIF cursor applies palette changes, transparency, subrectangles
 /// and disposal in order. Export the resulting full canvas each time.
-fn gif_still(data: [u8],frame: u64) -> image.Image fails { image.Error, std.Malformed } {
+fn gif_still(data: [u8],frame: u64) -> image.Image fails { SelectionError,image.Error, std.Malformed } {
     let reader = image.gif_open(data,image.Caps { max_pixels:16777216 })?
     check_canvas(reader,frame)?
     for i in 0..frame {
-        if image.gif_next(data,mut reader)? is .None { fail std.Malformed { at:i } }
+        if image.gif_next(data,mut reader)? is .None {
+            if i == 0 { fail std.Malformed { at:0 } }
+            fail SelectionError { available:i }
+        }
     }
     reader.frame().to_owned()
 }
@@ -18,32 +21,68 @@ fn check_canvas(reader: image.GifReader,number: u64) fails { std.Malformed } {
 }
 
 @derive(std.Json)
-struct GifEntry { file: str, delay_ms: u32 }
+struct FrameEntry { file: str, delay_ms: u32 }
 
 @derive(std.Json)
-struct GifManifest { width: u32, height: u32, loop_count: Option<u32>, frames: Vec<GifEntry> }
+struct AnimationManifest { width: u32, height: u32, loop_count: Option<u32>, frames: Vec<FrameEntry> }
+
+struct PngBook {
+    book: zip.Archive
+    bytes: u64 = 0
+}
+
+fn PngBook.new() -> PngBook { PngBook { book:zip.Archive.new() } }
+
+fn PngBook.add(mut archive: PngBook,img: image.Image,prefix: str,n: u64) -> str
+    fails { image.Error,zip.Error,std.Malformed } {
+    let digits = if n < 10 { "000" } else if n < 100 { "00" } else if n < 1000 { "0" } else { "" }
+    let name = "$prefix-${digits}$n.png"
+    let png = image.png_encode(img)?
+    archive.bytes += png.len()
+    if archive.bytes > ARCHIVE_CAP { fail std.Malformed { at:n } }
+    archive.book.put(name,png.view_of(),.Stored)?
+    move name
+}
+
+fn PngBook.finish(mut archive: PngBook,manifest: str) -> Vec<u8> fails { zip.Error,std.Malformed } {
+    archive.book.put("manifest.json",std.bytes.of_str(manifest),.Stored)?
+    let out = archive.book.to_bytes()
+    if out.len() > ARCHIVE_CAP { fail std.Malformed { at:archive.bytes } }
+    move out
+}
 
 fn gif_archive(data: [u8]) -> Vec<u8> fails { image.Error,zip.Error,std.Malformed } {
     let reader = image.gif_open(data,image.Caps { max_pixels:16777216 })?
-    let book = zip.Archive.new()
-    let frames: Vec<GifEntry> = []
-    let bytes = 0u64
+    let archive = PngBook.new()
+    let frames: Vec<FrameEntry> = []
     while image.gif_next(data,mut reader)? is .Some(info) {
         let n = frames.len()+1
         check_canvas(reader,n)?
-        let digits = if n < 10 { "000" } else if n < 100 { "00" } else if n < 1000 { "0" } else { "" }
-        let name = "frame-${digits}$n.png"
-        let png = image.png_encode(reader.frame())?
-        bytes += png.len()
-        if bytes > ARCHIVE_CAP { fail std.Malformed { at:n } }
-        book.put(name,png.view_of(),.Stored)?
-        frames.push(GifEntry { file:move name,delay_ms:info.delay_ms })
+        let name = archive.add(reader.frame(),"frame",n)?
+        frames.push(FrameEntry { file:move name,delay_ms:info.delay_ms })
     }
     if frames.is_empty() { fail std.Malformed { at:0 } }
-    let manifest = GifManifest { width:reader.frame().w,height:reader.frame().h,
+    let manifest = AnimationManifest { width:reader.frame().w,height:reader.frame().h,
         loop_count:reader.loop_count(),frames:move frames }
-    book.put("manifest.json",std.bytes.of_str(std.json.encode(manifest)),.Stored)?
-    let out = book.to_bytes()
-    if out.len() > ARCHIVE_CAP { fail std.Malformed { at:bytes } }
-    move out
+    archive.finish(std.json.encode(manifest))?
+}
+
+@derive(std.Json)
+struct PageEntry { file: str, width: u32, height: u32 }
+
+@derive(std.Json)
+struct PageManifest { pages: Vec<PageEntry> }
+
+fn tiff_archive(data: [u8]) -> Vec<u8> fails { image.Error,zip.Error,std.Malformed,std.compress.deflate.Error } {
+    let archive = PngBook.new()
+    let pages: Vec<PageEntry> = []
+    let total = 0u64
+    for d in tiff_pages(data,0)? {
+        let page = tiff_page(data,d)?
+        total += page.w.to_u64()*page.h.to_u64()
+        if total > 268435456 { fail std.Malformed { at:d.start } }
+        let name = archive.add(page,"page",pages.len()+1)?
+        pages.push(PageEntry { file:move name,width:page.w,height:page.h })
+    }
+    archive.finish(std.json.encode(PageManifest { pages:move pages }))?
 }

@@ -8,7 +8,7 @@ convert.sh plan "sales.csv" --to jsonl
 convert.sh "sales.csv" --to jsonl
 ```
 
-One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.11 supports **56 canonical formats and 332 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
+One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.12 supports **56 canonical formats and 346 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
 
 ## Try the alpha
 
@@ -44,14 +44,14 @@ Run an installer only once. It refuses existing paths. For a custom location set
 | 2 | Invalid usage, format or conversion pair |
 | 3 | Filesystem error, non-regular input or size limit |
 | 4 | Destination already exists |
-| 5 | Unsupported file contents, malformed input or codec limits |
+| 5 | Unsupported contents, malformed input, codec limits or a frame/page outside the file |
 | 6 | No usable text in PDF, DOCX or PPTX |
 
 ## Native coverage
 
 | Area | Directions | What to expect |
 |---|---:|---|
-| Images | 135 | PNG, JPEG, WebP, BMP, QOI, GIF, PPM, TGA, ICO and farbfeld (.ff) to each other and to PGM or PBM. SVG and TIFF to all 12 outputs, GIF to a ZIP of PNG frames |
+| Images | 148 | PNG, JPEG, WebP, BMP, QOI, GIF, PPM, TGA, ICO, TIFF and farbfeld (.ff) to each other and to PGM or PBM. SVG to all 13 outputs. GIF, WebP and TIFF to ZIP |
 | Archives | 16 | ZIP, TAR, TGZ and TZST to one another, plus TXZ input |
 | Raw bytes | 42 | BIN, Base64, hex, gzip, zlib, raw DEFLATE and Zstandard to one another |
 | Tables | 6 | CSV ↔ TSV, plus either to JSON arrays and JSONL objects |
@@ -60,7 +60,7 @@ Run an installer only once. It refuses existing paths. For a custom location set
 | Video | 6 | Y4M ↔ MKV, Y4M ↔ MP4, MOV → Y4M, MKV → MP4 with optional AAC |
 | Compressed audio | 51 | MP3 and AAC decoding and encoding, MP4/MOV/MKV audio extraction, AAC ↔ M4A |
 | Video container | 3 | MP4 or MOV → MKV, MOV → MP4 with H.264 or HEVC and optional AAC-LC |
-| WebM, IVF and Opus | 28 | WebM, IVF and Y4M interchange, WebM ↔ MKV, WebM or IVF → MP4, Opus extraction, encoding and audio conversion |
+| WebM, IVF and Opus | 29 | WebM, IVF and Y4M interchange, WebM ↔ MKV, WebM or IVF → MP4, Opus extraction, encoding and audio conversion |
 | HEVC | 6 | Raw H.265 Annex B ↔ Y4M or MP4, MOV or MKV → raw HEVC |
 | Ebooks | 6 | TXT → EPUB, EPUB → TXT, Markdown, JSON, JSONL or DOCX |
 | Captions | 2 | Simple SRT ↔ WebVTT |
@@ -78,7 +78,10 @@ convert.sh "logs.zip" --to tar.gz
 convert.sh "backup.tar.xz" --to zip
 convert.sh "mark.svg" --to png
 convert.sh "icon.png" --to ico
-convert.sh "scan.tif" --to png
+convert.sh "photo.jpg" --to tiff
+convert.sh "scan.tif" "page-two.png" --page 2
+convert.sh "scan.tif" "pages.zip"
+convert.sh "animation.webp" "poster.png" --frame 3
 convert.sh plan "animation.gif" "third.png" --frame 3
 convert.sh "animation.gif" "third.png" --frame 3
 convert.sh "animation.gif" "frames.zip"
@@ -88,9 +91,13 @@ Archive conversions rebuild regular files and directories in memory. No member i
 
 SVG input uses intrinsic dimensions or the viewBox. Paths, shapes, groups, transforms, inline styling and linear gradients are supported. Text, embedded images, stylesheet elements, scripts, masks, filters and external references are outside this subset. Unsupported styling and very complex drawings can render incompletely. Inspect the result. ICO uses one embedded PNG up to 256 × 256. TGA reads uncompressed 24-bit RGB and 32-bit RGBA and writes 32-bit RGBA. Farbfeld input rounds 16-bit samples to 8 bits.
 
-**Animated GIF.** Select a still with `--frame N` after the output or `--to EXT`. Counting starts at 1 and defaults to the first frame. The decoder applies preceding frames, transparency and disposal before exporting the full canvas. GIF → ZIP exports every composited frame as `frame-0001.png`, etc. The ordered `frames` array in `manifest.json` contains the file names and original `delay_ms` values. The manifest also records canvas dimensions and the GIF loop count (zero means forever, null means unspecified). Export is limited to 4,095 frames, 268,435,456 cumulative canvas pixels and 64 MiB for the PNGs and final ZIP separately. Planning does not check whether a requested frame exists.
+**Animated GIF and WebP.** Select a still with `--frame N` after the output or `--to EXT`. Counting starts at 1 and defaults to the first frame. The decoder applies preceding frames, transparency and disposal before exporting the full canvas. GIF or WebP → ZIP exports every composited frame as `frame-0001.png`, etc. The ordered `frames` array in `manifest.json` contains the file names and original `delay_ms` values. The manifest also records canvas dimensions and the source loop count (zero means forever, null means unspecified). Export is limited to 4,095 frames, 268,435,456 cumulative canvas pixels and 64 MiB for the PNGs and final ZIP separately. The WebP decoder starts with a transparent canvas and clears disposed rectangles to transparent black. Static WebP yields one untimed frame. GIF and WebP still conversions omit timing and animation.
 
-**TIFF input.** Use .tif or .tiff. Only the first page of classic, strip-based TIFF is read. Supported compression includes uncompressed, LZW, PackBits and zlib Deflate. Use interleaved unsigned 8-bit or 16-bit grayscale or RGB with optional alpha, or palette and low-bit grayscale images. Both byte orders, horizontal prediction and all eight orientations are supported. Output uses 8-bit channels. The reader limits each decoded strip to 64 MiB and the image to 65,536 strips. BigTIFF, tiles, JPEG or fax compression, CMYK and YCbCr are unsupported.
+**Frame and page selection.** Planning checks the option and range of 1–4,095 without decoding. The conversion checks whether the requested item exists. If it is missing, exit code 5 and `selection_out_of_range` report the available range. Omit the selector for ZIP exports.
+
+**TIFF output and JPEG orientation.** TIFF output is a single classic little-endian image with Deflate-compressed strips and 8-bit RGB or straight RGBA samples. The file is limited to 64 MiB. JPEG input applies all eight EXIF orientation values, including reflections, before conversion. Metadata and color profiles are dropped.
+
+**TIFF input.** Use .tif or .tiff for classic strip-based images. Choose a page with `--page N` after the destination, starting at 1. The default is the first page. TIFF → ZIP exports the top-level pages in order as `page-0001.png`, etc. The `pages` array in `manifest.json` records each file name, width and height after orientation. The frame export limits above also apply to pages. Subdirectories and embedded thumbnails are skipped. Supported compression includes uncompressed, LZW, PackBits and zlib Deflate. Use interleaved unsigned 8-bit or 16-bit grayscale or RGB with optional alpha, or palette and low-bit grayscale images. Both byte orders, horizontal prediction and all eight orientations are supported. Output uses 8-bit channels. The reader limits each decoded strip to 64 MiB and the image to 65,536 strips. BigTIFF, tiles, JPEG or fax compression, CMYK and YCbCr are unsupported.
 
 ## Streaming limits
 
@@ -133,7 +140,7 @@ convert.sh "capture.h265" --to y4m
 
 **Keeping sound.** WebM ↔ MKV copies VP8, VP9 or AV1 and an optional synchronized Opus track. WebM → MP4 encodes H.264 from 8-bit YUV420 and converts Opus to AAC-LC. Both encodes are lossy. IVF → MP4 is silent. Extra tracks, audio gaps and incompatible start times can cause refusal. Check synchronization after conversion. Metadata is omitted.
 
-**Opus.** WebM → .opus copies Opus packets into Ogg. Decode WebM with Opus or .opus to 48 kHz mono or stereo WAV, AU, AIFF or FLAC, or re-encode to MP3, AAC or M4A. WAV, AIFF and AU → .opus uses an experimental, lossy, fullband CELT encoder with 2.5 ms packets at about 259 kbit/s for mono or 515 kbit/s for stereo before Ogg overhead. It accepts signed 16-bit mono or stereo PCM at 44.1 or 48 kHz. A windowed sinc filter resamples 44.1 kHz to 48 kHz and rounds duration to the nearest output sample. Both input and resampled PCM must fit within 64 MiB.
+**Opus.** WebM → .opus copies Opus packets into Ogg. Decode WebM with Opus or .opus to 48 kHz mono or stereo WAV, AU, AIFF or FLAC, or re-encode to MP3, AAC or M4A. WAV, AIFF, AU and FLAC → .opus uses an experimental, lossy, fullband CELT encoder with 2.5 ms packets at about 259 kbit/s for mono or 515 kbit/s for stereo before Ogg overhead. It accepts signed 16-bit mono or stereo PCM at 44.1 or 48 kHz. FLAC can also contain 24-bit samples, reduced to the most significant 16 bits before encoding. A windowed sinc filter resamples 44.1 kHz to 48 kHz and rounds duration to the nearest output sample. Input, decoded samples and resampled PCM must each fit within 64 MiB.
 
 **HEVC.** Use .hevc, .h265 or .265 for Annex B. Raw HEVC → MP4 repackages video with signaled timing, including reordered pictures. MP4/MOV/MKV → HEVC extracts the video without sound or container timing. Raw playback or another remux may require timing information in the bitstream. For silent Y4M → MP4 append `--codec hevc` to choose H.265 over the default H.264. Both are lossy. Raw HEVC and HEVC-in-MP4 encoding use the ultrafast, zero-latency preset. MOV is input only.
 
@@ -231,7 +238,7 @@ CSV, TSV and JSONL require one worksheet. Multiple sheets return `multiple_sheet
 
 - This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB on the 69 streaming routes above, 64 MiB on other audio, video, image, archive and PDF routes, and 8 MiB otherwise. Decoded audio on non-streaming MPEG routes and expanded byte streams are capped at 64 MiB. Peak RAM can exceed these limits.
 - The CLI creates outputs exclusively with private permissions and refuses final-component input symlinks. Parent directories must already exist. Interruption or disk failure during a write may leave an incomplete new file. Verify contents before deleting any originals.
-- Raster conversion uses 8-bit channels and at most 16,777,216 pixels. It defaults to the first frame and drops color profiles and metadata. Only the TIFF reader applies image orientation. JPEG is lossy at quality 90. JPEG and Netpbm require opaque input. GIF output is exact and limited to a representable palette of at most 256 colors. PBM thresholds luminance at 128. PGM writes grayscale. Farbfeld expands each channel to 16 bits.
+- Raster conversion uses 8-bit channels and at most 16,777,216 pixels. It defaults to the first frame and drops color profiles and metadata. TIFF and JPEG readers apply image orientation. JPEG is lossy at quality 90. JPEG and Netpbm require opaque input. GIF output is exact and limited to a representable palette of at most 256 colors. PBM thresholds luminance at 128. PGM writes grayscale. Farbfeld expands each channel to 16 bits.
 - PDF extraction is limited to compatible text streams without OCR or complete font mapping. Review the text.
 - CSV and TSV to JSON or JSONL require unique nonempty headers and uniform row widths. All cell values are strings. JSONL skips blank lines. TOML dates, times and nonfinite floats become strings. Captions require full hour timestamps, numeric or absent identifiers, and simple text. Layout settings are unsupported.
 - No Office layout, 3D, general archive extraction or external media engine is included in this build. Track progress with [ROADMAP.md](ROADMAP.md).

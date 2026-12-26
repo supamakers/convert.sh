@@ -42,3 +42,25 @@ fn to_opus_rate(pcm: [u8],channels: u64) -> Vec<u8> fails { std.Malformed } {
     }
     out.into_vec()
 }
+
+/// FLAC samples are signed little-endian integers. Keep the same PCM16
+/// conversion and rate policy as the WAV, AIFF and AU inputs.
+fn flac_opus(data: [u8]) -> Vec<u8> fails { flac.Error,opus.Error,std.Malformed } {
+    let samples: Vec<u8> = []
+    let fmt = flac.decode_into(data,67108864,mut samples)?
+    opus_from_pcm(samples.view_of(),fmt.sample_rate,fmt.channels.to_u16(),fmt.bits_per_sample.to_u16(),false)?
+}
+
+fn opus_from_pcm(data: [u8],hz: u32,channels: u16,bits: u16,big: bool) -> Vec<u8>
+    fails { opus.Error,std.Malformed } {
+    if (hz != 48000 && hz != 44100) || (bits != 16 && bits != 24) || channels < 1 || channels > 2 {
+        fail opus.Error { reason:"Opus requires mono or stereo at 44.1 or 48 kHz" }
+    }
+    let pcm = std.bytes.Bytes.new()
+    little_pcm16(data,bits,big,mut pcm)
+    if hz == 44100 {
+        let samples = to_opus_rate(pcm.view_of(),channels.to_u64())?
+        return opus.encode_pcm(samples.view_of(),channels.to_u64())?
+    }
+    opus.encode_pcm(pcm.view_of(),channels.to_u64())?
+}

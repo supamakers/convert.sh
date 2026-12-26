@@ -88,16 +88,9 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
         else {
             let s = read_pcm(input,stat.len,src)?
             if dst == "opus" {
-                if (s.hz != 48000 && s.hz != 44100) || s.bits != 16 || s.size > 67108000 {
-                    fail opus.Error { reason: "Opus requires 44.1 or 48 kHz mono or stereo PCM16 within 64 MiB after resampling" }
-                }
+                if s.bits != 16 { fail opus.Error { reason:"Use mono or stereo PCM16 for Opus" } }
                 let data = std.sys.Fs.read_exact_at(input,s.start,s.size)?
-                let pcm = std.bytes.Bytes.new()
-                little_pcm16(data.view_of(),s.bits,src != "wav",mut pcm)
-                let encoded = if s.hz == 44100 {
-                    let samples = to_opus_rate(pcm.view_of(),s.channels.to_u64())?
-                    opus.encode_pcm(samples.view_of(),s.channels.to_u64())?
-                } else { opus.encode_pcm(pcm.view_of(),s.channels.to_u64())? }
+                let encoded = opus_from_pcm(data.view_of(),s.hz,s.channels,s.bits,src != "wav")?
                 std.sys.Fs.write_all(output,encoded.view_of())?
             } else if aac_target(dst) { encode_aac_file(input,output,s,src != "wav",dst)? }
             else if dst == "mp3" { stream_mp3_encode(input,output,s,src != "wav")? }

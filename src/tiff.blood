@@ -1,6 +1,6 @@
 namespace convertsh
 
-/// Classic TIFF, first image directory. Read only numeric fields needed
+/// Classic TIFF image directory. Read only numeric fields needed
 /// for the raster. Metadata pointers are never followed.
 @derive(Copy)
 struct TiffDirectory { big: bool, start: u64, count: u64 }
@@ -37,15 +37,46 @@ fn TiffDirectory.value(d: TiffDirectory,b: [u8],tag: u64,fallback: u64) -> u64 f
     if v.is_empty() { fallback } else { v[0] }
 }
 
-fn read_tiff(b: [u8]) -> image.Image fails { std.Malformed,std.compress.deflate.Error } {
-    if b.len < 14 { fail std.Malformed { at:0 } }
+fn tiff_order(b: [u8]) -> bool fails { std.Malformed } {
+    if b.len < 8 { fail std.Malformed { at:0 } }
     let big = std.bytes.eq(b[..2],"MM")
     if (!big && !std.bytes.eq(b[..2],"II")) || tiff_word(b,2,big) != 42 { fail std.Malformed { at:0 } }
-    let at = tiff_long(b,4,big)
+    big
+}
+
+fn tiff_directory(b: [u8],big: bool,at: u64) -> TiffDirectory fails { std.Malformed } {
     if at < 8 || at+2 > b.len { fail std.Malformed { at } }
     let count = tiff_word(b,at,big)
     if count > 4096 || at+6+count*12 > b.len { fail std.Malformed { at } }
-    let d = TiffDirectory { big,start:at+2,count }
+    TiffDirectory { big,start:at+2,count }
+}
+
+/// Traverse only the top-level page chain. Ignore SubIFDs and thumbnails.
+fn tiff_pages(b: [u8],stop: u64) -> Vec<TiffDirectory> fails { std.Malformed } {
+    let big = tiff_order(b)?
+    let at = tiff_long(b,4,big)
+    let pages: Vec<TiffDirectory> = []
+    while at != 0 {
+        if pages.len() >= 4095 { fail std.Malformed { at } }
+        for prior in pages { if prior.start == at+2 { fail std.Malformed { at } } }
+        let d = tiff_directory(b,big,at)?
+        pages.push(d)
+        if pages.len() == stop { break }
+        at = tiff_long(b,d.start+d.count*12,big)
+    }
+    if pages.is_empty() { fail std.Malformed { at } }
+    move pages
+}
+
+fn read_tiff(b: [u8],page: u64) -> image.Image fails { SelectionError,std.Malformed,std.compress.deflate.Error } {
+    let pages = tiff_pages(b,page)?
+    if page == 0 || pages.len() < page { fail SelectionError { available:pages.len() } }
+    tiff_page(b,pages[page-1])?
+}
+
+fn tiff_page(b: [u8],d: TiffDirectory) -> image.Image fails { std.Malformed,std.compress.deflate.Error } {
+    let at = d.start
+    let big = d.big
     let w = d.value(b,256,0)?
     let h = d.value(b,257,0)?
     let photo = d.value(b,262,99)?
@@ -110,10 +141,7 @@ fn read_tiff(b: [u8]) -> image.Image fails { std.Malformed,std.compress.deflate.
                         else { (raw[p].to_u64() >> (8-depth-bit%8)) & (levels-1) }
                     sample[c] = if predictor == 2 { (v+sample[c])%levels } else { v }
                 }
-                let dest = match turn {
-                    1 => y*w+x, 2 => y*w+(w-1-x), 3 => (h-1-y)*w+(w-1-x), 4 => (h-1-y)*w+x,
-                    5 => x*h+y, 6 => x*h+(h-1-y), 7 => (w-1-x)*h+(h-1-y), _ => (w-1-x)*h+y,
-                }
+                let dest = oriented_index(turn,w,h,x,y)
                 let max = levels-1
                 let alpha = if channels > color { sample[color] } else { max }
                 for c in 0u64..3 {

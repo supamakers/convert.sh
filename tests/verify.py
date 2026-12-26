@@ -209,7 +209,7 @@ def all_images():
             expected = pixels("grid.ppm")
         else:
             expected = pixels("grid." + src)
-        for dst in group + ["pbm", "pgm"]:
+        for dst in group + ["pbm", "pgm", "tiff"]:
             if src == dst:
                 continue
             output = "grid-" + src + "." + dst
@@ -267,7 +267,7 @@ def all_images():
     Path("wide.svg").write_text('<svg width="257" height="1"/>')
     convert("wide.svg", "wide.ico", 5)
     print(
-        "134 still image routes, gradients, transparency, dimensions and unsupported SVG elements OK"
+        "145 still image routes, gradients, transparency, dimensions and unsupported SVG elements OK"
     )
 
 
@@ -452,6 +452,9 @@ with tempfile.TemporaryDirectory() as d:
     import phase11
 
     phase11.check(exe, exercise, convert, ff)
+    import phase12
+
+    phase12.check(exe, exercise, convert, ff)
     agent_flow()
     catalog = json.loads(subprocess.check_output([exe, "formats"]))
     declared = {

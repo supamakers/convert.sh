@@ -1,8 +1,8 @@
 namespace convertsh
 
-pub const VERSION: str = "0.1.0-alpha.11"
+pub const VERSION: str = "0.1.0-alpha.12"
 
-fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm","ff","ico","tga"] }
+fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm","ff","ico","tga","tiff"] }
 fn audio_formats() -> Vec<str> { ["wav","flac","aiff","au"] }
 fn archives() -> Vec<str> { ["zip","tar","tgz","tzst","txz"] }
 fn binary() -> Vec<str> { ["bin","base64","hex","gz","zlib","deflate","zst"] }
@@ -12,7 +12,7 @@ fn formats() -> Vec<str> {
     for name in archives() { all.push(name.clone()) }
     for name in binary() { all.push(name.clone()) }
     for name in audio_formats() { all.push(name.clone()) }
-    for name in ["pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","pgm","pbm","svg","tiff","docx","pptx","xlsx","y4m","mkv","mp3","aac","m4a","mp4","mov","webm","ivf","opus","hevc","epub"] {
+    for name in ["pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","pgm","pbm","svg","docx","pptx","xlsx","y4m","mkv","mp3","aac","m4a","mp4","mov","webm","ivf","opus","hevc","epub"] {
         all.push(name.clone())
     }
     all
@@ -75,9 +75,9 @@ fn engine_for(src: str, dst: str) -> str {
     if src == "hevc" && dst == "mp4" { return "blood.hevcmp4" }
     if (src == "hevc" && dst == "y4m") || (src == "y4m" && dst == "hevc") { return "blood.hevc" }
     if has(["webm","ivf","y4m"],src) && has(["webm","ivf","y4m"],dst) { return "blood.webm" }
-    if has(["wav","aiff","au"],src) && dst == "opus" { return "blood.opusenc" }
+    if has(audio_formats(),src) && dst == "opus" { return "blood.opusenc" }
     if (src == "webm" || src == "opus") && (dst == "opus" || dst == "mp3" || aac_target(dst) || has(audio_formats(),dst)) { return "blood.opus" }
-    if src == "gif" && dst == "zip" { return "blood.image" }
+    if has(["gif","tiff","webp"],src) && dst == "zip" { return "blood.image" }
     if has(archives(),src) && has(archives(),dst) && dst != "txz" { return "blood.archive" }
     if src == "mkv" && (dst == "mp4" || dst == "y4m") { return "blood.matroska" }
     if src == "mov" && dst == "mp4" { return "blood.mov" }
@@ -86,7 +86,7 @@ fn engine_for(src: str, dst: str) -> str {
     if dst == "mp3" && (has(audio_formats(),src) || aac_target(src)) { return "blood.mpeg" }
     if (src == "y4m" && dst == "mp4") || (movie && dst == "y4m") { return "blood.avc" }
     if movie && dst == "mkv" { return "blood.remux" }
-    if (src == "tiff" || src == "svg" || has(images(),src)) && (has(images(),dst) || dst == "pgm" || dst == "pbm") { return "blood.image" }
+    if (src == "svg" || has(images(),src)) && (has(images(),dst) || dst == "pgm" || dst == "pbm") { return "blood.image" }
     if src == "y4m" && dst == "mkv" { return "blood.ffv1" }
     if has(["mp3","aac","m4a"],src) && (has(audio_formats(),dst) || aac_target(dst)) { return "blood.mpeg" }
     if has(audio_formats(),src) && aac_target(dst) { return "blood.mpeg" }
@@ -105,7 +105,7 @@ fn engine_for(src: str, dst: str) -> str {
     ""
 }
 
-fn explain(engine: str, src: str, dst: str) -> str {
+fn explain(engine: str, src: str, dst: str,selected: u64) -> str {
     if engine == "blood.mpeg" {
         if src == "mp3" && has(audio_formats(),dst) { return "Streaming MP3 to 16-bit mono or stereo. Input and decoded PCM each limited to 2 GiB. Leading tags and first frame must fit in 16 MiB. Tags omitted." }
         let intro = if has(["mkv","mov","mp4","m4a"],src) { "Extract one AAC track. Video and other tracks omitted. " } else { "" }
@@ -138,6 +138,9 @@ fn explain(engine: str, src: str, dst: str) -> str {
         if dst == "y4m" { return "Decode silent constant-rate VP8, VP9 or AV1 to Y4M. 64 MiB raw video limit." }
         return "Copy one silent constant-rate video track. Metadata omitted."
     }
+    if engine == "blood.opusenc" && src == "flac" {
+        return "Lossy Opus CELT. Mono or stereo FLAC at 44.1 or 48 kHz. Resampled to 48 kHz if needed. 24-bit reduced to 16. 64 MiB input and PCM limits. Tags omitted."
+    }
     if engine == "blood.opusenc" { return "Experimental lossy Opus CELT. Mono or stereo PCM16 at 48 kHz or resampled from 44.1 kHz. 64 MiB input and PCM limits. Tags omitted." }
     if engine == "blood.opus" {
         if dst == "opus" { return "Extract Opus packets into Ogg. Video and metadata omitted." }
@@ -150,12 +153,16 @@ fn explain(engine: str, src: str, dst: str) -> str {
     }
     if engine == "blood.hevc" { return "Raw H.265 Annex B with frame timing. Silent Y4M. HEVC encoding is lossy. 64 MiB limit." }
     if engine == "blood.image" {
-        if dst == "zip" { return "All composed GIF frames as PNG with timing in manifest.json. Up to 4095 frames and 64 MiB ZIP." }
-        let common = if src == "tiff" { "Classic strip TIFF. First page only. Orientation applied. 8-bit output. Profiles and metadata omitted." }
-            else if src == "gif" { "Composited still. Defaults to frame 1. Animation and timing omitted." }
+        if dst == "zip" && src == "tiff" { return "All TIFF pages as oriented PNGs with manifest.json. Up to 4095 pages and 64 MiB ZIP." }
+        if dst == "zip" { return "All composed frames as PNG with timing in manifest.json. Up to 4095 frames and 64 MiB ZIP." }
+        let number = std.num.max(1,selected)
+        let common = if src == "tiff" { "Classic strip TIFF. Extract page $number (one-based). Orientation applied. 8-bit output. Profiles and metadata omitted." }
+            else if src == "jpeg" { "EXIF orientation applied. Profiles and metadata omitted." }
+            else if src == "gif" || src == "webp" { "Extract composited frame $number (one-based). Animation and timing omitted." }
             else if src == "svg" { "SVG subset at intrinsic size. Unsupported styling may be omitted. Check the rendering." }
             else { "First frame, 8-bit channels. Orientation, profiles and metadata omitted." }
         let extra = match dst {
+            "tiff" => " Deflate-compressed RGB or RGBA TIFF, 8 bits per channel. 64 MiB output limit."
             "ico" => " Single PNG icon up to 256 by 256.",
             "jpeg" => " Lossy quality 90. Requires opaque pixels.",
             "gif" => " Requires up to 256 exact colors and binary alpha.",

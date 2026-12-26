@@ -13,7 +13,7 @@ fn report(status: str, engine: str, output: str, bytes: u64, note: str, code: u8
 
 
 fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str, frame: u64) -> Vec<u8> needs { std.tasks.Tasks }
-    fails { hevcinfo.Error, av1dec.Error, webm.Error, opus.Error, hevcdec.Error, hevcwrite.Error, vp8dec.Error, vp9dec.Error, svg.Error, tar.Error, xz.Error, avcenc.Error, mp3file.Error, mp4read.Error, mp4write.Error, aacenc.Error, ffv1.Error, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
+    fails { hevcinfo.Error, av1dec.Error, webm.Error, opus.Error, hevcdec.Error, hevcwrite.Error, vp8dec.Error, vp9dec.Error, svg.Error, tar.Error, xz.Error, avcenc.Error, mp3file.Error, mp4read.Error, mp4write.Error, aacenc.Error, ffv1.Error, SelectionError, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
         std.compress.gzip.Error, std.compress.deflate.Error, std.compress.zstd.Error, toml.Error } {
     let b = file.view_of()
     match engine {
@@ -25,6 +25,7 @@ fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str, frame: u64) -
         "blood.av1" => web_video(b,src,dst,"av1")?,
         "blood.hevcmp4" => if src == "hevc" { wrap_hevc(b)? } else { wrap_hevc(hevc_encode(b)?.view_of())? },
         "blood.hevc" => if dst == "hevc" { hevc_encode(b)? } else { hevc_decode(b)? },
+        "blood.opusenc" => flac_opus(b)?,
         "blood.opus" => opus_audio(b,src,dst)?,
         "blood.archive" => archive(b,src,dst)?,
         "blood.avc" => y4m_mp4(b,.None)?,
@@ -65,8 +66,8 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
     let src = extension(input)
     let dst = extension(output)
     let engine = engine_for(src, dst)
-    if frame > 0 && (src != "gif" || engine != "blood.image" || dst == "zip") {
-        return report("unsupported","",output,0,"Use --frame with GIF input and a still image output.",2)?
+    if frame > 0 && (engine != "blood.image" || dst == "zip") {
+        return report("unsupported","",output,0,"Select a frame or page only for a still image output.",2)?
     }
     if codec == "hevc" && src == "y4m" && dst == "mp4" {
         engine = "blood.hevcmp4"
@@ -89,10 +90,9 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
     let stat = std.sys.Fs.lstat(input)?
     if stat.kind != std.sys.FileKind.File { return report("not_regular_file",engine,output,0,"Use a regular file.",3)? }
     if stat.len > limit { return report("too_large",engine,output,0,"Input limit $limit bytes.",3)? }
-    let note = explain(engine,src,dst)
-    if frame > 0 { note = "Extract GIF frame $frame (one-based). $note" }
+    let note = explain(engine,src,dst,frame)
     if preview { return report("planned",engine,output,0,note,0)? }
-    if streaming || engine == "blood.opusenc" {
+    if streaming || (engine == "blood.opusenc" && src != "flac") {
         let written = try {
             stream_file(input,output,stat,src,dst)?
         } catch {
@@ -127,6 +127,10 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
         mp4write.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         mp3file.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         aacenc.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        SelectionError { available } => {
+            let what = if src == "tiff" { "page" } else { "frame" }
+            return report("selection_out_of_range",engine,output,0,"Requested $what $frame. Choose 1 through $available.",5)?
+        },
         SheetError.Multiple => return report("multiple_sheets",engine,output,0,"Choose JSON to retain every worksheet.",5)?,
         SheetError.Uncached => return report("uncached_formula",engine,output,0,"A formula lacks a cached result. Recalculate and save the workbook before exporting.",5)?,
         SheetError.Limit => return report("office_limit",engine,output,0,"Document exceeds the size or cell limits of this build.",5)?,
@@ -155,7 +159,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
         return 0
     }
     if n == 1 && args[0] == "--help" {
-        std.sys.Stdio.write_out("convert.sh $VERSION\n\n  convert.sh INPUT OUTPUT [--codec vp8|vp9|av1|hevc]\n  convert.sh INPUT.gif OUTPUT.png [--frame N] (starts at 1)\n  convert.sh INPUT.gif OUTPUT.zip (all frames)\n  convert.sh INPUT --to EXT\n  convert.sh plan INPUT OUTPUT\n  convert.sh doctor\n  convert.sh formats [--from EXT]\n  convert.sh --version\n\nResults are JSON. Existing outputs are never overwritten.\n")?
+        std.sys.Stdio.write_out("convert.sh $VERSION\n\n  convert.sh INPUT OUTPUT [--codec vp8|vp9|av1|hevc]\n  convert.sh INPUT OUTPUT.png [--frame N] (GIF or WebP, starts at 1)\n  convert.sh INPUT.tiff OUTPUT.png [--page N] (starts at 1)\n  convert.sh INPUT OUTPUT.zip (all GIF or WebP frames, or all TIFF pages)\n  convert.sh INPUT --to EXT\n  convert.sh plan INPUT OUTPUT\n  convert.sh doctor\n  convert.sh formats [--from EXT]\n  convert.sh --version\n\nResults are JSON. Existing outputs are never overwritten.\n")?
         return 0
     }
     if n > 0 && args[0] == "formats" && (n == 1 || (n == 3 && args[1] == "--from")) {
@@ -169,14 +173,19 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
     let first = if preview { 1u64 } else { 0u64 }
     let codec = ""
     let frame = 0u64
-    if n >= first+4 && args[n-2] == "--frame" {
+    if n >= first+4 && (args[n-2] == "--frame" || args[n-2] == "--page") {
+        let page = args[n-2] == "--page"
+        let src = extension(args[first])
+        if (page && src != "tiff") || (!page && !has(["gif","webp"],src)) {
+            return report("unsupported","","",0,"Use --page for TIFF or --frame for GIF and WebP.",2)?
+        }
         let value = args[n-1]
         for i in 0..value.len() {
             let c = value.byte(i)
             if c < '0' || c > '9' || frame > 4095 { frame = 0; break }
             frame = frame*10+(c-'0').to_u64()
         }
-        if frame == 0 || frame > 4095 { return report("usage","","",0,"Frame number must be 1 through 4095.",2)? }
+        if frame == 0 || frame > 4095 { return report("usage","","",0,"Frame or page number must be 1 through 4095.",2)? }
         n -= 2
     } else if n >= first+4 && args[n-2] == "--codec" {
         codec = args[n-1].clone()

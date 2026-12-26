@@ -1,0 +1,75 @@
+namespace convertsh
+
+/// Classic little-endian TIFF. Single SHORT values fit in the low half
+/// of the value field. Larger arrays are addressed relative to byte zero.
+fn tiff_field(mut out: std.bytes.Bytes,tag: u16,kind: u16,count: u64,value: u64) {
+    out.push_u16_le(tag)
+    out.push_u16_le(kind)
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(value.to_u32())
+}
+
+fn write_tiff(img: image.Image) -> Vec<u8> fails { std.Malformed } {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if w == 0 || h == 0 || w*h > 16777216 { fail std.Malformed { at:0 } }
+    let channels = for i in 0..w*h { if img.pixels[4*i+3] != 255 { break 4u64 } } else { 3u64 }
+    let rows = std.num.min(h,std.num.max(1,65536/(w*channels)))
+    let n = (h+rows-1)/rows
+    let tags = if channels == 4 { 14u64 } else { 13u64 }
+    let bits = 8+2+tags*12+4
+    let resolution = bits+channels*2
+    let offsets = resolution+8
+    let sizes = offsets+n*4
+    let start = if n == 1 { offsets } else { sizes+n*4 }
+    let data = std.bytes.Bytes.new()
+    let lengths: Vec<u64> = []
+    let positions: Vec<u64> = []
+    let raw = std.bytes.Bytes.new()
+    for i in 0..n {
+        let first = i*rows*w
+        let end = std.num.min(first+rows*w,w*h)
+        raw.clear()
+        if channels == 4 { raw.push_bytes(img.pixels.view_of()[4*first..4*end]) }
+        else {
+            for j in first..end {
+                for c in 0u64..3 { raw.push_byte(img.pixels[4*j+c]) }
+            }
+        }
+        let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+        if start+data.len()+compressed.len() > 67108864 { fail std.Malformed { at:first } }
+        positions.push(start+data.len())
+        lengths.push(compressed.len())
+        data.push_bytes(compressed.view_of())
+    }
+    let out = std.bytes.Bytes.with_capacity(start+data.len())
+    out.push_str("II")
+    out.push_u16_le(42)
+    out.push_u32_le(8)
+    out.push_u16_le(tags.to_u16())
+    tiff_field(mut out,256,4,1,w)
+    tiff_field(mut out,257,4,1,h)
+    tiff_field(mut out,258,3,channels,bits)
+    tiff_field(mut out,259,3,1,8)
+    tiff_field(mut out,262,3,1,2)
+    tiff_field(mut out,273,4,n,if n == 1 { start } else { offsets })
+    tiff_field(mut out,277,3,1,channels)
+    tiff_field(mut out,278,4,1,rows)
+    tiff_field(mut out,279,4,n,if n == 1 { lengths[0] } else { sizes })
+    tiff_field(mut out,282,5,1,resolution)
+    tiff_field(mut out,283,5,1,resolution)
+    tiff_field(mut out,284,3,1,1)
+    tiff_field(mut out,296,3,1,1)
+    if channels == 4 { tiff_field(mut out,338,3,1,2) }
+    out.push_u32_le(0)
+    for _ in 0..channels { out.push_u16_le(8) }
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+    if n > 1 {
+        for pos in positions { out.push_u32_le(pos.to_u32()) }
+        for size in lengths { out.push_u32_le(size.to_u32()) }
+    }
+    if out.len() != start { fail std.Malformed { at:start } }
+    out.push_bytes(data.view_of())
+    out.into_vec()
+}

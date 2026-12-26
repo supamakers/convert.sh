@@ -1,0 +1,55 @@
+namespace convertsh
+
+/// TIFF and EXIF use the same eight transforms. Cases 5–8 swap the axes.
+fn oriented_index(turn: u64,w: u64,h: u64,x: u64,y: u64) -> u64 {
+    match turn {
+        1 => y*w+x, 2 => y*w+(w-1-x), 3 => (h-1-y)*w+(w-1-x), 4 => (h-1-y)*w+x,
+        5 => x*h+y, 6 => x*h+(h-1-y), 7 => (w-1-x)*h+(h-1-y), _ => (w-1-x)*h+y,
+    }
+}
+
+/// Inspect APP1 before the first scan. Never search compressed data for
+/// tag signatures or follow pointers to embedded thumbnails.
+fn jpeg_orientation(b: [u8]) -> u64 fails { std.Malformed } {
+    if b.len < 2 || b[0] != 255 || b[1] != 216 { fail std.Malformed { at:0 } }
+    let pos = 2u64
+    while pos < b.len {
+        if b[pos] != 255 { fail std.Malformed { at:pos } }
+        while pos < b.len && b[pos] == 255 { pos += 1 }
+        if pos >= b.len { fail std.Malformed { at:pos } }
+        let marker = b[pos]
+        pos += 1
+        if marker == 218 || marker == 217 { break }
+        if marker == 1 || (marker >= 208 && marker <= 215) { continue }
+        if pos+2 > b.len { fail std.Malformed { at:pos } }
+        let n = std.bytes.load_u16_be(b,pos).to_u64()
+        if n < 2 || pos+n > b.len { fail std.Malformed { at:pos } }
+        if marker == 225 && n >= 8 && std.bytes.eq(b[pos+2..pos+8],b"Exif\x00\x00") {
+            let meta = b[pos+8..pos+n]
+            let big = tiff_order(meta)?
+            let d = tiff_directory(meta,big,tiff_long(meta,4,big))?
+            let turn = d.value(meta,274,1)?
+            if turn == 0 || turn > 8 { fail std.Malformed { at:pos } }
+            return turn
+        }
+        pos += n
+    }
+    1
+}
+
+fn jpeg_upright(b: [u8]) -> image.Image fails { std.Malformed,image.Error } {
+    let turn = jpeg_orientation(b)?
+    let img = image.decode(b,image.Caps { max_pixels:16777216 })?
+    if turn == 1 { return move img }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let pixels = Vec.zeroed_u8(img.pixels.len())
+    for y in 0..h {
+        for x in 0..w {
+            let dest = 4*oriented_index(turn,w,h,x,y)
+            let from = 4*(y*w+x)
+            for i in 0u64..4 { pixels[dest+i] = img.pixels[from+i] }
+        }
+    }
+    image.Image { w:if turn < 5 { img.w } else { img.h },h:if turn < 5 { img.h } else { img.w },pixels:move pixels }
+}

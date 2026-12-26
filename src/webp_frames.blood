@@ -1,0 +1,169 @@
+namespace convertsh
+
+/// Each ANMF contains a little-endian rectangle followed by the same
+/// compressed chunks as a still WebP. Only the canvas and one patch
+/// are needed to advance the animation.
+struct WebpCursor {
+    canvas: image.Image
+    pos: u64
+    end: u64
+    loops: Option<u32> = .None
+    number: u64 = 0
+    chunks: u64 = 0
+}
+
+fn webp24(data: [u8],pos: u64) -> u64 {
+    std.bytes.load_u16_le(data,pos).to_u64() | (data[pos+2].to_u64() << 16)
+}
+
+fn WebpCursor.open(data: [u8]) -> WebpCursor fails { image.Error,std.Malformed } {
+    if data.len < 20 || !std.bytes.eq(data[..4],"RIFF") || !std.bytes.eq(data[8..12],"WEBP") {
+        fail std.Malformed { at:0 }
+    }
+    let end = 8+std.bytes.load_u32_le(data,4).to_u64()
+    if end < 20 || end > data.len { fail std.Malformed { at:4 } }
+    if std.bytes.eq(data[12..16],"VP8X") {
+        if end < 30 || std.bytes.load_u32_le(data,16) != 10 || data[20]&0xc1 != 0 || webp24(data,21) != 0 {
+            fail std.Malformed { at:12 }
+        }
+        if data[20]&2 != 0 {
+            let w = webp24(data,24)+1
+            let h = webp24(data,27)+1
+            if w*h > 16777216 { fail std.Malformed { at:24 } }
+            let canvas = image.Image { w:w.to_u32(),h:h.to_u32(),pixels:Vec.zeroed_u8(w*h*4) }
+            return WebpCursor { canvas:move canvas,pos:30,end }
+        }
+    }
+    let img = image.decode(data,image.Caps { max_pixels:16777216 })?
+    WebpCursor { canvas:move img,pos:0,end }
+}
+
+/// Validate the sub-chunk boundaries. Rewrap VP8 with its optional ALPH
+/// chunk, or VP8L on its own, for the native Blood image decoder.
+fn webp_patch(data: [u8],w: u64,h: u64) -> image.Image fails { image.Error,std.Malformed } {
+    let at = 0u64
+    let alpha = false
+    let picture = false
+    let chunks = 0u64
+    while at < data.len {
+        if data.len-at < 8 || chunks >= 4096 { fail std.Malformed { at } }
+        let n = std.bytes.load_u32_le(data,at+4).to_u64()
+        let kind = data[at..at+4]
+        if std.bytes.eq(kind,"ALPH") {
+            if picture || alpha || n == 0 { fail std.Malformed { at } }
+            alpha = true
+        } else if std.bytes.eq(kind,"VP8 ") || std.bytes.eq(kind,"VP8L") {
+            if picture || (alpha && std.bytes.eq(kind,"VP8L")) { fail std.Malformed { at } }
+            picture = true
+        } else if !picture || std.bytes.eq(kind,"VP8X") || std.bytes.eq(kind,"ANIM") || std.bytes.eq(kind,"ANMF") {
+            fail std.Malformed { at }
+        }
+        at += 8+n+n%2
+        chunks += 1
+    }
+    if at != data.len || !picture { fail std.Malformed { at } }
+    let packet = std.bytes.Bytes.new()
+    packet.push_str("RIFF")
+    packet.push_u32_le((data.len+4+if alpha { 18u64 } else { 0u64 }).to_u32())
+    packet.push_str("WEBP")
+    if alpha {
+        packet.push_str("VP8X")
+        packet.push_u32_le(10)
+        packet.push_u32_le(16)
+        for dim in [w-1,h-1] {
+            packet.push_u16_le((dim&65535).to_u16())
+            packet.push_byte((dim >> 16).to_u8())
+        }
+    }
+    packet.push_bytes(data)
+    let img = image.decode(packet.view_of(),image.Caps { max_pixels:w*h })?
+    if img.w.to_u64() != w || img.h.to_u64() != h { fail std.Malformed { at:0 } }
+    move img
+}
+
+/// Straight alpha blending in the same fixed-point precision as WebP
+/// animation readers. A disposed patch clears to transparent black.
+fn WebpCursor.draw(mut r: WebpCursor,patch: image.Image,x: u64,y: u64,replace: bool) {
+    let stride = r.canvas.w.to_u64()
+    let w = patch.w.to_u64()
+    for j in 0..patch.h.to_u64() {
+        for i in 0..w {
+            let dst = ((j+y)*stride+i+x)*4
+            let src = (j*w+i)*4
+            let a = patch.pixels[src+3].to_u64()
+            if replace || a == 255 {
+                for c in 0u64..4 { r.canvas.pixels[dst+c] = patch.pixels[src+c] }
+            } else if a > 0 {
+                let back = (r.canvas.pixels[dst+3].to_u64()*(256-a)) >> 8
+                let scale = 16777216/(a+back)
+                for c in 0u64..3 {
+                    let v = patch.pixels[src+c].to_u64()*a+r.canvas.pixels[dst+c].to_u64()*back
+                    r.canvas.pixels[dst+c] = ((v*scale) >> 24).to_u8()
+                }
+                r.canvas.pixels[dst+3] = (a+back).to_u8()
+            }
+        }
+    }
+}
+
+/// Advance to the requested frame, or collect PNGs for the entire stream
+/// when target is zero. Treat a static WebP as one untimed frame.
+fn webp_frames(data: [u8],target: u64,mut archive: PngBook) -> (image.Image,AnimationManifest)
+    fails { SelectionError,image.Error,zip.Error,std.Malformed } {
+    let r = WebpCursor.open(data)?
+    let width = r.canvas.w
+    let height = r.canvas.h
+    let manifest = AnimationManifest { width,height,loop_count:.None,frames:[] }
+    if r.pos == 0 {
+        if target > 1 { fail SelectionError { available:1 } }
+        if target == 0 {
+            let file = archive.add(r.canvas,"frame",1)?
+            manifest.frames.push(FrameEntry { file:move file,delay_ms:0 })
+        }
+        return (move r.canvas,move manifest)
+    }
+    let stride = width.to_u64()
+    while r.pos < r.end {
+        let at = r.pos
+        if r.end-at < 8 || r.chunks >= 65536 { fail std.Malformed { at } }
+        let kind = data[at..at+4]
+        let n = std.bytes.load_u32_le(data,at+4).to_u64()
+        let start = at+8
+        r.pos = start+n+n%2
+        if r.pos > r.end { fail std.Malformed { at } }
+        r.chunks += 1
+        if std.bytes.eq(kind,"ANIM") {
+            if r.loops.is_some() || n != 6 { fail std.Malformed { at } }
+            r.loops = .Some(std.bytes.load_u16_le(data,start+4).to_u32())
+        } else if std.bytes.eq(kind,"ANMF") {
+            if r.loops.is_none() || n < 24 { fail std.Malformed { at } }
+            r.number += 1
+            let x = webp24(data,start)*2
+            let y = webp24(data,start+3)*2
+            let w = webp24(data,start+6)+1
+            let h = webp24(data,start+9)+1
+            let delay_ms = webp24(data,start+12).to_u32()
+            let flags = data[start+15]
+            if x+w > stride || y+h > height.to_u64() || flags > 3 ||
+                r.number > 4095 || r.number*stride*height.to_u64() > 268435456 { fail std.Malformed { at } }
+            let patch = webp_patch(data[start+16..start+n],w,h)?
+            r.draw(patch,x,y,flags&2 != 0)
+            if target == r.number { return (move r.canvas,move manifest) }
+            if target == 0 {
+                let file = archive.add(r.canvas,"frame",r.number)?
+                manifest.frames.push(FrameEntry { file:move file,delay_ms })
+            }
+            if flags&1 != 0 {
+                for j in y..y+h {
+                    let lo = (j*stride+x)*4
+                    for i in lo..lo+4*w { r.canvas.pixels[i] = 0 }
+                }
+            }
+        } else if std.bytes.eq(kind,"VP8X") || std.bytes.eq(kind,"ALPH") ||
+            std.bytes.eq(kind,"VP8 ") || std.bytes.eq(kind,"VP8L") { fail std.Malformed { at } }
+    }
+    if r.number == 0 { fail std.Malformed { at:r.pos } }
+    if target > 0 { fail SelectionError { available:r.number } }
+    manifest.loop_count = r.loops
+    (move r.canvas,move manifest)
+}

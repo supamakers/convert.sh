@@ -33,11 +33,26 @@ fn raster(img: image.Image, dst: str) -> Vec<u8> {
     out.into_vec()
 }
 
-fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { std.compress.deflate.Error, zip.Error, image.Error, xml.Error, svg.Error, std.Malformed } {
+@derive(Copy)
+struct SelectionError { available: u64 }
+
+fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { SelectionError, std.compress.deflate.Error, zip.Error, image.Error, xml.Error, svg.Error, std.Malformed } {
     if src == "gif" && dst == "zip" { return gif_archive(data)? }
+    if src == "tiff" && dst == "zip" { return tiff_archive(data)? }
+    if src == "webp" && dst == "zip" {
+        let webp = PngBook.new()
+        let (_,manifest) = webp_frames(data,0,mut webp)?
+        return webp.finish(std.json.encode(manifest))?
+    }
     let img = match src {
+        "webp" => {
+            let webp = PngBook.new()
+            let (canvas,_) = webp_frames(data,std.num.max(frame,1),mut webp)?
+            move canvas
+        },
+        "jpeg" => jpeg_upright(data)?,
         "gif" => gif_still(data,std.num.max(1,frame))?,
-        "tiff" => read_tiff(data)?,
+        "tiff" => read_tiff(data,std.num.max(1,frame))?,
         "svg" => render_svg(data)?,
         "ff" => read_farbfeld(data)?,
         "ico" => read_icon(data)?,
@@ -50,6 +65,7 @@ fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { std.com
         }
     }
     match dst {
+        "tiff" => write_tiff(img)?,
         "ico" => write_icon(img)?,
         "tga" => write_tga(img)?,
         "jpeg" => image.jpeg_encode(img, 90)?,
