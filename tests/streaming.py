@@ -158,6 +158,9 @@ def check(exe):
         return json.loads(proc.stdout)
 
     long_mp3(call)
+    import phase8
+
+    phase8.large_media(call, decoded_hash)
 
     src = Path("source.wav")
     checksum = large_wave(src)

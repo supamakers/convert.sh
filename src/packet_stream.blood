@@ -1,0 +1,211 @@
+namespace convertsh
+
+/// Only the metadata box is resident. All sample offsets refer to the
+/// already-open descriptor checked by transfer().
+fn movie_index(input: std.os.Fd, length: u64, video: bool) -> mp4read.PacketIndex
+    needs { std.sys.Fs } fails { std.sys.IoError, mp4read.Error, std.Malformed } {
+    let at = 0u64
+    let boxes = 0u64
+    let base = 0u64
+    let meta: Vec<u8> = []
+    let start = 0u64
+    let end = 0u64
+    while at < length {
+        if boxes >= 10000 || length-at < 8 { fail std.Malformed { at } }
+        let head = std.sys.Fs.read_exact_at(input,at,std.num.min(length-at,16))?
+        let b = head.view_of()
+        let size = std.bytes.load_u32_be(b,0).to_u64()
+        let width = 8u64
+        if size == 1 {
+            if b.len < 16 { fail std.Malformed { at } }
+            size = std.bytes.load_u64_be(b,8)
+            width = 16
+        } else if size == 0 { size = length-at }
+        if size < width || size > length-at { fail std.Malformed { at } }
+        let kind = b[4..8]
+        if at == 0 && !std.bytes.eq(kind,"ftyp") { fail std.Malformed { at } }
+        if std.bytes.eq(kind,"moov") {
+            if !meta.is_empty() || size > 67108864 { fail std.Malformed { at } }
+            base = at
+            meta = std.sys.Fs.read_exact_at(input,at,size)?
+        } else if std.bytes.eq(kind,"mdat") {
+            if start != 0 { fail std.Malformed { at } }
+            start = at+width
+            end = at+size
+        }
+        at += size
+        boxes += 1
+    }
+    if meta.is_empty() || start >= end { fail std.Malformed { at } }
+    let idx = mp4read.packet_index(meta.view_of(),base,start,end,video)?
+    for s in idx.video { if s.size == 0 || s.size > 67108864 { fail std.Malformed { at: s.at } } }
+    for s in idx.sound { if s.size == 0 || s.size > 1048576 { fail std.Malformed { at: s.at } } }
+    move idx
+}
+
+fn adts_index(input: std.os.Fd, length: u64) -> (mp4read.Audio,Vec<mp4read.Span>)
+    needs { std.sys.Fs } fails { std.sys.IoError, mp4read.Error, std.Malformed } {
+    let spans: Vec<mp4read.Span> = []
+    let track = mp4read.Audio { config: [],rate: 0,channels: 0,packets: [],times_ms: [],delay_ns: 0,padding_ns: 0 }
+    let at = 0u64
+    let buffer = std.bytes.Bytes.new()
+    while at < length {
+        let n = std.num.min(length-at,262144)
+        read_block(input,at,n,mut buffer)?
+        let b = buffer.view_of()
+        let pos = 0u64
+        while pos < n {
+            if n-pos < 7 { break }
+            let size = (std.bytes.load_u32_be(b,pos+3).to_u64()>>13)&8191
+            if size > n-pos { break }
+            if size < 8 || spans.len() >= 500000 { fail std.Malformed { at: at+pos } }
+            let frame = mp4read.read_adts(b[pos..pos+size])?
+            if spans.is_empty() {
+                track.rate = frame.rate
+                track.channels = frame.channels
+                track.config = frame.config.clone()
+            } else if frame.config != track.config { fail std.Malformed { at: at+pos } }
+            let bytes = frame.packets[0].len()
+            track.times_ms.push((spans.len()*1024000+track.rate/2)/track.rate)
+            spans.push(mp4read.Span { at: at+pos+size-bytes,size: bytes })
+            pos += size
+        }
+        if pos == 0 { fail std.Malformed { at } }
+        at += pos
+    }
+    if spans.is_empty() { fail std.Malformed { at } }
+    (move track,move spans)
+}
+
+fn stream_aac(input: std.os.Fd, output: std.os.Fd, length: u64, src: str, dst: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, mp4read.Error, mp4write.Error, aac.Error, flac.Error, std.Malformed } {
+    let (a,spans) = if src == "aac" { adts_index(input,length)? }
+    else {
+        let idx = movie_index(input,length,false)?
+        let .Some(audio) = move idx.movie.audio else { fail std.Malformed { at: 0 } }
+        (move audio,move idx.sound)
+    }
+    if spans.is_empty() || a.wait_ns != 0 || a.times_ms.len() != spans.len() { fail std.Malformed { at: 0 } }
+    if dst == "m4a" {
+        let sizes = [s.size for s in spans]
+        let head = mp4write.audio_header(a,sizes.view_of())?
+        std.sys.Fs.write_all(output,head.view_of())?
+    }
+    if dst == "aac" || dst == "m4a" {
+        let unit = mp4read.Audio { config: a.config.clone(),rate: a.rate,channels: a.channels,
+            packets: [],times_ms: [0],delay_ns: 0,padding_ns: 0 }
+        for i in 0..spans.len() {
+            let s = spans[i]
+            let bytes = std.sys.Fs.read_exact_at(input,s.at,s.size)?
+            if dst == "m4a" { std.sys.Fs.write_all(output,bytes.view_of())? }
+            else {
+                let t = (i*1024000+a.rate/2)/a.rate
+                if a.times_ms[i]+1 < t || a.times_ms[i] > t+1 { fail std.Malformed { at: i } }
+                unit.packets.clear()
+                unit.packets.push(move bytes)
+                let framed = mp4read.write_adts(unit)?
+                std.sys.Fs.write_all(output,framed.view_of())?
+            }
+        }
+        return
+    }
+    let first = std.sys.Fs.read_exact_at(input,spans[0].at,spans[0].size)?
+    let decoder = aac.Decoder.open(a.rate,a.channels,a.config.view_of(),first.view_of())?
+    let ch = decoder.channels()
+    let hz = decoder.rate()
+    if ch < 1 || ch > 2 || decoder.replicates() { fail std.Malformed { at: 0 } }
+    let total = spans.len()*decoder.samples()
+    let skip = trim_samples(a.delay_ns,hz)?
+    let trim = trim_samples(a.padding_ns,hz)?
+    if skip+trim >= total || total*ch*2 > PCM_LIMIT { fail std.Malformed { at: 0 } }
+    let s = pcm_span(hz.to_u32(),ch.to_u16(),16,0,(total-skip-trim)*ch*2)?
+    let encoder = flac.Encoder.new(flac.Format { sample_rate: s.hz,channels: ch.to_u8(),bits_per_sample: 16 })?
+    if dst == "flac" { std.sys.Fs.write_all(output,encoder.stream_header())? }
+    else {
+        let header = pcm_header(s,dst)?
+        std.sys.Fs.write_all(output,header.view_of())?
+    }
+    let pending = std.bytes.Bytes.new()
+    let packet: Vec<u8> = []
+    let pcm = std.bytes.Bytes.new()
+    for i in 0..spans.len() {
+        let p = spans[i]
+        let t = (i*1024000+a.rate/2)/a.rate
+        if a.times_ms[i]+1 < t || a.times_ms[i] > t+1 { fail std.Malformed { at: i } }
+        let b = std.sys.Fs.read_exact_at(input,p.at,p.size)?
+        let samples = decoder.decode(b.view_of())?
+        let start = i*decoder.samples()
+        if samples.len() != ch*decoder.samples() { fail std.Malformed { at: i } }
+        pcm.clear()
+        let lo = std.num.max(skip,start)
+        let hi = std.num.min(total-trim,start+decoder.samples())
+        if hi > lo {
+            for j in (lo-start)*ch..(hi-start)*ch {
+                if dst == "wav" || dst == "flac" { pcm.push_u16_le(samples[j].to_u16()) }
+                else { pcm.push_u16_be(samples[j].to_u16()) }
+            }
+        }
+        if dst == "flac" {
+            flac_blocks(output,mut encoder,encoder.block_size()*ch*2,mut pending,pcm.view_of(),i+1 == spans.len(),mut packet)?
+        } else if pcm.len() > 0 { std.sys.Fs.write_all(output,pcm.view_of())? }
+    }
+}
+
+/// AAC's analysis and encode passes read the same descriptor. M4A sample
+/// sizes are fixed-width entries, so a placeholder header has the final size.
+fn encode_aac_file(input: std.os.Fd, output: std.os.Fd, s: Pcm, big: bool, dst: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, aacenc.Error, mp4write.Error, mp4read.Error, std.Malformed } {
+    let stride = frame_bytes(s.hz,s.channels,s.bits)?.to_u64()
+    let rate = s.hz.to_u64()
+    let channels = s.channels.to_u64()
+    let bitrate = if rate < 20000 { 4*rate*channels } else { 80000*channels }
+    let scan = aacenc.Scan.new(rate,channels,bitrate,s.size/stride)?
+    let pos = 0u64
+    let raw = std.bytes.Bytes.new()
+    let pcm = std.bytes.Bytes.new()
+    while pos < s.size {
+        let n = std.num.min(65536*stride,s.size-pos)
+        read_block(input,s.start+pos,n,mut raw)?
+        little_pcm16(raw.view_of(),s.bits,big,mut pcm)
+        scan.feed(pcm.view_of())?
+        pos += n
+    }
+    let encoder = scan.finish()?
+    let frames = encoder.frames()
+    let a = mp4read.Audio { config: encoder.config(),rate,channels,packets: [],times_ms: [],
+        delay_ns: encoder.delay_ns(),padding_ns: encoder.padding_ns() }
+    let reserve = 0u64
+    let sizes: Vec<u64> = []
+    if dst == "m4a" {
+        for i in 0..frames { a.times_ms.push(aacenc.frame_time_ms(i,rate)) }
+        let initial = mp4write.audio_header(a,Vec.filled<u64>(frames,1))?
+        reserve = initial.len()
+        std.sys.Fs.write_all(output,initial.view_of())?
+    } else { a.times_ms.push(0) }
+    pos = 0
+    while pos < s.size {
+        let n = std.num.min(65536*stride,s.size-pos)
+        read_block(input,s.start+pos,n,mut raw)?
+        little_pcm16(raw.view_of(),s.bits,big,mut pcm)
+        let batch = encoder.push(pcm.view_of())?
+        for p in batch {
+            if dst == "m4a" {
+                sizes.push(p.len())
+                std.sys.Fs.write_all(output,p.view_of())?
+            } else {
+                a.packets.clear()
+                a.packets.push(p.clone())
+                let bytes = mp4read.write_adts(a)?
+                std.sys.Fs.write_all(output,bytes.view_of())?
+            }
+        }
+        pos += n
+    }
+    if !encoder.done() { fail std.Malformed { at: pos } }
+    if dst == "m4a" {
+        let header = mp4write.audio_header(a,sizes.view_of())?
+        if header.len() != reserve || std.sys.Fs.write_at(output,0,header.view_of())? != reserve {
+            fail std.sys.io(.Invalid,"")
+        }
+    }
+}

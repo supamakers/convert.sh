@@ -23,7 +23,7 @@ fn inspect_mp3(fd: std.os.Fd, length: u64, mut buffer: std.bytes.Bytes) -> mp3fi
 
 /// Reblock PCM from 576/1152-sample MP3 frames to full FLAC blocks.
 /// Only the final block can be shorter.
-fn mp3_flac_blocks(output: std.os.Fd, mut encoder: flac.Encoder, block: u64,
+fn flac_blocks(output: std.os.Fd, mut encoder: flac.Encoder, block: u64,
     mut pending: std.bytes.Bytes, pcm: [u8], final: bool, mut packet: Vec<u8>)
     needs { std.sys.Fs } fails { std.sys.IoError, flac.Error } {
     let at = 0u64
@@ -73,7 +73,7 @@ fn stream_mp3(input: std.os.Fd, output: std.os.Fd, length: u64, dst: str)
         at += reader.chunk(layout,buffer.view_of(),mut pcm)?
         total += pcm.len()
         if dst == "flac" {
-            mp3_flac_blocks(output,mut encoder,block,mut work,pcm.view_of(),at == layout.end,mut packet)?
+            flac_blocks(output,mut encoder,block,mut work,pcm.view_of(),at == layout.end,mut packet)?
         } else if dst == "wav" {
             std.sys.Fs.write_all(output,pcm.view_of())?
         } else {
@@ -107,14 +107,7 @@ fn stream_mp3_encode(input: std.os.Fd, output: std.os.Fd, s: Pcm, big: bool)
         if !big && s.bits == 16 {
             mp3_frames(plan,b,offset,first,stop,mut out)?
         } else {
-            let step = s.bits.to_u64()/8
-            pcm.clear()
-            for i in 0..b.len/step {
-                let pos = i*step
-                // Keep the most significant 16 bits, in little-endian order.
-                pcm.push_byte(b[pos+1])
-                pcm.push_byte(if big { b[pos] } else { b[pos+2] })
-            }
+            little_pcm16(b,s.bits,big,mut pcm)
             mp3_frames(plan,pcm.view_of(),offset,first,stop,mut out)?
         }
         std.sys.Fs.write_all(output,out.view_of())?

@@ -110,34 +110,47 @@ fn movie_header(mut out: std.bytes.Bytes, mut segment: std.bytes.Bytes, m: Movie
     ebml(mut segment,0x1654ae6b,tracks.view_of())
 }
 
-fn write_mkv(b: [u8]) -> Vec<u8> fails { ffv1.Error, std.Malformed } {
-    let m = y4m_header(b)?
+fn write_mkv(input: std.os.Fd, output: std.os.Fd, length: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, ffv1.Error, std.Malformed } {
+    let head = std.sys.Fs.read_exact_at(input,0,std.num.min(length,1024))?
+    let m = y4m_header(head.view_of())?
     let stride = m.size.byte_len()? + 6
-    let count = (b.len-m.start)/stride
-    if count == 0 || count > 10000 || (b.len-m.start)%stride != 0 { fail std.Malformed { at: m.start } }
+    let count = (length-m.start)/stride
+    if count == 0 || count > 1000000 || (length-m.start)%stride != 0 { fail std.Malformed { at: m.start } }
     let encoder = ffv1.Encoder.new(m.size,ffv1.EncoderOptions {})?
     let config = encoder.configuration()
     let out = std.bytes.Bytes.new()
     let segment = std.bytes.Bytes.new()
     movie_header(mut out,mut segment,m,count,config.view_of())
+    out.push_u32_be(0x18538067)
+    let patch = out.len()
+    out.push_u64_be(0)
+    std.sys.Fs.write_all(output,out.view_of())?
+    std.sys.Fs.write_all(output,segment.view_of())?
+    let raw = std.bytes.Bytes.new()
     let block = std.bytes.Bytes.new()
     let cluster = std.bytes.Bytes.new()
     let packet: Vec<u8> = []
     for i in 0..count {
         let at = m.start+i*stride
-        if !std.bytes.eq(b[at..at+6],"FRAME\n") { fail std.Malformed { at } }
-        encoder.encode_into(b[at+6..at+stride],mut packet)?
+        read_block(input,at,stride,mut raw)?
+        let b = raw.view_of()
+        if !std.bytes.eq(b[..6],"FRAME\n") { fail std.Malformed { at } }
+        encoder.encode_into(b[6..],mut packet)?
         block.clear()
         block.push_u32_be(0x81000080)
         block.push_bytes(packet.view_of())
         cluster.clear()
         unsigned(mut cluster,0xe7,m.rate.time(i,1000))
         ebml(mut cluster,0xa3,block.view_of())
+        segment.clear()
         ebml(mut segment,0x1f43b675,cluster.view_of())
-        if segment.len()+out.len()+8 > 67108864 { fail std.Malformed { at } }
+        std.sys.Fs.write_all(output,segment.view_of())?
     }
-    ebml(mut out,0x18538067,segment.view_of())
-    out.into_vec()
+    let size = std.sys.Fs.size(output)?-patch-8
+    out.clear()
+    out.push_u64_be(0x0100000000000000u64 | size)
+    if std.sys.Fs.write_at(output,patch,out.view_of())? != 8 { fail std.sys.io(.Invalid,"") }
 }
 
 test "fractional rate timestamps do not accumulate rounding errors" {

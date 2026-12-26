@@ -437,6 +437,10 @@ with tempfile.TemporaryDirectory() as d:
 
     archives.archives(exercise, convert)
     negative_cases()
+    import phase8
+
+    phase8.modern(exercise, convert, ff)
+    phase8.books(exercise, convert)
     agent_flow()
     catalog = json.loads(subprocess.check_output([exe, "formats"]))
     declared = {

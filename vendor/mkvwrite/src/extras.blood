@@ -1,0 +1,156 @@
+namespace mkvwrite
+
+const EXTRA_MAX: u64 = 10000
+const EXTRA_MAX_TEXT: u64 = 65536
+const EXTRA_MAX_FILES: u64 = 1000
+const EXTRA_MAX_DATA: u64 = 268435456
+
+/// A chapter of the file's only edition.
+pub struct Chapter {
+    /// Not zero, and different for each chapter.
+    pub uid: u64
+    pub start_ns: u64
+    pub end_ns: u64
+    /// Empty leaves the name out.
+    pub title: str
+    pub language: str = "und"
+}
+
+/// One name and value for the whole file, a track or a chapter.
+pub struct Tag {
+    /// TargetTypeValue. 50 is a movie or an album, 30 a track or a song.
+    pub level: u64 = 50
+    /// Index into the tracks, from 0.
+    pub track: Option<u64> = .None
+    /// The `Chapter.uid` that the tag belongs to, or 0.
+    pub chapter_uid: u64 = 0
+    pub name: str
+    pub value: str
+    pub language: str = "und"
+}
+
+/// A file to attach, such as a font or a cover.
+pub struct Attachment {
+    pub name: str
+    /// The media type, such as `font/ttf`.
+    pub mime: str
+    /// Empty leaves it out.
+    pub description: str = ""
+    /// Not zero, and different for each file.
+    pub uid: u64
+    pub data: Vec<u8>
+}
+
+/// The title, chapters, tags and attached files of a file made by `mux_tracks_with` or `stream_tracks_with`.
+pub struct Extras {
+    /// Empty leaves the title out.
+    pub title: str = ""
+    pub chapters: Vec<Chapter> = []
+    pub tags: Vec<Tag> = []
+    /// At most 1,000 files and 256 MiB. All of them are held in memory and written before the packets.
+    pub files: Vec<Attachment> = []
+    /// Calls the file WebM. The caller sees to it that the tracks may be in one.
+    pub webm: bool = false
+}
+
+pub fn Extras.none() -> Extras { Extras { title: "", chapters: [], tags: [] } }
+
+priv fn extras_validate(x: Extras, tracks: u64) fails { TrackError } {
+    if x.chapters.len() > EXTRA_MAX || x.tags.len() > EXTRA_MAX { fail TrackError { reason: "too many chapters or tags" } }
+    if x.title.len() > EXTRA_MAX_TEXT { fail TrackError { reason: "title is too long" } }
+    for c in x.chapters {
+        if c.uid == 0 { fail TrackError { reason: "chapter without a number" } }
+        if c.end_ns < c.start_ns || c.end_ns > MAX_NS { fail TrackError { reason: "chapter time is out of range" } }
+        if c.title.len() > EXTRA_MAX_TEXT || c.language.len() > 64 { fail TrackError { reason: "chapter name is too long" } }
+    }
+    if x.files.len() > EXTRA_MAX_FILES { fail TrackError { reason: "too many attached files" } }
+    let held: u64 = 0
+    for f in x.files {
+        if f.uid == 0 || f.name.is_empty() || f.data.is_empty() { fail TrackError { reason: "attached file without a number, a name or data" } }
+        if f.name.len() > EXTRA_MAX_TEXT || f.mime.len() > EXTRA_MAX_TEXT || f.description.len() > EXTRA_MAX_TEXT {
+            fail TrackError { reason: "name of an attached file is too long" }
+        }
+        held += f.data.len()
+    }
+    if held > EXTRA_MAX_DATA { fail TrackError { reason: "attached files are over 256 MiB" } }
+    for t in x.tags {
+        if t.track is .Some(i) {
+            if i >= tracks { fail TrackError { reason: "tag of a track that is not there" } }
+        }
+        if t.name.is_empty() || t.name.len() > EXTRA_MAX_TEXT || t.value.len() > EXTRA_MAX_TEXT || t.language.len() > 64 {
+            fail TrackError { reason: "tag name is missing or a tag is too long" }
+        }
+    }
+}
+
+/// The Chapters element, or nothing without chapters.
+priv fn push_chapters(mut out: std.bytes.Bytes, x: Extras) {
+    if x.chapters.is_empty() { return }
+    let edition = std.bytes.Bytes.new()
+    push_uint(mut edition, 0x45BC, 1) // EditionUID
+    for c in x.chapters {
+        let atom = std.bytes.Bytes.new()
+        push_uint(mut atom, 0x73C4, c.uid)
+        push_uint(mut atom, 0x91, c.start_ns)
+        push_uint(mut atom, 0x92, c.end_ns)
+        if !c.title.is_empty() {
+            let show = std.bytes.Bytes.new()
+            push_text(mut show, 0x85, c.title)
+            push_text(mut show, 0x437C, c.language)
+            push_binary(mut atom, 0x80, show)
+        }
+        push_binary(mut edition, 0xB6, atom)
+    }
+    let list = std.bytes.Bytes.new()
+    push_binary(mut list, 0x45B9, edition)
+    push_binary(mut out, 0x1043A770, list)
+}
+
+/// The Attachments element, or nothing without files.
+priv fn push_files(mut out: std.bytes.Bytes, x: Extras) {
+    if x.files.is_empty() { return }
+    let list = std.bytes.Bytes.new()
+    for f in x.files {
+        let one = std.bytes.Bytes.new()
+        if !f.description.is_empty() { push_text(mut one, 0x467E, f.description) }
+        push_text(mut one, 0x466E, f.name)
+        push_text(mut one, 0x4660, if f.mime.is_empty() { "application/octet-stream" } else { f.mime })
+        push_binary(mut one, 0x465C, f.data)
+        push_uint(mut one, 0x46AE, f.uid)
+        push_binary(mut list, 0x61A7, one)
+    }
+    push_binary(mut out, 0x1941A469, list)
+}
+
+priv fn same_target(a: Tag, b: Tag) -> bool {
+    let left = if a.track is .Some(i) { i + 1 } else { 0 }
+    let right = if b.track is .Some(i) { i + 1 } else { 0 }
+    left == right && a.chapter_uid == b.chapter_uid && a.level == b.level
+}
+
+/// The Tags element, or nothing without tags. Neighbours with the same target share a Tag. The
+/// TrackUID of a track is its number.
+priv fn push_tags(mut out: std.bytes.Bytes, x: Extras) {
+    if x.tags.is_empty() { return }
+    let list = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < x.tags.len() {
+        let first = i
+        let target = std.bytes.Bytes.new()
+        if x.tags[first].level != 50 { push_uint(mut target, 0x68CA, x.tags[first].level) }
+        if x.tags[first].track is .Some(t) { push_uint(mut target, 0x63C5, t + 1) }
+        if x.tags[first].chapter_uid != 0 { push_uint(mut target, 0x63C4, x.tags[first].chapter_uid) }
+        let tag = std.bytes.Bytes.new()
+        push_binary(mut tag, 0x63C0, target)
+        while i < x.tags.len() && same_target(x.tags[first], x.tags[i]) {
+            let simple = std.bytes.Bytes.new()
+            push_text(mut simple, 0x45A3, x.tags[i].name)
+            push_text(mut simple, 0x447A, x.tags[i].language)
+            push_text(mut simple, 0x4487, x.tags[i].value)
+            push_binary(mut tag, 0x67C8, simple)
+            i += 1
+        }
+        push_binary(mut list, 0x7373, tag)
+    }
+    push_binary(mut out, 0x1254C367, list)
+}

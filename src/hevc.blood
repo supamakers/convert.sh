@@ -1,0 +1,54 @@
+namespace convertsh
+
+fn hevc_encode(b: [u8]) -> Vec<u8> needs { std.tasks.Tasks }
+    fails { ffv1.Error, hevcwrite.Error, std.Malformed } {
+    let m = y4m_header(b)?
+    let (stride,n) = raw_frames(b,m)?
+    let encoder = hevcwrite.Encoder.new(hevcwrite.Settings {
+        width: m.size.width,height: m.size.height,rate_num: m.rate.num,rate_den: m.rate.den,
+        preset: "ultrafast",tune: "zerolatency"
+    })?
+    let out = std.bytes.Bytes.new()
+    for i in 0..n {
+        let at = m.start+i*stride
+        let packets = encoder.push(b[at+6..at+stride],i.to_i64())?
+        for p in packets { out.push_bytes(p.data.view_of()) }
+        if out.len() > 67108864 { fail std.Malformed { at } }
+    }
+    for p in encoder.finish() { out.push_bytes(p.data.view_of()) }
+    if out.len() == 0 || out.len() > 67108864 { fail std.Malformed { at: 0 } }
+    out.into_vec()
+}
+
+/// Drain in presentation order. Raw Annex B has no container clock, so
+/// require explicit timing and a stable sample layout throughout the stream.
+fn hevc_decode(b: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { hevcdec.Error, std.Malformed } {
+    let decoder = hevcdec.Decoder.new()
+    let units = hevcdec.split(b)?
+    let header = ""
+    let out: Vec<u8> = []
+    let i = 0u64
+    let frames = 0u64
+    loop {
+        let draining = i == units.len()
+        if draining { decoder.finish()? }
+        else {
+            let u = units[i]
+            decoder.unit(b[u.start..u.end],0)?
+            i += 1
+        }
+        if draining && !decoder.due() { break }
+        while decoder.take() is .Some(p) {
+            if p.rate_num == 0 || p.rate_den == 0 { fail hevcdec.Error { reason: "HEVC stream lacks frame timing" } }
+            let line = p.y4m_header(p.rate_num,p.rate_den)
+            if frames == 0 { header = line.clone(); out.push_str(header) }
+            if line != header || frames >= 10000 || out.len()+p.size()+6 > 67108864 { fail std.Malformed { at: i } }
+            out.push_str("FRAME\n")
+            p.write(mut out)
+            decoder.reuse(move p)
+            frames += 1
+        }
+    }
+    if frames == 0 { fail std.Malformed { at: 0 } }
+    move out
+}

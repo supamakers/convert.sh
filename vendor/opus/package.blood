@@ -1,0 +1,1 @@
+Package { name: "opus", caps: [], deps: [Dep { name: "opusdec", caps: [] }] }

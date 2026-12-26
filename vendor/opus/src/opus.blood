@@ -1,0 +1,36 @@
+namespace opus
+
+/// Why the input was refused, where available.
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// The only sample rate used here. Opus files count time at this rate whatever the source had.
+pub const RATE: u64 = 48000
+/// 20 ms, the usual Opus frame.
+const FRAME: u64 = 960
+/// 120 ms, the longest that one packet can last.
+const MAX_PACKET_SAMPLES: u64 = 5760
+const PCM_LIMIT: u64 = 67108864
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+pub fn decode(data: [u8]) -> (u16,Vec<u8>) fails { Error } {
+    let stream = read_ogg(data)?
+    let channels = stream.head.channels
+    let d = try { opusdec.decoder_new(read_layout(stream.raw)?)? }
+        catch { opusdec.Error { reason } => fail Error { reason }, Error { reason } => fail Error { reason } }
+    let total: u64 = 0
+    for p in stream.packets { total += packet_samples(p)? }
+    let pcm = Vec.with_capacity<u8>(total * channels * 2)
+    for i in 0..stream.packets.len() {
+        try { d.packet(stream.packets[i], mut pcm)? }
+            catch { opusdec.Error { reason } => fail Error { reason: "cannot decode Opus packet $i: $reason" } }
+    }
+    d.finish(mut pcm)
+    refuse(pcm.len() != total * channels * 2, "damaged Opus: ${pcm.len()} bytes of sound")?
+    let kept = pcm[stream.head.skip * channels * 2..stream.end * channels * 2]
+    refuse(channels > 2,"expected mono or stereo Opus")?
+    (channels.to_u16(),kept.to_vec())
+}

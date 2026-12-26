@@ -26,7 +26,10 @@ fn Part.read(mut p: Part) -> Option<xml.Token> fails { xml.Error, std.Malformed 
         match p.scan.next()? {
             .Token { token } => {
                 let b = p.scan.buffer()
-                if token.kind is .Declaration { fail std.Malformed { at: token.start } }
+                if token.kind is .Declaration {
+                    if p.root == "html" && !p.started && std.bytes.eq(b[token.start..token.end],"<!DOCTYPE html>") { continue }
+                    fail std.Malformed { at: token.start }
+                }
                 if token.kind is .Pi || token.kind is .Comment { continue }
                 if token.kind is .EndTag {
                     let key = p.stack.pop() ?? ""

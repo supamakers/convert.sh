@@ -1,0 +1,94 @@
+namespace mp4write
+
+/// Like `audio_track`, for packets that are known by their sizes.
+priv fn sink_track(a: mp4read.Audio, sizes: [u64], sbr: bool) -> Track fails { Error } {
+    check_audio_config(a)?
+    let n = sizes.len()
+    check(n > 0, "no audio packets")?
+    check(a.times_ms.len() == n, "need one time for each audio packet")?
+    for s in sizes { check(s > 0, "empty audio packet")? }
+    let ticks = audio_ticks(a.times_ms, a.rate)?
+    check(a.padding_ns < NS, "bad audio padding")?
+    let padding = convert(a.padding_ns, NS, a.rate, false)
+    check(padding < AAC_FRAME, "bad audio padding")?
+    let end = ticks[n - 1] + AAC_FRAME - padding
+    let from = convert(a.delay_ns, NS, a.rate, false)
+    check(from < end, "nothing left of the audio")?
+    let deltas = [if i + 1 < n { ticks[i + 1] - ticks[i] } else { end - ticks[i] } for i in 0..n]
+    // Recover times and plan chunks in core samples. Implicit SBR doubles the clock and the
+    // samples per packet together, leaving the bitrate and the AudioSpecificConfig unchanged.
+    let scale = if sbr { 2 * a.rate } else { a.rate }
+    if sbr {
+        check(scale <= 96000, "bad HE-AAC sample rate")?
+        for i in 0..n {
+            check(deltas[i] <= MAX_32 / 2, "gap in the audio is too long")?
+            deltas[i] = deltas[i] * 2
+        }
+        from *= 2
+        end *= 2
+    }
+    Track {
+        id: 1,
+        scale,
+        deltas,
+        sizes: sizes.to_vec(),
+        shifts: [],
+        wait: 0,
+        from,
+        length: end - from,
+        keys: [],
+        all_keys: true,
+        width: 0,
+        height: 0,
+        entry: sink_entry(a, sizes, scale, if sbr && a.channels == 1 { 2 } else { a.channels }),
+        chunks: plan_chunks(ticks, 0, 0, a.rate),
+    }
+}
+
+/// Like `audio_entry`.
+priv fn sink_entry(a: mp4read.Audio, sizes: [u64], rate: u64, channels: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let entry = open(mut o, "mp4a")
+    put(mut o, 0, 6)
+    put(mut o, 1, 2)
+    put(mut o, 0, 8)
+    put(mut o, channels, 2)
+    put(mut o, 16, 2)
+    put(mut o, 0, 4)
+    put(mut o, if rate < 65536 { rate << 16 } else { 0 }, 4)
+    let esds = open_full(mut o, "esds", 0, 0)
+    let size = a.config.len()
+    put_descriptor(mut o, 3, 3 + 5 + 13 + 5 + size + 5 + 1)
+    put(mut o, 0, 3)
+    put_descriptor(mut o, 4, 13 + 5 + size)
+    put(mut o, 0x40, 1)
+    put(mut o, 0x15, 1)
+    put(mut o, 0, 3)
+    let window = a.rate / AAC_FRAME + 1
+    let total: u64 = 0
+    let recent: u64 = 0
+    let most: u64 = 0
+    for i in 0..sizes.len() {
+        total += sizes[i]
+        recent += sizes[i]
+        if i >= window { recent -= sizes[i - window] }
+        most = std.num.max(most, recent)
+    }
+    put(mut o, std.num.min(most * 8, MAX_32), 4)
+    put(mut o, std.num.min(total * 8 * a.rate / (sizes.len() * AAC_FRAME), MAX_32), 4)
+    put_descriptor(mut o, 5, size)
+    o.push_bytes(a.config)
+    put_descriptor(mut o, 6, 1)
+    put(mut o, 2, 1)
+    close(mut o, esds)
+    close(mut o, entry)
+    o
+}
+
+/// Generate only the header. The caller copies packet bodies directly from disk.
+pub fn audio_header(a: mp4read.Audio, sizes: [u64]) -> Vec<u8> fails { Error } {
+    let tracks: Vec<Track> = [sink_track(a,sizes,false)?]
+    let plan = lay_out(mut tracks)
+    check(plan.size <= MAX_32, "file too large")?
+    file_head(tracks,plan.size,MAX_32)
+}

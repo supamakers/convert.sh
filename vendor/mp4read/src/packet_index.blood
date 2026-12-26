@@ -1,0 +1,27 @@
+namespace mp4read
+
+/// Index nonfragmented files without retaining the media payload.
+pub struct PacketIndex {
+    pub movie: Movie
+    pub video: Vec<Span>
+    pub sound: Vec<Span>
+}
+
+pub fn packet_index(d: [u8], base: u64, start: u64, end: u64, video: bool) -> PacketIndex fails { Error } {
+    let moov = atom(d,0,Atom { kind: 0,at: 0,start: 0,end: d.len })?
+    if moov.kind != tag("moov") || moov.end != d.len || start >= end { fail Error { at: base,reason: "bad movie index" } }
+    check_whole(d,moov)?
+    let mdat = Atom { kind: tag("mdat"),at: start,start,end }
+    let source = Source { moov, mdat, scale: timescale(d,need(d,moov,"mvhd")?)?,base }
+    if video {
+        let (movie,frames,audio) = read_tracks(d,source,true,false,1000000)?
+        return PacketIndex { movie: move movie,video: move frames,sound: move audio }
+    }
+    let (audio,spans) = sound_index(d,source)?
+    let movie = Movie { width: 0,height: 0,config: [],packets: [],times_ms: [],frame_ns: 0,audio: .Some(move audio) }
+    PacketIndex { movie: move movie,video: [],sound: move spans }
+}
+
+pub fn check_video_packet(data: [u8],config: [u8]) fails { Error } {
+    check_unit(data,0,data.len,prefix_size(config))?
+}

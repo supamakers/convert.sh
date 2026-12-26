@@ -1,0 +1,106 @@
+namespace convertsh
+
+fn raw_frames(data: [u8], m: Movie) -> (u64,u64) fails { ffv1.Error, std.Malformed } {
+    let stride = m.size.byte_len()?+6
+    let n = (data.len-m.start)/stride
+    if n == 0 || n > 10000 || (data.len-m.start)%stride != 0 { fail std.Malformed { at: m.start } }
+    for i in 0..n {
+        let at = m.start+i*stride
+        if !std.bytes.eq(data[at..at+6],"FRAME\n") { fail std.Malformed { at } }
+    }
+    (stride,n)
+}
+
+/// Encode independent VP8 keyframes at quality 85. IVF time units are whole frames.
+fn vp8_ivf(b: [u8]) -> Vec<u8> fails { std.Malformed, ffv1.Error } {
+    let m = y4m_header(b)?
+    let (stride,n) = raw_frames(b,m)?
+    let w = m.size.width
+    let h = m.size.height
+    let out = std.bytes.Bytes.new()
+    out.push_str("DKIF")
+    out.push_u16_le(0)
+    out.push_u16_le(32)
+    out.push_str("VP80")
+    out.push_u16_le(w.to_u16())
+    out.push_u16_le(h.to_u16())
+    out.push_u32_le(m.rate.num.to_u32())
+    out.push_u32_le(m.rate.den.to_u32())
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(0)
+    for i in 0..n {
+        let at = m.start+i*stride
+        let p = vp8enc.encode(b[at+6..at+stride],[],w,h,85,3)
+        if out.len()+p.len()+12 > 67108864 { fail std.Malformed { at } }
+        out.push_u32_le(p.len().to_u32())
+        out.push_u64_le(i)
+        out.push_bytes(p.view_of())
+    }
+    out.into_vec()
+}
+
+fn ivf_y4m(b: [u8]) -> Vec<u8> needs { std.tasks.Tasks }
+    fails { webm.Error, vp8dec.Error, vp9dec.Error, std.Malformed } {
+    webm.validate_ivf(b)?
+    let vp8 = std.bytes.eq(b[8..12],"VP80")
+    if !vp8 && !std.bytes.eq(b[8..12],"VP90") { fail webm.Error { reason: "expected VP8 or VP9" } }
+    let w = std.bytes.load_u16_le(b,12).to_u64()
+    let h = std.bytes.load_u16_le(b,14).to_u64()
+    let num = std.bytes.load_u32_le(b,16).to_u64()
+    let den = std.bytes.load_u32_le(b,20).to_u64()
+    if num == 0 || den == 0 || num > 240*den || w < 16 || h < 16 || w > 4096 || h > 4096 || (w|h)%2 != 0 {
+        fail std.Malformed { at: 12 }
+    }
+    let stride = w*h*3/2
+    let out = std.bytes.Bytes.new()
+    out.push_str("YUV4MPEG2 W$w H$h F$num:$den Ip A1:1 C420jpeg XYSCSS=420JPEG\n")
+    let v8 = vp8dec.Decoder.new()
+    let v9 = vp9dec.Decoder.new()
+    let at = std.bytes.load_u16_le(b,6).to_u64()
+    let i = 0u64
+    while at < b.len {
+        let size = std.bytes.load_u32_le(b,at).to_u64()
+        if std.bytes.load_u64_le(b,at+4) != i || i >= 10000 || out.len()+stride+6 > 67108864 { fail std.Malformed { at } }
+        let p = b[at+12..at+12+size]
+        out.push_str("FRAME\n")
+        if vp8 {
+            let .Some(frame) = v8.packet(p)? else { fail std.Malformed { at } }
+            if frame.width != w || frame.height != h || frame.data.len() != stride { fail std.Malformed { at } }
+            out.push_bytes(frame.data.view_of())
+        } else {
+            let frames = v9.packet(p)?
+            if frames.len() != 1 || !frames[0].common() || frames[0].width != w || frames[0].height != h ||
+                frames[0].data.len() != stride { fail std.Malformed { at } }
+            out.push_bytes(frames[0].data.view_of())
+        }
+        i += 1
+        at += size+12
+    }
+    out.into_vec()
+}
+
+fn web_video(b: [u8], src: str, dst: str) -> Vec<u8> needs { std.tasks.Tasks }
+    fails { webm.Error, vp8dec.Error, vp9dec.Error, ffv1.Error, std.Malformed } {
+    if src == "ivf" {
+        if dst == "webm" { return webm.from_ivf(b)? }
+        return ivf_y4m(b)?
+    }
+    let ivf = if src == "webm" { webm.to_ivf(b)? } else { vp8_ivf(b)? }
+    if dst == "ivf" { return move ivf }
+    if dst == "webm" { return webm.from_ivf(ivf.view_of())? }
+    ivf_y4m(ivf.view_of())?
+}
+
+fn opus_pcm(b: [u8], dst: str) -> Vec<u8>
+    fails { opus.Error, std.Malformed, flac.Error, aacenc.Error, mp4read.Error, mp4write.Error } {
+    let (channels,pcm) = opus.decode(b)?
+    render_s16(pcm.view_of(),48000,channels,dst)?
+}
+
+fn opus_audio(b: [u8], src: str, dst: str) -> Vec<u8>
+    fails { webm.Error, opus.Error, std.Malformed, flac.Error, aacenc.Error, mp4read.Error, mp4write.Error } {
+    if src == "opus" { return opus_pcm(b,dst)? }
+    let ogg = webm.extract_opus(b)?
+    if dst == "opus" { return move ogg }
+    opus_pcm(ogg.view_of(),dst)?
+}

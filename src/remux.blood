@@ -2,9 +2,12 @@ namespace convertsh
 
 /// Rewrap AVC and optional AAC in decode order. Presentation times may be out of
 /// order for B-frames. The muxer interleaves the two tracks without re-encoding.
-fn mp4_to_mkv(data: [u8]) -> Vec<u8> fails { mp4read.Error, mp4write.Error, mkvwrite.TrackError, std.Malformed } {
-    let movie = mp4read.parse(data)?
-    let mp4read.Movie { width,height,config,packets,times_ms,frame_ns,audio } = move movie
+fn mp4_to_mkv(input: std.os.Fd, output: std.os.Fd, length: u64) needs { std.sys.Fs } fails { std.sys.IoError, mp4read.Error, mp4write.Error, mkvwrite.TrackError, std.Malformed } {
+    let idx = movie_index(input,length,true)?
+    let packets = move idx.video
+    let sound = move idx.sound
+    let movie = move idx.movie
+    let mp4read.Movie { width,height,config,times_ms,frame_ns,audio,.. } = move movie
     if config.len() < 5 || packets.is_empty() || packets.len() != times_ms.len() { fail std.Malformed { at: 0 } }
     let prefix = (config[4] & 3).to_u64()+1
     let tracks: Vec<mkvwrite.TrackInfo> = []
@@ -14,16 +17,20 @@ fn mp4_to_mkv(data: [u8]) -> Vec<u8> fails { mp4read.Error, mp4write.Error, mkvw
     })
     let frames: Vec<mkvwrite.FrameInfo> = []
     let end_ms = 0.0
-    for i in 0..packets.len() {
-        let key = mp4write.is_key(packets[i].view_of(),prefix)?
+    let videos = packets.len()
+    for i in 0..videos {
+        let s = packets[i]
+        let data = std.sys.Fs.read_exact_at(input,s.at,s.size)?
+        mp4read.check_video_packet(data.view_of(),tracks[0].private.view_of())?
+        let key = mp4write.is_key(data.view_of(),prefix)?
         if i == 0 && !key { fail std.Malformed { at: 0 } }
         frames.push(mkvwrite.FrameInfo {
-            track: 0,time_ms: times_ms[i],len: packets[i].len(),key,discard_ns: 0,duration_ms: 0
+            track: 0,time_ms: times_ms[i],len: s.size,key,discard_ns: 0,duration_ms: 0
         })
         end_ms = std.f64.max(end_ms,times_ms[i].to_f64()+frame_ns.to_f64()/1000000.0)
     }
     if move audio is .Some(a) {
-        if a.wait_ns != 0 || a.packets.is_empty() || a.times_ms.len() != a.packets.len() || a.rate == 0 {
+        if a.wait_ns != 0 || sound.is_empty() || a.times_ms.len() != sound.len() || a.rate == 0 {
             fail std.Malformed { at: 0 }
         }
         let step = (1024000000000+a.rate/2)/a.rate
@@ -31,16 +38,28 @@ fn mp4_to_mkv(data: [u8]) -> Vec<u8> fails { mp4read.Error, mp4write.Error, mkvw
             kind: 2,codec: "A_AAC",private: a.config.clone(),width: 0,height: 0,
             rate: a.rate,channels: a.channels,bit_depth: 0,default_ns: step,delay_ns: a.delay_ns,preroll_ns: 0
         })
-        let duration = a.packets.len().to_f64()*1024000.0/a.rate.to_f64()
+        let duration = sound.len().to_f64()*1024000.0/a.rate.to_f64()
         end_ms = std.f64.max(end_ms,duration-(a.delay_ns.to_f64()+a.padding_ns.to_f64())/1000000.0)
-        for i in 0..a.packets.len() {
-            let discard = if i+1 == a.packets.len() { a.padding_ns } else { 0u64 }
+        for i in 0..sound.len() {
+            let discard = if i+1 == sound.len() { a.padding_ns } else { 0u64 }
             let duration_ms = if discard == 0 { 0u64 } else { (step+500000)/1000000 }
             frames.push(mkvwrite.FrameInfo {
-                track: 1,time_ms: a.times_ms[i],len: a.packets[i].len(),key: true,discard_ns: discard,duration_ms
+                track: 1,time_ms: a.times_ms[i],len: sound[i].size,key: true,discard_ns: discard,duration_ms
             })
-            packets.push(a.packets[i].clone())
+            packets.push(sound[i])
         }
     }
-    mkvwrite.mux_tracks(tracks.view_of(),frames.view_of(),packets.view_of(),end_ms)?
+    let plan = mkvwrite.prepare(tracks.view_of(),frames.view_of(),end_ms)?
+    std.sys.Fs.write_all(output,plan.head.view_of())?
+    for c in plan.clusters {
+        let data: Vec<Vec<u8>> = []
+        for i in c.first..c.end {
+            let s = packets[plan.order[i]]
+            data.push(std.sys.Fs.read_exact_at(input,s.at,s.size)?)
+        }
+        let bytes = mkvwrite.cluster(plan,frames.view_of(),c,data.view_of())?
+        std.sys.Fs.write_all(output,bytes.view_of())?
+    }
+    std.sys.Fs.write_all(output,plan.tail.view_of())?
+    if std.sys.Fs.size(output)? != plan.size { fail std.Malformed { at: 0 } }
 }

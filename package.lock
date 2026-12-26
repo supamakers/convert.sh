@@ -120,6 +120,24 @@ Lock {
       path: "pkg/flac"
     }
     LockedDep {
+      name: "hevcdec"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:ab0c6baac96a471a50c922c7b77a80b578ee2ed204185abfb2b6b3f81e5eaac8"
+      path: "hevcdec"
+      caps: [.Scheduler]
+    }
+    LockedDep {
+      name: "hevcwrite"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:fe4276ab2e27fed936a43a64ce5017a7771159a7e15080f2ff2a96cff83fcffc"
+      path: "hevcwrite"
+      caps: [.Scheduler]
+    }
+    LockedDep {
       name: "high8"
       url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
       version: "0.1.0"
@@ -169,16 +187,6 @@ Lock {
       hash: "blake3:cc5541fe98de46ff69c2a2cb8c8bc17aed24513a6fdf129e87a81ac8267f47fb"
       path: "pkg/md"
       deps: ["ansi", "html"]
-    }
-    LockedDep {
-      name: "mkvwrite"
-      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
-      version: "0.1.0"
-      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
-      hash: "blake3:b135077ae5d5c345347b265209aa94c4ba20c45ab0980f34c4f4b56657ebf486"
-      path: "mkvwrite"
-      deps: ["avchead"]
-      caps: [.Fs]
     }
     LockedDep {
       name: "mp2dec"
@@ -233,6 +241,32 @@ Lock {
       commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
       hash: "blake3:8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c"
       path: "pkg/toml"
+    }
+    LockedDep {
+      name: "vp8dec"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:768cfb1317e4e950467dce869de96ab2beafa24b5eca84ad0963ff7835ffd38c"
+      path: "vp8dec"
+    }
+    LockedDep {
+      name: "vp8enc"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:61372f304ff9901484baab22f464a558ba9a4513c5ef976e4c1f9a6d8ed077af"
+      path: "vp8enc"
+      deps: ["vp8dec"]
+    }
+    LockedDep {
+      name: "vp9dec"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:ef98ad0d13af0c7a6192033092aee1fbf08f276d4a08224392cf9624b6878a18"
+      path: "vp9dec"
+      caps: [.Scheduler]
     }
     LockedDep {
       name: "xml"

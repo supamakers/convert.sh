@@ -29,32 +29,6 @@ fn encode_lossy(samples: [u8], hz: u32, channels: u16, bits: u16, dst: str) -> V
     wrap_aac(aacenc.encode(pcm.view_of(),rate,ch,bitrate)?,dst)?
 }
 
-/// Reuse the RIFF, IFF and AU readers on the same verified descriptor as the sample read.
-fn encode_pcm(input: str, expected: std.sys.Stat, src: str, dst: str) -> Vec<u8>
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, aacenc.Error, mp4read.Error, mp4write.Error } {
-    let fd = std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
-    let result = try {
-        let stat = std.sys.Fs.stat_fd(fd)?
-        if stat != expected || stat.kind != std.sys.FileKind.File || stat.len > 67108864 {
-            fail std.sys.io(.Invalid,input)
-        }
-        let format = read_pcm(fd,stat.len,src)?
-        let data = std.sys.Fs.read_exact_at(fd,format.start,format.size)?
-        if std.sys.Fs.stat_fd(fd)? != stat { fail std.sys.io(.Invalid,input) }
-        if src == "wav" {
-            encode_lossy(data.view_of(),format.hz,format.channels,format.bits,dst)?
-        } else {
-            let little = std.bytes.Bytes.with_capacity(format.size)
-            swap_pcm(data.view_of(),format.bits,mut little)
-            encode_lossy(little.view_of(),format.hz,format.channels,format.bits,dst)?
-        }
-    } catch {
-        e => { std.sys.Fs.close_quiet(move fd); fail e },
-    }
-    std.sys.Fs.close(move fd)?
-    result
-}
-
 fn render_s16(samples: [u8], rate: u32, channels: u16, dst: str) -> Vec<u8>
     fails { flac.Error, std.Malformed, aacenc.Error, mp4read.Error, mp4write.Error } {
     let s = pcm_span(rate,channels,16,0,samples.len)?

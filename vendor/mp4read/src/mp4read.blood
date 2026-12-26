@@ -846,7 +846,12 @@ priv fn read_gapless(d: [u8], moov: Atom) -> Option<(u64, u64, u64)> fails { Err
 /// Without an edit list, the start and end to drop come from an iTunSMPB tag if there is one. A tag
 /// that does not add up to the length of the track is ignored.
 pub fn extract_audio(data: [u8]) -> Audio fails { Error } {
-    let source = open(data)?
+    let (audio, spans) = sound_index(data,open(data)?)?
+    audio.packets = copy_packets(data, spans)
+    audio
+}
+
+priv fn sound_index(data: [u8],source: Source) -> (Audio,Vec<Span>) fails { Error } {
     let moov = source.moov
     let sound: Option<Atom> = .None
     let at = moov.start
@@ -859,9 +864,7 @@ pub fn extract_audio(data: [u8]) -> Audio fails { Error } {
     }
     let .Some(track) = sound else { fail Error { at: moov.at, reason: "no audio track" } }
     let left = source.mdat.end - source.mdat.start
-    let (audio, spans) = read_audio(data, track, source, mut left)?
-    audio.packets = copy_packets(data, spans)
-    audio
+    read_audio(data, track, source, mut left)?
 }
 
 /// Reads a whole .aac file held in memory: ADTS frames of AAC-LC with one packet in each, back to

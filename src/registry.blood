@@ -1,6 +1,6 @@
 namespace convertsh
 
-pub const VERSION: str = "0.1.0-alpha.7"
+pub const VERSION: str = "0.1.0-alpha.8"
 
 fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm","ff","ico","tga"] }
 fn audio_formats() -> Vec<str> { ["wav","flac","aiff","au"] }
@@ -12,7 +12,7 @@ fn formats() -> Vec<str> {
     for name in archives() { all.push(name.clone()) }
     for name in binary() { all.push(name.clone()) }
     for name in audio_formats() { all.push(name.clone()) }
-    for name in ["pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","pgm","pbm","svg","docx","pptx","xlsx","y4m","mkv","mp3","aac","m4a","mp4","mov"] {
+    for name in ["pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","pgm","pbm","svg","docx","pptx","xlsx","y4m","mkv","mp3","aac","m4a","mp4","mov","webm","ivf","opus","hevc","epub"] {
         all.push(name.clone())
     }
     all
@@ -20,6 +20,8 @@ fn formats() -> Vec<str> {
 
 fn canonical(name: str) -> str {
     match std.text.ascii_lower_str(name) {
+        "h265" => "hevc",
+        "265" => "hevc",
         "aif" => "aiff",
         "snd" => "au",
         "jpg" => "jpeg",
@@ -55,8 +57,20 @@ fn streaming_mp3(src: str, dst: str) -> bool {
     (src == "mp3" && has(audio_formats(),dst)) || (dst == "mp3" && has(["wav","aiff","au"],src))
 }
 
+fn streams_aac_encode(src: str, dst: str) -> bool {
+    has(["wav","au","aiff"],src) && aac_target(dst)
+}
+
+fn streams_aac(src: str, dst: str) -> bool {
+    has(["aac","m4a","mp4","mov"],src) && (has(audio_formats(),dst) || aac_target(dst))
+}
+
 fn engine_for(src: str, dst: str) -> str {
     if src == dst { return "" }
+    if (src == "txt" && dst == "epub") || (src == "epub" && has(["txt","md","json","jsonl","docx"],dst)) { return "blood.epub" }
+    if (src == "hevc" && dst == "y4m") || (src == "y4m" && dst == "hevc") { return "blood.hevc" }
+    if has(["webm","ivf","y4m"],src) && has(["webm","ivf","y4m"],dst) { return "blood.webm" }
+    if (src == "webm" || src == "opus") && (dst == "opus" || dst == "mp3" || aac_target(dst) || has(audio_formats(),dst)) { return "blood.opus" }
     if has(archives(),src) && has(archives(),dst) && dst != "txz" { return "blood.archive" }
     if src == "mkv" && (dst == "mp4" || dst == "y4m") { return "blood.matroska" }
     if src == "mov" && dst == "mp4" { return "blood.mov" }
@@ -88,6 +102,14 @@ fn explain(engine: str, src: str, dst: str) -> str {
     if engine == "blood.mpeg" {
         if src == "mp3" && has(audio_formats(),dst) { return "Streaming MP3 to 16-bit mono or stereo. Input and decoded PCM each limited to 2 GiB. Leading tags and first frame must fit in 16 MiB. Tags omitted." }
         let intro = if has(["mkv","mov","mp4","m4a"],src) { "Extract one AAC track. Video and other tracks omitted. " } else { "" }
+        if streams_aac_encode(src,dst) {
+            let tail = if dst == "aac" { " ADTS loses gapless timing." } else { "" }
+            return "Streaming lossy AAC-LC from PCM16. 24-bit reduced to 16 bits. Input up to 2 GiB. Tags omitted.${tail}"
+        }
+        if streams_aac(src,dst) {
+            let action = if dst == "aac" { "Copy AAC-LC to ADTS. Gapless timing omitted." } else if dst == "m4a" { "Copy AAC-LC to M4A." } else { "Decode AAC-LC to 16-bit mono or stereo." }
+            return "${intro}${action} Streaming. 2 GiB input and PCM limits. Tags omitted."
+        }
         if dst == "mp3" {
             let limit = if streaming_mp3(src,dst) { "Streaming input up to 2 GiB." } else { "64 MiB input and PCM limits." }
             return "${intro}Experimental lossy MP3 at 320 kbps. Mono or stereo, 32, 44.1 or 48 kHz only. 24-bit reduced to 16. Tags omitted. $limit"
@@ -99,6 +121,17 @@ fn explain(engine: str, src: str, dst: str) -> str {
         }
         return "${intro}Decode to 16-bit mono or stereo. Tags omitted. Input and decoded PCM each limited to 64 MiB."
     }
+    if engine == "blood.webm" {
+        if src == "y4m" { return "Encode silent lossy VP8 keyframes. Constant-rate YUV420 only." }
+        if dst == "y4m" { return "Decode silent constant-rate VP8 or VP9 to 8-bit YUV420. 64 MiB raw video limit." }
+        return "Copy one silent constant-rate video track. Metadata omitted."
+    }
+    if engine == "blood.opus" {
+        if dst == "opus" { return "Extract Opus packets into Ogg. Video and metadata omitted." }
+        let loss = if dst == "mp3" { " Experimental lossy MP3 at 320 kbps." } else if aac_target(dst) { " Lossy AAC-LC encoding." } else { "" }
+        return "Decode Opus to 48 kHz 16-bit mono or stereo. Video and metadata omitted. 64 MiB PCM limit.${loss}"
+    }
+    if engine == "blood.hevc" { return "Raw H.265 Annex B with frame timing. Silent Y4M. HEVC encoding is lossy. 64 MiB limit." }
     if engine == "blood.image" {
         let common = if src == "svg" { "SVG subset at intrinsic size. Unsupported styling may be omitted. Check the rendering." }
             else { "First frame, 8-bit channels. Orientation, profiles and metadata omitted." }
@@ -118,13 +151,14 @@ fn explain(engine: str, src: str, dst: str) -> str {
         "blood.matroska" => if dst == "mp4" { "Copy H.264 or encode FFV1 as H.264. Preserve one optional AAC-LC track. Millisecond timing. Metadata omitted. 64 MiB input limit." } else { "Decode silent constant-rate FFV1 or H.264 to YUV420. Metadata omitted. 64 MiB input and raw video limit." },
         "blood.mov" => "Copy H.264 and optional AAC-LC into MP4. Millisecond timing. Metadata omitted. 64 MiB input limit.",
         "blood.avc" => "Silent constant-rate 8-bit YUV420 only. H.264 MP4/MOV or raw Y4M input. No audio or metadata. 64 MiB input and raw video limit.",
-        "blood.remux" => "Copy one H.264 video track and optional AAC-LC audio to MKV. Millisecond timing. Metadata omitted. 64 MiB input limit.",
-        "blood.ffv1" => "Single silent FFV1 v3 video track. Progressive constant-rate 8-bit YUV420 only. Metadata omitted.",
+        "blood.remux" => "Copy one H.264 video track and optional AAC-LC audio to MKV. Millisecond timing. Metadata omitted. Streaming up to 2 GiB input.",
+        "blood.ffv1" => "Streaming up to 2 GiB input. Single silent FFV1 v3 video track. Progressive constant-rate 8-bit YUV420 only. Metadata omitted.",
         "blood.audio" => "Streaming PCM or FLAC. Input and decoded samples each limited to 2 GiB. Lossless 16/24-bit mono or stereo. Sample rate preserved. Metadata discarded.",
         "blood.office" => "Body paragraphs in document or slide order. Layout, images, notes and formatting omitted. No OCR.",
         "blood.docx" => "Plain UTF-8 text to Word. One paragraph per line.",
         "blood.xlsx" => "One worksheet with literal text cells. All rows must have equal width.",
         "blood.workbook" => if dst == "json" { "All worksheets including hidden sheets as named arrays of string rows. Raw values and cached formulas only. Dates may be serial numbers." } else { "One worksheet only. Raw values and cached formulas. Dates may be serial numbers. JSONL requires unique nonempty headers. CSV and TSV preserve formula-like text." },
+        "blood.epub" => if dst == "epub" { "Plain UTF-8 text to one reflowable EPUB 3 chapter. Generic title and unspecified language." } else { "Linear XHTML chapters in spine order. Images, styling, navigation and scripts omitted. No encrypted books." },
         "blood.pdf" => "Raw text in page order. JSON and JSONL include page numbers. No OCR or full font mapping. Review extracted text.",
         "blood.markdown" => "HTML fragment with raw HTML escaped.",
         "blood.json" => "JSON must be an array. Blank JSONL lines are skipped.",

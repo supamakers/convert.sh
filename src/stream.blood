@@ -67,18 +67,22 @@ fn discard_partial(path: str, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sy
 }
 
 fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: str) -> u64
-    needs { std.sys.Fs } fails { std.sys.IoError, mp3file.Error, flac.Error, std.Malformed } {
+    needs { std.sys.Fs } fails { std.sys.IoError, ffv1.Error, aacenc.Error, aac.Error, mp4read.Error, mp4write.Error, mkvwrite.TrackError, mp3file.Error, flac.Error, std.Malformed } {
     let stat = std.sys.Fs.stat_fd(input)?
     if stat.kind != std.sys.FileKind.File || stat != expected || stat.len > PCM_LIMIT {
         fail std.sys.io(.Invalid,"")
     }
     let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
     let size = try {
-        if src == "mp3" { stream_mp3(input,output,stat.len,dst)? }
+        if src == "y4m" { write_mkv(input,output,stat.len)? }
+        else if dst == "mkv" { mp4_to_mkv(input,output,stat.len)? }
+        else if streams_aac(src,dst) { stream_aac(input,output,stat.len,src,dst)? }
+        else if src == "mp3" { stream_mp3(input,output,stat.len,dst)? }
         else if src == "flac" { stream_decode(input,output,stat.len,dst)? }
         else {
             let s = read_pcm(input,stat.len,src)?
-            if dst == "mp3" { stream_mp3_encode(input,output,s,src != "wav")? }
+            if aac_target(dst) { encode_aac_file(input,output,s,src != "wav",dst)? }
+            else if dst == "mp3" { stream_mp3_encode(input,output,s,src != "wav")? }
             else if dst == "flac" { stream_flac(input,output,s,src != "wav")? }
             else { stream_pcm(input,output,s,src,dst)? }
         }
@@ -95,8 +99,8 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
     size
 }
 
-fn stream_audio(input: str, output: str, stat: std.sys.Stat, src: str, dst: str) -> u64
-    needs { std.sys.Fs } fails { std.sys.IoError, mp3file.Error, flac.Error, std.Malformed } {
+fn stream_file(input: str, output: str, stat: std.sys.Stat, src: str, dst: str) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, ffv1.Error, aacenc.Error, aac.Error, mp4read.Error, mp4write.Error, mkvwrite.TrackError, mp3file.Error, flac.Error, std.Malformed } {
     let fd = std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
     let n = try {
         transfer(fd,stat,output,src,dst)?
@@ -105,4 +109,16 @@ fn stream_audio(input: str, output: str, stat: std.sys.Stat, src: str, dst: str)
     }
     std.sys.Fs.close(move fd)?
     n
+}
+
+/// Keep the two most significant bytes of each sample, little endian.
+fn little_pcm16(b: [u8], bits: u16, big: bool, mut pcm: std.bytes.Bytes) {
+    pcm.clear()
+    if !big && bits == 16 { pcm.push_bytes(b); return }
+    let step = bits.to_u64()/8
+    for i in 0..b.len/step {
+        let pos = i*step
+        pcm.push_byte(b[pos+1])
+        pcm.push_byte(if big { b[pos] } else { b[pos+2] })
+    }
 }
