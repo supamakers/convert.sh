@@ -11,8 +11,8 @@ fn raw_frames(data: [u8], m: Movie) -> (u64,u64) fails { ffv1.Error, std.Malform
     (stride,n)
 }
 
-/// Encode independent VP8 keyframes at quality 85. IVF time units are whole frames.
-fn vp8_ivf(b: [u8]) -> Vec<u8> fails { std.Malformed, ffv1.Error } {
+/// Encode independent VP8 (quality 85) or lossless VP9/AV1 keyframes. IVF time units are whole frames.
+fn encode_ivf(b: [u8],codec: str) -> Vec<u8> fails { std.Malformed, ffv1.Error } {
     let m = y4m_header(b)?
     let (stride,n) = raw_frames(b,m)?
     let w = m.size.width
@@ -21,7 +21,7 @@ fn vp8_ivf(b: [u8]) -> Vec<u8> fails { std.Malformed, ffv1.Error } {
     out.push_str("DKIF")
     out.push_u16_le(0)
     out.push_u16_le(32)
-    out.push_str("VP80")
+    out.push_str(if codec == "av1" { "AV01" } else if codec == "vp9" { "VP90" } else { "VP80" })
     out.push_u16_le(w.to_u16())
     out.push_u16_le(h.to_u16())
     out.push_u32_le(m.rate.num.to_u32())
@@ -30,7 +30,12 @@ fn vp8_ivf(b: [u8]) -> Vec<u8> fails { std.Malformed, ffv1.Error } {
     out.push_u32_le(0)
     for i in 0..n {
         let at = m.start+i*stride
-        let p = vp8enc.encode(b[at+6..at+stride],[],w,h,85,3)
+        let pixels = b[at+6..at+stride]
+        let p = match codec {
+            "av1" => av1_frame(pixels,w,h)?,
+            "vp9" => vp9_frame(pixels,w,h)?,
+            _ => vp8enc.encode(pixels,[],w,h,85,3),
+        }
         if out.len()+p.len()+12 > 67108864 { fail std.Malformed { at } }
         out.push_u32_le(p.len().to_u32())
         out.push_u64_le(i)
@@ -40,10 +45,10 @@ fn vp8_ivf(b: [u8]) -> Vec<u8> fails { std.Malformed, ffv1.Error } {
 }
 
 fn ivf_y4m(b: [u8]) -> Vec<u8> needs { std.tasks.Tasks }
-    fails { webm.Error, vp8dec.Error, vp9dec.Error, std.Malformed } {
+    fails { av1dec.Error, webm.Error, vp8dec.Error, vp9dec.Error, std.Malformed } {
     webm.validate_ivf(b)?
     let vp8 = std.bytes.eq(b[8..12],"VP80")
-    if !vp8 && !std.bytes.eq(b[8..12],"VP90") { fail webm.Error { reason: "expected VP8 or VP9" } }
+    let av1 = std.bytes.eq(b[8..12],"AV01")
     let w = std.bytes.load_u16_le(b,12).to_u64()
     let h = std.bytes.load_u16_le(b,14).to_u64()
     let num = std.bytes.load_u32_le(b,16).to_u64()
@@ -51,6 +56,7 @@ fn ivf_y4m(b: [u8]) -> Vec<u8> needs { std.tasks.Tasks }
     if num == 0 || den == 0 || num > 240*den || w < 16 || h < 16 || w > 4096 || h > 4096 || (w|h)%2 != 0 {
         fail std.Malformed { at: 12 }
     }
+    if av1 { return av1_y4m(b,w,h)? }
     let stride = w*h*3/2
     let out = std.bytes.Bytes.new()
     out.push_str("YUV4MPEG2 W$w H$h F$num:$den Ip A1:1 C420jpeg XYSCSS=420JPEG\n")
@@ -79,13 +85,13 @@ fn ivf_y4m(b: [u8]) -> Vec<u8> needs { std.tasks.Tasks }
     out.into_vec()
 }
 
-fn web_video(b: [u8], src: str, dst: str) -> Vec<u8> needs { std.tasks.Tasks }
-    fails { webm.Error, vp8dec.Error, vp9dec.Error, ffv1.Error, std.Malformed } {
+fn web_video(b: [u8], src: str, dst: str,codec: str) -> Vec<u8> needs { std.tasks.Tasks }
+    fails { av1dec.Error, webm.Error, vp8dec.Error, vp9dec.Error, ffv1.Error, std.Malformed } {
     if src == "ivf" {
         if dst == "webm" { return webm.from_ivf(b)? }
         return ivf_y4m(b)?
     }
-    let ivf = if src == "webm" { webm.to_ivf(b)? } else { vp8_ivf(b)? }
+    let ivf = if src == "webm" { webm.to_ivf(b)? } else { encode_ivf(b,codec)? }
     if dst == "ivf" { return move ivf }
     if dst == "webm" { return webm.from_ivf(ivf.view_of())? }
     ivf_y4m(ivf.view_of())?
@@ -103,4 +109,48 @@ fn opus_audio(b: [u8], src: str, dst: str) -> Vec<u8>
     let ogg = webm.extract_opus(b)?
     if dst == "opus" { return move ogg }
     opus_pcm(ogg.view_of(),dst)?
+}
+
+/// IVF packets can carry hidden reference frames. Drain the displayed pictures.
+fn av1_y4m(data: [u8],w: u64,h: u64) -> Vec<u8> needs { std.tasks.Tasks }
+    fails { av1dec.Error, std.Malformed } {
+    let ivf = av1dec.read_ivf(data)?
+    let rate = av1dec.frame_rate(ivf)?
+    let decoder = av1dec.Decoder.new()
+    let out: Vec<u8> = []
+    let header = ""
+    let count = 0u64
+    if ivf.packets.len() > 10000 { fail std.Malformed { at: 0 } }
+    for packet in ivf.packets {
+        decoder.unit(data[packet.from..packet.to],packet.pts)?
+        while decoder.take() is .Some(p) {
+            let line = p.y4m_header(rate.num,rate.den)
+            if count == 0 { header = line.clone(); out.push_str(header) }
+            if p.width != w || p.height != h || line != header || out.len()+6+p.size() > 67108864 {
+                fail std.Malformed { at: packet.from }
+            }
+            out.push_str("FRAME\n")
+            p.write(mut out)
+            decoder.reuse(move p)
+            count += 1
+        }
+    }
+    if count != ivf.packets.len() { fail std.Malformed { at: 0 } }
+    move out
+}
+
+fn web_mp4(data: [u8],src: str) -> Vec<u8> needs { std.tasks.Tasks }
+    fails { av1dec.Error, webm.Error, vp8dec.Error, vp9dec.Error, ffv1.Error, avcenc.Error, mp4write.Error,
+        opus.Error, aacenc.Error, std.Malformed } {
+    if src == "ivf" { return y4m_mp4(ivf_y4m(data)?.view_of(),.None)? }
+    let audio: Option<mp4read.Audio> = .None
+    if webm.has_audio(data)? {
+        let ogg = webm.extract_opus(data)?
+        let (channels,pcm) = opus.decode(ogg.view_of())?
+        let ch = channels.to_u64()
+        audio = .Some(aacenc.encode(pcm.view_of(),48000,ch,80000*ch)?)
+    }
+    let ivf = webm.to_ivf_without_audio(data)?
+    let raw = ivf_y4m(ivf.view_of())?
+    y4m_mp4(raw.view_of(),audio)?
 }

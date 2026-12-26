@@ -1,0 +1,74 @@
+namespace hevcinfo
+
+/// Annex B indexing subset of Bloodmpeg. See vendor/README.md.
+pub struct Error { pub reason: str }
+const INPUT_LIMIT: u64 = 67108864
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+
+const VPS: u8 = 32
+const SPS: u8 = 33
+const PPS: u8 = 34
+const END_OF_SEQUENCE: u8 = 36
+const END_OF_STREAM: u8 = 37
+
+// The slice headers read here end well before this, even with the longest numbers.
+const SLICE_HEAD: u64 = 64
+
+@derive(Copy)
+struct Span { start: u64, end: u64 }
+
+// One coded picture. `rank` orders the pictures for display, and is absent for a hidden one.
+struct Picture { slices: Vec<Span>, rank: Option<u64> }
+
+fn kind(data: [u8], nal: Span) -> u8 { data[nal.start] >> 1 & 63 }
+
+// Like `split`. Units of other layers are left out, or with `strict` refused.
+fn split_layers(data: [u8], strict: bool) -> Vec<Span> fails { Error } {
+    let nals: Vec<Span> = []
+    let start: Option<u64> = .None
+    let zeros: u64 = 0
+    for i in 0..data.len() + 1 {
+        let last = i == data.len()
+        if !last && data[i] == 0 { zeros += 1; continue }
+        if last || (zeros >= 2 && data[i] == 1) {
+            let end = i - zeros
+            if start is .Some(from) {
+                refuse(end < from + 2, "empty NAL unit")?
+                refuse(data[from] & 0x80 != 0 || data[from + 1] & 7 == 0, "bad NAL unit header")?
+                let base = data[from] & 1 == 0 && data[from + 1] >> 3 == 0
+                refuse(strict && !base, "video with several layers is not supported")?
+                if base { nals.push(Span { start: from, end }) }
+            } else {
+                refuse(end != 0 || last, "expected an Annex B start code")?
+            }
+            start = .Some(i + 1)
+        }
+        zeros = 0
+    }
+    nals
+}
+
+fn places(pictures: [Picture]) -> Vec<Option<u64>> fails { Error } {
+    let ranks: Vec<u64> = []
+    for p in pictures { if p.rank is .Some(rank) { ranks.push(rank) } }
+    ranks.sort_u64()
+    for i in 1..std.num.max(ranks.len(), 1) {
+        refuse(ranks[i] == ranks[i - 1], "two pictures share an order count")?
+    }
+    let out: Vec<Option<u64>> = []
+    for p in pictures {
+        let .Some(rank) = p.rank else { out.push(.None); continue }
+        let low: u64 = 0
+        let high = ranks.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if ranks[mid] < rank { low = mid + 1 } else { high = mid }
+        }
+        out.push(.Some(low))
+    }
+    out
+}

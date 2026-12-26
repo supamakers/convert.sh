@@ -12,7 +12,8 @@ The project prioritizes trusted local files, a consistent JSON interface and nat
    - **Native media, archives and graphics · alpha.6** — 49 labels, 262 tested directions. Experimental MP3 encoding, silent H.264 MP4 encoding and decoding, FFV1 MKV → MP4, streaming FLAC input, ZIP and TAR repacking, SVG rendering, ICO, TGA and farbfeld input.
    - **MOV, Matroska and MP3 streaming · alpha.7** — 50 labels, 279 tested directions. MOV input, MKV and MOV audio extraction, reverse H.264 remuxing and FFV1 → H.264 with AAC retained. Seven MP3 routes stream in bounded windows. Six-minute audio and independent container fixtures are tested.
    - **Streaming, video codecs and EPUB · alpha.8** — 55 labels, 308 tested directions. Fifty routes stream, including AAC-LC, H.264 MP4/MOV → MKV and Y4M → FFV1. Native VP8, VP9, Opus and raw HEVC support is directional. EPUB 3 creation and linear XHTML reading landed.
-   - **Next** — add HEVC inside MP4 and MOV, preserve WebM audio in video exports, support more large-file reverse conversions and evaluate native VP9 and Opus encoders. Improve MP3 transient handling and test camera rotation and variable timing.
+   - **Native codec options and large reverse conversions · alpha.9** — 55 labels, 318 tested directions. 55 routes accept 2 GiB inputs. HEVC container support, WebM audio preservation, native lossless VP9 and AV1 keyframes, AV1 decoding, experimental mono Opus encoding and streaming MP4, MOV and MKV → Y4M.
+   - **Next** — add stereo Opus, inter-frame compression for VP9 and AV1, streaming MKV → MP4 with AAC, HEVC in MKV input and camera rotation handling.
 4. **Rendering and specialist formats** — expand SVG styling and text rendering, add Office layout, richer ebook structure and 3D formats, and test interoperability on real-world archives.
 
 ## How to count support

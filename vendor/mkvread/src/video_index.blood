@@ -1,0 +1,90 @@
+namespace mkvread
+
+/// Descriptor-independent Matroska index for silent video. A step needs
+/// at most 12 bytes of EBML header and 11 bytes of SimpleBlock fields,
+/// except for the three metadata records that are parsed in full.
+pub struct VideoScan {
+    pub at: u64 = 0
+    pub want: u64 = 24
+    segment: bool = false
+    cluster_end: u64 = 0
+    unknown: bool = false
+    base: Option<u64> = .None
+    track: Option<Track> = .None
+    times: Vec<u64> = []
+    packets: Vec<mp4read.Span> = []
+    steps: u64 = 0
+}
+
+pub fn VideoScan.new() -> VideoScan { VideoScan {} }
+
+pub fn VideoScan.step(mut s: VideoScan,b: [u8],length: u64) fails { Error } {
+    let at = s.at
+    if at >= length || b.len() < std.num.min(s.want,length-at) || s.steps >= 4000000 {
+        fail Error { at,reason: "invalid or excessive Matroska elements" }
+    }
+    s.steps += 1
+    let in_cluster = at < s.cluster_end
+    let remaining = if in_cluster { s.cluster_end-at } else { length-at }
+    // Only vint fields are read by element(). Their combined width is at most 12.
+    let e = element(b,0,remaining)?
+    if in_cluster && s.unknown && e.id >= 0x10000000 {
+        s.cluster_end = at
+        return
+    }
+    if e.unknown && (!s.segment || in_cluster || e.id != CLUSTER) {
+        fail Error { at,reason: "expected a finite element" }
+    }
+    if at == 0 || (s.segment && !in_cluster && (e.id == INFO || e.id == TRACKS)) {
+        if e.end > 67108864 { fail Error { at,reason: "oversized Matroska metadata" } }
+        if e.end > b.len() { s.want = e.end; return }
+    }
+    s.want = 24
+    s.at = at+e.end
+    if at == 0 {
+        if e.id != EBML { fail Error { at,reason: "expected EBML" } }
+        check_header(b,e)?
+    } else if !s.segment {
+        if e.id == VOID { return }
+        if e.id != SEGMENT || s.at != length { fail Error { at,reason: "expected a single Matroska segment" } }
+        s.segment = true
+        s.at = at+e.start
+    } else if in_cluster {
+        if e.id == 0xE7 {
+            if s.base.is_some() || e.end > b.len() { fail Error { at,reason: "invalid cluster time" } }
+            let time = uint(b,e)?
+            if time > MAX_CLUSTER_MS { fail Error { at,reason: "cluster timestamp too large" } }
+            s.base = .Some(time)
+        } else if e.id == 0xAF || e.id == 0xA0 {
+            fail Error { at,reason: "expected a video SimpleBlock" }
+        } else if e.id == 0xA3 {
+            let .Some(track) = s.track else { fail Error { at,reason: "no track" } }
+            let block = read_block(b,e,s.base,track.number,0)?
+            let size = e.end-block.start
+            if size > 67108864 || s.times.len() >= 1000000 { fail Error { at,reason: "video packet limit" } }
+            s.times.push(block.time)
+            s.packets.push(mp4read.Span { at: at+block.start,size })
+        }
+    } else if e.id == INFO {
+        check_info(b,e)?
+    } else if e.id == TRACKS {
+        if s.track.is_some() { fail Error { at,reason: "duplicate tracks" } }
+        let (track,sound) = read_tracks(b,e)?
+        if sound.number != 0 { fail Error { at,reason: "Y4M cannot preserve audio. Choose MP4." } }
+        s.track = .Some(move track)
+    } else if e.id == CLUSTER {
+        if s.track.is_none() { fail Error { at,reason: "cluster before tracks" } }
+        s.cluster_end = s.at
+        s.unknown = e.unknown
+        s.base = .None
+        s.at = at+e.start
+    }
+}
+
+pub fn finish_video(move s: VideoScan) -> (bool,mp4read.PacketIndex) fails { Error } {
+    let .Some(t) = move s.track else { fail Error { at: 0,reason: "no video track" } }
+    if s.times.is_empty() { fail Error { at: 0,reason: "no video frames" } }
+    let m = mp4read.Movie { width:t.width,height:t.height,config:move t.config,frame_ns:t.frame_ns,
+        times_ms:move s.times,packets:[],audio:.None }
+    (t.avc,mp4read.PacketIndex { movie:move m,video:move s.packets,sound:[] })
+}

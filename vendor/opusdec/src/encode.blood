@@ -1,0 +1,281 @@
+namespace opusdec
+
+/// Fullband mono CELT, 2.5 ms per packet. Share the decoder's bit accounting,
+/// allocation, pulse counts and probability tables. Keep raw bits at the tail.
+const FRAME_BYTES: u64 = 80
+struct Writer {
+    clock: Range
+    low: u64 = 0
+    front: u64 = 0
+    back: u64 = 0
+    out: Vec<u8>
+}
+
+fn Writer.carry(mut w: Writer) {
+    let at = w.front
+    while at > 0 {
+        at -= 1
+        if w.out[at] < 255 { w.out[at] += 1; return }
+        w.out[at] = 0
+    }
+}
+
+fn Writer.put(mut w: Writer,a: u32,b: u32,n: u32) fails { Error } {
+    refuse(a >= b || b > n,"invalid CELT interval")?
+    let step = w.clock.range/n
+    if a > 0 { w.low += (w.clock.range-step*(n-a)).to_u64() }
+    w.clock.range = if a > 0 { step*(b-a) } else { w.clock.range-step*(n-b) }
+    refuse(w.clock.range == 0,"empty CELT interval")?
+    while w.clock.range <= 0x800000 {
+        refuse(w.front >= FRAME_BYTES,"CELT range overflow")?
+        if w.low >= 0x80000000 { w.carry() }
+        w.out[w.front] = ((w.low >> 23)&255).to_u8()
+        w.front += 1
+        w.low = (w.low&0x7fffff) << 8
+        w.clock.range = w.clock.range << 8
+        w.clock.total += 8
+    }
+}
+
+fn Writer.flag(mut w: Writer,log: u32,on: bool) fails { Error } {
+    let n = 1u32 << log
+    if on { w.put(n-1,n,n)? } else { w.put(0,n-1,n)? }
+}
+
+fn Writer.raw(mut w: Writer,v: u32,n: u64) fails { Error } {
+    refuse(w.back+n+8*w.front > FRAME_BYTES*8,"CELT raw overflow")?
+    for i in 0..n {
+        let at = FRAME_BYTES-1-w.back/8
+        if ((v >> i.to_u32())&1) != 0 { w.out[at] = w.out[at] | (1u8 << (w.back%8).to_u8()) }
+        w.back += 1
+    }
+    w.clock.total += n.to_i64()
+}
+
+fn Writer.uniform(mut w: Writer,index: u32,n: u32) fails { Error } {
+    let bits = std.num.max(bit_length(n-1)-8,0).to_u32()
+    let high = index >> bits
+    w.put(high,high+1,((n-1) >> bits)+1)?
+    w.raw(index,bits.to_u64())?
+}
+
+/// Pick the first representable point inside the last interval. The final
+/// partial byte can share space with raw bits, which run from low to high.
+fn Writer.close(mut w: Writer) -> Vec<u8> fails { Error } {
+    let count = (33-bit_length(w.clock.range)).to_u64()
+    let shift = 31-count
+    let end = (w.low+(1u64 << shift)-1) >> shift
+    if end >= (1u64 << count) { w.carry() }
+    refuse(w.front*8+count+w.back > FRAME_BYTES*8,"overlapping CELT payload")?
+    for i in 0..count {
+        let at = w.front+i/8
+        w.out[at] = w.out[at] | (((end >> (count-1-i))&1) << (7-i%8)).to_u8()
+    }
+    let packet: Vec<u8> = [224]
+    for byte in w.out { packet.push(byte) }
+    move packet
+}
+
+/// Intra energy delta, using the same two-sided geometric distribution as read_step.
+fn Writer.delta(mut w: Writer,i: u64,v: i64) fails { Error } {
+    let at = 42+2*i
+    let size = ENERGY[at].to_i64() << 7
+    let decay = ENERGY[at+1].to_i64() << 6
+    let low = 0i64
+    if v != 0 {
+        low = size
+        size = ((32768-32-size)*(16384-decay) >> 15)+1
+        let distance = if v < 0 { -v } else { v }
+        for _ in 1u64..distance.to_u64() {
+            low += 2*size
+            size = ((2*size-2)*decay >> 15)+1
+        }
+        if v > 0 { low += size }
+    }
+    w.put(low.to_u32(),std.num.min(low+size,32768).to_u32(),32768)?
+}
+
+/// Approximate the spectrum by a signed integer vector with a fixed L1 norm.
+/// Rank it directly in the decoder's pyramid codebook.
+fn Writer.pyramid(mut w: Writer,s: Shape,x: [f32],pulses: u64) fails { Error } {
+    let sum = 0.0f32
+    for value in x { sum += std.f32.abs(value) }
+    let index = 0u32
+    let left = pulses
+    for j in 0..x.len() {
+        if left == 0 { break }
+        let rest = x.len()-j
+        let mag = std.f32.abs(x[j])
+        let amount = if rest == 1 || sum <= mag { left } else {
+            std.num.min(left,std.f32.round_ties_even(left.to_f32()*mag/sum).to_u64())
+        }
+        if amount != 0 && x[j] < 0.0 { index += s.ways(rest,left+1) }
+        left -= amount
+        index += s.ways(rest,left)
+        sum -= mag
+    }
+    w.uniform(index,s.ways(x.len(),pulses)+s.ways(x.len(),pulses+1))?
+}
+
+fn power(x: [f32]) -> f32 {
+    let total = 0.0f32
+    for v in x { total += v*v }
+    total
+}
+
+/// The shortest CELT transform needs at most one split per band.
+fn Writer.band(mut w: Writer,mut s: Shape,x: [f32],bits: i64,size: i64) fails { Error } {
+    let n = x.len()
+    if n == 1 {
+        if s.left >= 8 { w.raw(if x[0] < 0.0 { 1 } else { 0 },1)?; s.left -= 8 }
+        return
+    }
+    let row = CACHE_INDEX[(size+1).to_u64()*21+s.band].to_u64()
+    let count = CACHE_BITS[row].to_u64()
+    if size == -1 || bits <= CACHE_BITS[row+count].to_i64()+12 || n <= 2 {
+        let code = pulses_for(row,bits)
+        while code > 0 && s.left < CACHE_BITS[row+code].to_i64()+1 { code -= 1 }
+        if code > 0 {
+            s.left -= CACHE_BITS[row+code].to_i64()+1
+            let pulses = if code < 8 { code } else { (8+(code&7)) << ((code >> 3)-1) }
+            w.pyramid(s,x,pulses)?
+        }
+        return
+    }
+    let half = n/2
+    let steps = s.angle_steps(half.to_i64(),bits,-1,false)
+    let start = w.clock.used_8()
+    let angle = 0i64
+    if steps > 1 {
+        let a = std.f32.sqrt(power(x[0..half]))
+        let b = std.f32.sqrt(power(x[half..]))
+        let best = 0.0f32
+        let v = 0i64
+        for j in 0u64..steps.to_u64()+1 {
+            let theta = j.to_i64()*16384/steps
+            let score = a*whole_cos(theta).to_f32()+b*whole_cos(16384-theta).to_f32()
+            if score > best { best = score; v = j.to_i64() }
+        }
+        let total = (steps/2+1)*(steps/2+1)
+        let low = if v < steps/2 { v*(v+1)/2 } else { total-(steps+1-v)*(steps+2-v)/2 }
+        w.put(low.to_u32(),(low+1+std.num.min(v,steps-v)).to_u32(),total.to_u32())?
+        angle = v*16384/steps
+    }
+    let cost = w.clock.used_8()-start
+    s.left -= cost
+    let budget = bits-cost
+    let more = if angle == 0 { -16384i64 } else if angle == 16384 { 16384i64 } else {
+        mul_15((half.to_i64()-1) << 7,log_tan(whole_cos(16384-angle),whole_cos(angle)))
+    }
+    let mid = std.num.clamp((budget-more)/2,0,budget)
+    let side = budget-mid
+    let before = s.left
+    if mid >= side {
+        w.band(mut s,x[0..half],mid,-1)?
+        let rest = left_over(mid,before-s.left,angle == 0)
+        w.band(mut s,x[half..],side+rest,-1)?
+    } else {
+        w.band(mut s,x[half..],side,-1)?
+        let rest = left_over(side,before-s.left,angle == 16384)
+        w.band(mut s,x[0..half],mid+rest,-1)?
+    }
+}
+
+fn encode_lines(mut shape: Shape,lines: [f32]) -> Vec<u8> fails { Error } {
+    let w = Writer { clock: range_new([]),out: Vec.zeroed_u8(FRAME_BYTES) }
+    let p = Plan { total: FRAME_BYTES.to_i64()*8,channels: 1,size: 0,start: 0,end: 21,short: false }
+    w.flag(15,false)?
+    w.flag(1,false)? // no comb filter
+    w.flag(3,true)? // independent energies
+    let below = 0.0f32
+    let error: [f32;21] = [0.0;21]
+    for i in 0u64..21 {
+        let energy = power(lines[BANDS[i].to_u64()..BANDS[i+1].to_u64()])
+        let target = if energy < 0.000001 { -18.0f32 } else {
+            0.5*std.f32.log2(energy)-MEANS[i].to_f32()/16.0
+        }
+        let delta = std.f32.clamp(std.f32.round_ties_even(target-below),-15.0,15.0)
+        w.delta(i,delta.to_i64())?
+        error[i] = std.f32.clamp(target-below-delta+0.5,0.0,0.999999)
+        below += delta-0.14999390*delta
+    }
+    for i in 0u64..21 { w.flag(if i == 0 { 4 } else { 5 },false)? }
+    w.put(0,7,32)? // no spreading
+    let most = most_bits(p)
+    for i in 0u64..21 { if most[i] > 0 { w.flag(6,false)? } }
+    w.put(41,87,128)? // neutral trim
+    let bits = p.total*8-w.clock.used_8()-1
+    // For a mono frame the allocator reads at most one flag when we
+    // choose to keep all bands. Simulate that choice and emit it if read.
+    let probe = range_new([])
+    probe.range = w.clock.range
+    probe.total = w.clock.total
+    probe.value = 0
+    let shared = share_bits(mut probe,p,most,[0;21],5,bits)
+    if probe.total != w.clock.total || probe.range != w.clock.range { w.flag(1,true)? }
+    for i in 0u64..21 {
+        let n = shared.fine[i].to_u64()
+        let scaled = error[i]*(1u64 << n).to_f32()
+        let q = scaled.to_u32()
+        w.raw(q,n)?
+        error[i] = scaled-q.to_f32()
+    }
+    let balance = shared.spare
+    for i in 0u64..21 {
+        let used = w.clock.used_8()
+        if i != 0 { balance -= used }
+        shape.band = i
+        shape.left = p.total*8-used-1
+        let amount = 0i64
+        if i < shared.coded {
+            let extra = balance/std.num.min(shared.coded-i,3).to_i64()
+            amount = std.num.max(std.num.min(shared.pulses[i]+extra,shape.left+1),0)
+        }
+        w.band(mut shape,lines[BANDS[i].to_u64()..BANDS[i+1].to_u64()],amount,0)?
+        balance += shared.pulses[i]+used
+    }
+    for pass in 0u64..2 {
+        for i in 0u64..21 {
+            if w.clock.used() < p.total && shared.fine[i] < 8 && shared.first[i] == (pass == 0) {
+                w.raw(if error[i] >= 0.5 { 1 } else { 0 },1)?
+            }
+        }
+    }
+    w.close()?
+}
+
+/// 120-sample overlap. The first packet includes priming, the last flushes
+/// the tail. Ogg granule positions remove both the pre-skip and final pad.
+pub fn encode_mono(pcm: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    refuse(pcm.len() == 0 || pcm.len()%2 != 0 || pcm.len() > 67108000,"invalid mono PCM size")?
+    let shape = shape_new()
+    let window = wave_new().window
+    let basis: Vec<f32> = []
+    for k in 0u64..100 {
+        for i in 0u64..240 {
+            let angle = PI/120.0*(i.to_f64()+60.5)*(k.to_f64()+0.5)
+            let scale = window[if i < 120 { i } else { 239-i }]
+            basis.push(scale*(std.f64.cos(angle)/60.0).to_f32())
+        }
+    }
+    let packets: Vec<Vec<u8>> = []
+    let samples: [f32;240] = [0.0;240]
+    let last = 0.0f32
+    for frame in 0..(pcm.len()/2+119)/120+1 {
+        for i in 0u64..120 {
+            let at = (frame*120+i)*2
+            let v = if at < pcm.len() { std.bytes.load_u16_le(pcm,at).to_i16().to_f32() } else { 0.0f32 }
+            samples[i] = samples[i+120]
+            samples[i+120] = v-0.85000610*last
+            last = v
+        }
+        let lines: [f32;100] = [0.0;100]
+        for k in 0u64..100 {
+            let sum = 0.0f32
+            for i in 0u64..240 { sum += samples[i]*basis[k*240+i] }
+            lines[k] = sum
+        }
+        packets.push(encode_lines(mut shape,lines)?)
+    }
+    move packets
+}

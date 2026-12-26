@@ -41,7 +41,7 @@ pub fn validate_ivf(data: [u8]) -> () fails { Error } {
 
 /// Turns IVF into WebM. The first frame gets time zero and has to be a keyframe.
 pub fn from_ivf(data: [u8]) -> Vec<u8> fails { Error } {
-    write_webm(read_ivf(data)?)?
+    write_webm(read_ivf(data)?, "webm")?
 }
 
 priv fn check(ok: bool, reason: str) -> () fails { Error } {

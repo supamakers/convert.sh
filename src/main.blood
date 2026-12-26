@@ -13,19 +13,25 @@ fn report(status: str, engine: str, output: str, bytes: u64, note: str, code: u8
 
 
 fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str) -> Vec<u8> needs { std.tasks.Tasks }
-    fails { webm.Error, opus.Error, hevcdec.Error, hevcwrite.Error, vp8dec.Error, vp9dec.Error, mkvread.Error, svg.Error, tar.Error, xz.Error, avc.Error, avcenc.Error, mp3file.Error, mp4read.Error, mp4write.Error, aac.Error, aacenc.Error, ffv1.Error, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
+    fails { hevcinfo.Error, av1dec.Error, webm.Error, opus.Error, hevcdec.Error, hevcwrite.Error, vp8dec.Error, vp9dec.Error, mkvread.Error, svg.Error, tar.Error, xz.Error, avcenc.Error, mp3file.Error, mp4read.Error, mp4write.Error, aac.Error, aacenc.Error, ffv1.Error, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
         std.compress.gzip.Error, std.compress.deflate.Error, std.compress.zstd.Error, toml.Error } {
     let b = file.view_of()
     match engine {
         "blood.epub" => if dst == "epub" { write_epub(file)? } else { read_epub(b,dst)? },
-        "blood.webm" => web_video(b,src,dst)?,
+        "blood.webcopy" => webm.rewrap(b,dst == "mkv")?,
+        "blood.webmp4" => web_mp4(b,src)?,
+        "blood.webm" => web_video(b,src,dst,"vp8")?,
+        "blood.vp9" => web_video(b,src,dst,"vp9")?,
+        "blood.av1" => web_video(b,src,dst,"av1")?,
+        "blood.hevcmp4" => if src == "hevc" { wrap_hevc(b)? } else { wrap_hevc(hevc_encode(b)?.view_of())? },
         "blood.hevc" => if dst == "hevc" { hevc_encode(b)? } else { hevc_decode(b)? },
         "blood.opus" => opus_audio(b,src,dst)?,
         "blood.archive" => archive(b,src,dst)?,
-        "blood.avc" => if dst == "y4m" { avc_y4m(mp4read.parse(b)?)? } else { y4m_mp4(b)? },
-        "blood.matroska" => if dst == "mp4" { mkv_mp4(b)? } else { read_mkv(b)? },
+        "blood.avc" => y4m_mp4(b,.None)?,
+        "blood.matroska" => mkv_mp4(b)?,
         "blood.mov" => {
             let m = mp4read.parse(b)?
+            if m.hevc_tag != "" { return copy_hevc(move m)? }
             mp4write.mux(m.width,m.height,m.config.view_of(),m.packets.view_of(),m.times_ms.view_of(),m.frame_ns,m.audio)?
         },
         "blood.mpeg" => mpeg_audio(b,src,dst)?,
@@ -60,27 +66,44 @@ fn write_new(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError
     std.sys.Fs.close(move fd)?
 }
 
-fn run(input: str, output: str, preview: bool) -> u8
+fn run(input: str, output: str, preview: bool, codec: str) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let src = extension(input)
     let dst = extension(output)
     let engine = engine_for(src, dst)
+    if codec == "hevc" && src == "y4m" && dst == "mp4" {
+        engine = "blood.hevcmp4"
+    } else if codec != "" {
+        if src != "y4m" || engine != "blood.webm" || !has(["vp8","vp9","av1"],codec) {
+            return report("unsupported","",output,0,"For Y4M use vp8, vp9 or av1 with WebM/IVF, or hevc with MP4.",2)?
+        }
+        if codec == "vp9" { engine = "blood.vp9" }
+        if codec == "av1" { engine = "blood.av1" }
+    }
     if engine.is_empty() { return report("unsupported", engine, output, 0, "Run convert.sh formats for supported routes.", 2)? }
     if std.sys.Fs.exists(output)? { return report("output_exists", engine, output, 0, "Choose a new path.", 4)? }
-    let streaming = has(["blood.audio","blood.remux","blood.ffv1"],engine) || streaming_mp3(src,dst) || streams_aac(src,dst) || streams_aac_encode(src,dst)
-    let limit = if streaming { PCM_LIMIT } else if has(["blood.webm","blood.opus","blood.hevc"],engine) || engine == "blood.matroska" || engine == "blood.mov" || engine == "blood.archive" || engine == "blood.avc" || engine == "blood.mpeg" || engine == "blood.image" || engine == "blood.pdf" { 67108864u64 } else { 8388608u64 }
+    let streaming = (has(["blood.avc","blood.matroska"],engine) && dst == "y4m") ||
+        has(["blood.annex","blood.audio","blood.remux","blood.ffv1"],engine) ||
+        streaming_mp3(src,dst) || streams_aac(src,dst) || streams_aac_encode(src,dst)
+    let media = has(["blood.av1","blood.vp9","blood.webmp4","blood.webcopy","blood.webm","blood.opus",
+        "blood.opusenc","blood.hevcmp4","blood.hevc","blood.matroska","blood.mov","blood.archive","blood.avc","blood.mpeg",
+        "blood.image","blood.pdf"],engine)
+    let limit = if streaming { PCM_LIMIT } else if media { 67108864u64 } else { 8388608u64 }
     let stat = std.sys.Fs.lstat(input)?
     if stat.kind != std.sys.FileKind.File { return report("not_regular_file",engine,output,0,"Use a regular file.",3)? }
     if stat.len > limit { return report("too_large",engine,output,0,"Input limit $limit bytes.",3)? }
     let note = explain(engine,src,dst)
     if preview { return report("planned",engine,output,0,note,0)? }
-    if streaming {
+    if streaming || engine == "blood.opusenc" {
         let written = try {
             stream_file(input,output,stat,src,dst)?
         } catch {
             std.sys.IoError { kind, path } => fail std.sys.io(kind,path),
             mp4read.Error { reason, .. } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
             mp4write.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+            opus.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+            mkvread.Error { reason, .. } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+            hevcdec.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
             mkvwrite.TrackError { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
             aacenc.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
             aac.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
@@ -94,6 +117,8 @@ fn run(input: str, output: str, preview: bool) -> u8
         convert(file,engine,src,dst)?
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind,path),
+        hevcinfo.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        av1dec.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         webm.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         opus.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         hevcdec.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
@@ -134,7 +159,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
         return 0
     }
     if n == 1 && args[0] == "--help" {
-        std.sys.Stdio.write_out("convert.sh $VERSION\n\n  convert.sh INPUT OUTPUT\n  convert.sh INPUT --to EXT\n  convert.sh plan INPUT OUTPUT\n  convert.sh doctor\n  convert.sh formats [--from EXT]\n  convert.sh --version\n\nResults are JSON. Existing outputs are never overwritten.\n")?
+        std.sys.Stdio.write_out("convert.sh $VERSION\n\n  convert.sh INPUT OUTPUT [--codec vp8|vp9|av1|hevc]\n  convert.sh INPUT --to EXT\n  convert.sh plan INPUT OUTPUT\n  convert.sh doctor\n  convert.sh formats [--from EXT]\n  convert.sh --version\n\nResults are JSON. Existing outputs are never overwritten.\n")?
         return 0
     }
     if n > 0 && args[0] == "formats" && (n == 1 || (n == 3 && args[1] == "--from")) {
@@ -146,6 +171,12 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
     }
     let preview = n >= 3 && args[0] == "plan"
     let first = if preview { 1u64 } else { 0u64 }
+    let codec = ""
+    if n >= first+4 && args[n-2] == "--codec" {
+        codec = args[n-1].clone()
+        if codec.is_empty() { return report("usage","","",0,"Choose a codec.",2)? }
+        n -= 2
+    }
     let infer = n == first + 3 && args[first+1] == "--to"
     if n != first+2 && !infer { return report("usage","","",0,"Run convert.sh --help.",2)? }
     let input = args[first]
@@ -159,7 +190,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
         std.path.with_extension(stem,ext) ?? ""
     } else { args[n-1].clone() }
     try {
-        run(input, output, preview)?
+        run(input, output, preview,codec)?
     } catch {
         std.sys.IoError { kind, .. } => {
             let engine = engine_for(extension(input),extension(output))

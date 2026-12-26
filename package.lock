@@ -34,6 +34,15 @@ Lock {
       path: "pkg/ansi"
     }
     LockedDep {
+      name: "av1dec"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:9421a715f0f913326ed204aac7b1fdb2a3f65dbc4e2190a83caf87ccf7b2549e"
+      path: "av1dec"
+      caps: [.Scheduler]
+    }
+    LockedDep {
       name: "avc"
       url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
       version: "0.1.0"

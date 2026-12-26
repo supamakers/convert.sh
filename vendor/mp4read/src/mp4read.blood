@@ -16,6 +16,7 @@ pub struct Error {
 }
 
 pub struct Movie {
+    pub hevc_tag: str = ""
     pub width: u64
     pub height: u64
     /// The AVCDecoderConfigurationRecord: the avcC box without its header.
@@ -723,15 +724,17 @@ pub fn identity_matrix() -> Vec<u8> {
 
 priv fn read_movie(data: [u8], keep_audio: bool, turned: bool) -> Movie fails { Error } {
     let (movie, video, sound) = read_tracks(data, open(data)?, keep_audio, turned, MAX_FRAMES)?
-    let prefix = prefix_size(movie.config)
-    for s in video { check_unit(data, s.at, s.at + s.size, prefix)? }
-    let Movie { width, height, config, times_ms, frame_ns, audio, .. } = move movie
+    if movie.hevc_tag == "" {
+        let prefix = prefix_size(movie.config)
+        for s in video { check_unit(data, s.at, s.at + s.size, prefix)? }
+    }
+    let Movie { hevc_tag, width, height, config, times_ms, frame_ns, audio, .. } = move movie
     let filled: Option<Audio> = .None
     if move audio is .Some(track) {
         track.packets = copy_packets(data, sound)
         filled = .Some(move track)
     }
-    Movie { width, height, config, packets: copy_packets(data, video), times_ms, frame_ns, audio: move filled }
+    Movie { hevc_tag, width, height, config, packets: copy_packets(data, video), times_ms, frame_ns, audio: move filled }
 }
 
 /// How many bytes the length of a NAL unit takes.
@@ -774,7 +777,8 @@ priv fn read_tracks(data: [u8], source: Source, keep_audio: bool, turned: bool, 
     let stbl = need(data, need(data, mdia, "minf")?, "stbl")?
 
     let entry = description(data, stbl)?
-    if entry.kind != tag("avc1") { fail Error { at: entry.at, reason: "codec is not avc1" } }
+    let hevc_tag = if entry.kind == tag("hvc1") { "hvc1" } else if entry.kind == tag("hev1") { "hev1" } else { "" }
+    if hevc_tag == "" && entry.kind != tag("avc1") { fail Error { at: entry.at, reason: "expected avc1, hvc1 or hev1" } }
     let width = field(data, entry, 24, 2)?
     let height = field(data, entry, 26, 2)?
     if width == 0 || height == 0 { fail Error { at: entry.at, reason: "bad video size" } }
@@ -786,8 +790,12 @@ priv fn read_tracks(data: [u8], source: Source, keep_audio: bool, turned: bool, 
             fail Error { at: pasp.at, reason: "pixels are not square" }
         }
     }
-    let .Some(avcc) = find(data, entry, 78, "avcC")? else { fail Error { at: entry.at, reason: "no avcC box" } }
-    let config = read_config(data, avcc)?
+    let name = if hevc_tag == "" { "avcC" } else { "hvcC" }
+    let .Some(box) = find(data, entry, 78, name)? else { fail Error { at: entry.at, reason: "no codec configuration" } }
+    let config = if hevc_tag == "" { read_config(data, box)? } else {
+        if box.end-box.start < 23 { fail Error { at: box.at, reason: "short hvcC" } }
+        std.slice.to_vec(data[box.start..box.end])
+    }
 
     let left = source.mdat.end - source.mdat.start
     let packets = locate(data, stbl, source, limit, mut left)?
@@ -804,7 +812,7 @@ priv fn read_tracks(data: [u8], source: Source, keep_audio: bool, turned: bool, 
         audio = .Some(found)
         sounds = spans
     }
-    (Movie { width, height, config, packets: [], times_ms, frame_ns, audio }, packets, sounds)
+    (Movie { hevc_tag, width, height, config, packets: [], times_ms, frame_ns, audio }, packets, sounds)
 }
 
 /// Up to 16 hexadecimal digits of the atom's payload.

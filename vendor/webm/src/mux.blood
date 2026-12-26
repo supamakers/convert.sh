@@ -64,8 +64,8 @@ priv fn segment_info(seconds: f64) -> std.bytes.Bytes {
 
 /// Everything up to the first cluster. Positions count from the start of the segment's payload, which
 /// is `size` bytes long.
-priv fn push_front(mut out: std.bytes.Bytes, size: u64, tracks_at: u64, cues_at: u64, info: [u8], tracks: [u8]) {
-    push_ebml(mut out)
+priv fn push_front(mut out: std.bytes.Bytes, size: u64, tracks_at: u64, cues_at: u64, info: [u8], tracks: [u8], doctype: str) {
+    push_ebml(mut out, doctype)
     push_header(mut out, 0x18538067, size)
     push_header(mut out, 0x114D9B74, 3 * SEEK_ENTRY)
     push_seek(mut out, 0x1549A966, SEEK_HEAD)
@@ -75,7 +75,7 @@ priv fn push_front(mut out: std.bytes.Bytes, size: u64, tracks_at: u64, cues_at:
     push_binary(mut out, 0x1654AE6B, tracks)
 }
 
-priv fn write_webm(v: Video) -> Vec<u8> fails { Error } {
+priv fn write_webm(v: Video, doctype: str) -> Vec<u8> fails { Error } {
     let frames = prepare(v)?
     let info = segment_info(video_seconds(v))
     let tracks = std.bytes.Bytes.new()
@@ -93,7 +93,7 @@ priv fn write_webm(v: Video) -> Vec<u8> fails { Error } {
     let size = cues_at + element_len(4, cues.len())
 
     let out = std.bytes.Bytes.with_capacity(size + 64)
-    push_front(mut out, size, tracks_at, cues_at, info, tracks)
+    push_front(mut out, size, tracks_at, cues_at, info, tracks, doctype)
     for c in clusters {
         let start = frame_ms(v.rate, c.first)
         push_header(mut out, 0x1F43B675, c.size)
@@ -148,13 +148,13 @@ priv fn video_entry(v: Video, config: [u8]) -> std.bytes.Bytes {
     entry
 }
 
-priv fn push_ebml(mut out: std.bytes.Bytes) {
+priv fn push_ebml(mut out: std.bytes.Bytes, doctype: str) {
     let b = std.bytes.Bytes.new()
     push_uint(mut b, 0x4286, 1) // EBMLVersion
     push_uint(mut b, 0x42F7, 1) // EBMLReadVersion
     push_uint(mut b, 0x42F2, 4) // EBMLMaxIDLength
     push_uint(mut b, 0x42F3, 8) // EBMLMaxSizeLength
-    push_text(mut b, 0x4282, "webm")
+    push_text(mut b, 0x4282, doctype)
     push_uint(mut b, 0x4287, 4) // DocTypeVersion
     push_uint(mut b, 0x4285, 2) // DocTypeReadVersion
     push_binary(mut out, 0x1A45DFA3, b)

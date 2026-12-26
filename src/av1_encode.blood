@@ -1,0 +1,182 @@
+namespace convertsh
+
+/// AV1 Main profile, one tile, lossless independent frames. Fixed CDFs.
+/// AV1 uses a 15-bit arithmetic coding window with reversed cumulative
+/// probabilities. Normalize after every symbol, retaining the partial byte.
+struct AvWriter { range: u64 = 32768,low: u64 = 0,bits: u64 = 0,bytes: Vec<u8> = [] }
+
+fn AvWriter.settle(mut w: AvWriter,upper: u64,lower: u64) {
+    w.low += w.range-upper
+    w.range = upper-lower
+    let shift = w.range.leading_zeros()-48
+    w.range = w.range << shift
+    w.low = w.low << shift
+    w.bits += shift
+    // Keep a guard bit so the next interval can carry at most once.
+    while w.bits >= 9 {
+        w.bits -= 8
+        let byte = w.low >> (15+w.bits)
+        if byte >= 256 {
+            let i = w.bytes.len()
+            while i > 0 {
+                i -= 1
+                if w.bytes[i] != 255 { w.bytes[i] += 1; break }
+                w.bytes[i] = 0
+            }
+        }
+        w.bytes.push((byte&255).to_u8())
+        w.low = w.low & ((1u64 << (15+w.bits))-1)
+    }
+}
+
+fn AvWriter.symbol(mut w: AvWriter,probs: [u16],at: u64,n: u64,v: u64) {
+    let r = w.range >> 8
+    let high = if v == 0 { w.range } else { ((r*(probs[at+v-1].to_u64() >> 6)) >> 1)+4*(n-v) }
+    let low = if v+1 == n { 0u64 } else { ((r*(probs[at+v].to_u64() >> 6)) >> 1)+4*(n-v-1) }
+    w.settle(high,low)
+}
+
+fn AvWriter.flag(mut w: AvWriter,p: u64,one: bool) {
+    let split = (((w.range >> 8)*(p >> 6)) >> 1)+4
+    if one { w.settle(split,0) } else { w.settle(w.range,split) }
+}
+
+fn AvWriter.literal(mut w: AvWriter,v: u64,n: u64) {
+    for i in 0..n { w.flag(16384,((v >> (n-1-i))&1) != 0) }
+}
+
+@derive(Copy)
+struct Neighbours { below: bool, beside: bool }
+
+fn AvWriter.partition(mut w: AvWriter,level: u64,ctx: u64,edges: Neighbours) {
+    let Neighbours { below,beside } = edges
+    if !below && !beside { return }
+    let at = ((level-1)*4+ctx)*10
+    if below && beside { w.symbol(CD_PART,at,10,3); return }
+    let parts: [u64;6] = if beside { [3,2,4,6,7,9] } else { [3,1,4,5,6,8] }
+    let chance = 0u64
+    for j in parts { chance += CD_PART[at+j-1].to_u64()-CD_PART[at+j].to_u64() }
+    w.flag(chance,true)
+}
+
+const AV_SCAN: [u64;16] = [0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15]
+
+fn av_skip_context(chroma: u64,a: u8,b: u8) -> u64 {
+    let top = (a&63).to_u64()
+    let left = (b&63).to_u64()
+    let high = std.num.max(top,left)
+    let low = std.num.min(top,left)
+    if chroma != 0 { return 7+std.num.min(top,1)+std.num.min(left,1) }
+    if high == 0 { return 1 }
+    if low == 0 { return if high > 3 { 3 } else { 2 } }
+    if high <= 3 { 4 } else if low <= 3 { 5 } else { 6 }
+}
+
+fn AvWriter.tokens(mut w: AvWriter,c: [i32;16],p: u64,a: u8,b: u8) -> u8 {
+    let uv = std.num.min(p,1)
+    let n = 16u64
+    while n > 0 && c[AV_SCAN[n-1]] == 0 { n -= 1 }
+    w.flag(CC_SKIP[av_skip_context(uv,a,b)*2].to_u64(),n == 0)
+    if n == 0 { return 0 }
+    let token = 64-(n-1).leading_zeros()
+    w.symbol(CC_EOB16,uv*10,5,token)
+    if token >= 2 {
+        let k = token-2
+        let extra = n-1-(2u64 << k)
+        w.flag(CC_EOB_EXTRA[(uv*9+k)*2].to_u64(),extra >= (1u64 << k))
+        w.literal(extra,k)
+    }
+    // Bottom and right padding keeps the context reads within the array.
+    let levels: [u64;36] = [0;36]
+    let sum = 0u64
+    for j in 0..n {
+        let i = n-j-1
+        let pos = AV_SCAN[i]
+        let x = pos%4
+        let y = pos/4
+        let at = y*6+x
+        let v = (if c[pos] < 0 { -c[pos] } else { c[pos] }).to_u64()
+        sum += v
+        let right = levels[at+1]
+        let down = levels[at+6]
+        let diag = levels[at+7]
+        if j == 0 {
+            let ctx = if i == 0 { 0u64 } else if i <= 2 { 1 } else if i <= 4 { 2 } else { 3 }
+            w.symbol(CC_BASE_EOB,(uv*4+ctx)*3,3,std.num.min(v,3)-1)
+        } else {
+            let mag = std.num.min(right,3)+std.num.min(down,3)+std.num.min(diag,3)
+                +std.num.min(levels[at+2],3)+std.num.min(levels[at+12],3)
+            let offset = if x+y == 1 { 1u64 } else if x+y <= 3 { 6 } else { 21 }
+            let ctx = if pos == 0 { 0u64 } else { offset+std.num.min((mag+1)/2,4) }
+            w.symbol(CC_BASE,uv*168+ctx*4,4,std.num.min(v,3))
+        }
+        if v >= 3 {
+            let ctx = std.num.min((right+down+diag+1)/2,6)+(if pos == 0 { 0u64 } else if x < 2 && y < 2 { 7 } else { 14 })
+            let left = v-3
+            for _ in 0u64..4 {
+                w.symbol(CC_BR,uv*84+ctx*4,4,std.num.min(left,3))
+                if left < 3 { break }
+                left -= 3
+            }
+        }
+        levels[at] = std.num.min(v,15)
+    }
+    let mark = std.num.min(sum,63).to_u8()
+    for i in 0..n {
+        let value = c[AV_SCAN[i]]
+        if value == 0 { continue }
+        if i == 0 {
+            let signs = (a >> 7).to_i32()+(b >> 7).to_i32()-((a >> 6)&1).to_i32()-((b >> 6)&1).to_i32()
+            let ctx = if signs < 0 { 1u64 } else if signs > 0 { 2 } else { 0 }
+            w.flag(CC_DC_SIGN[(uv*3+ctx)*2].to_u64(),value < 0)
+            mark += if value < 0 { 64 } else { 128 }
+        } else { w.flag(16384,value < 0) }
+        let mag = (if value < 0 { -value } else { value }).to_u64()
+        if mag >= 15 {
+            let bits = 64-(mag-14).leading_zeros()
+            w.literal(mag-14,bits*2-1)
+        }
+    }
+    mark
+}
+
+fn av_obu(mut out: Vec<u8>,kind: u8,data: [u8],tile: [u8]) {
+    out.push((kind << 3)|2)
+    let n = data.len+tile.len
+    while n >= 128 { out.push(((n&127)|128).to_u8()); n = n >> 7 }
+    out.push(n.to_u8())
+    for b in data { out.push(b) }
+    for b in tile { out.push(b) }
+}
+
+fn av1_frame(pixels: [u8],w: u64,h: u64) -> Vec<u8> fails { std.Malformed } {
+    if w%8 != 0 || h%8 != 0 || w > 4096 || h > 2304 || pixels.len != w*h*3/2 { fail std.Malformed { at: 0 } }
+    let out: Vec<u8> = [18,0]
+    let seq = BitSink { data: [],bits: 0 }
+    seq.put(0,24) // profile 0, one operating point, container timing
+    seq.put(31,5)
+    seq.put(0,1)
+    seq.put(0xbb,8)
+    seq.put(w-1,12)
+    seq.put(h-1,12)
+    seq.put(0,22) // no optional tools, 8-bit 4:2:0
+    seq.put(1,1)
+    av_obu(mut out,1,seq.data.view_of(),[])
+    let header = BitSink { data: [],bits: 0 }
+    header.put(0x19,8) // shown key frame, fixed probabilities, uniform tiles
+    if w > 64 { header.put(0,1) }
+    if h > 64 { header.put(0,1) }
+    header.put(0,14) // Q=0, no deltas, matrices, segmentation or reduced transforms
+    let t = VpTile { writer: VpWriter {},av1: true,above: Vec.zeroed_u8(w*3/4),left: Vec.zeroed_u8(h*3/4),width:w,height:h }
+    for row in 0..(h+63)/64 {
+        for col in 0..(w+63)/64 { t.square(pixels,col*64,row*64,3) }
+    }
+    // The midpoint grid has one terminating bit inside every normalized interval.
+    let tail = t.av.low%32768
+    t.av.low = t.av.low-tail+16384
+    if tail > 16384 { t.av.low += 32768 }
+    // Normalize by nine bits to flush just the bytes through the stop bit.
+    t.av.settle(t.av.range,t.av.range-64)
+    av_obu(mut out,6,header.data.view_of(),t.av.bytes.view_of())
+    move out
+}

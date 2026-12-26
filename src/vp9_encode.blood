@@ -1,0 +1,204 @@
+namespace convertsh
+
+/// VP9 profile 0 keyframes. No reference pictures, segmentation or filtering.
+/// The bottom of the arithmetic interval is held in the last eight bits.
+/// Carry into earlier bytes is possible until the next zero bit.
+struct VpWriter {
+    low: u64 = 0
+    range: u64 = 255
+    bits: u64 = 0
+    bytes: Vec<u8> = []
+}
+
+fn VpWriter.bit(mut w: VpWriter,p: u64,one: bool) {
+    let split = 1+((w.range-1)*p >> 8)
+    if one { w.low += split; w.range -= split }
+    else { w.range = split }
+    let shift = w.range.leading_zeros()-56
+    w.range = w.range << shift
+    w.low = w.low << shift
+    w.bits += shift
+    if w.bits >= 8 {
+        w.bits -= 8
+        let byte = w.low >> (8+w.bits)
+        if byte >= 256 {
+            let i = w.bytes.len()
+            while i > 0 {
+                i -= 1
+                if w.bytes[i] != 255 { w.bytes[i] += 1; break }
+                w.bytes[i] = 0
+            }
+        }
+        w.bytes.push((byte&255).to_u8())
+        w.low = w.low & ((1u64 << (8+w.bits))-1)
+    }
+}
+
+fn VpWriter.large(mut w: VpWriter,p: u64,v: u64) {
+    let at = (p-1)*8
+    w.bit(VP_PARETO[at].to_u64(),v >= 5)
+    if v < 5 {
+        w.bit(VP_PARETO[at+1].to_u64(),v != 2)
+        if v != 2 { w.bit(VP_PARETO[at+2].to_u64(),v == 4) }
+        return
+    }
+    w.bit(VP_PARETO[at+3].to_u64(),v >= 11)
+    let kind = 0u64
+    if v < 11 {
+        w.bit(VP_PARETO[at+4].to_u64(),v >= 7)
+        if v >= 7 { kind = 1 }
+    } else {
+        w.bit(VP_PARETO[at+5].to_u64(),v >= 35)
+        if v < 35 {
+            w.bit(VP_PARETO[at+6].to_u64(),v >= 19)
+            kind = if v < 19 { 2 } else { 3 }
+        } else {
+            w.bit(VP_PARETO[at+7].to_u64(),v >= 67)
+            kind = if v < 67 { 4 } else { 5 }
+        }
+    }
+    let delta = v-(3+(2u64 << kind))
+    let count = if kind == 5 { 14u64 } else { kind+1 }
+    for k in 0..count {
+        let prob = if kind == 5 { VP_LONG[k+4] } else { VP_EXTRA[k+kind*(kind+1)/2] }
+        w.bit(prob.to_u64(),((delta >> (count-k-1))&1) != 0)
+    }
+}
+
+/// Reversible integer lifting. The decoder runs rows before columns.
+fn vp_lift(x: i32,y: i32,z: i32,t: i32) -> [i32;4] {
+    let a = x+y
+    let d = t-z
+    let e = (a-d) >> 1
+    [a-e+z,e-z,d+e-y,e-y]
+}
+
+fn vp_coeff(pixels: [u8],at: u64,stride: u64,x: u64,y: u64) -> [i32;16] {
+    let sum = 0i32
+    let n = 0i32
+    if x > 0 {
+        for j in 0u64..4 { sum += pixels[at+j*stride-1].to_i32() }
+        n += 4
+    }
+    if y > 0 {
+        for j in 0u64..4 { sum += pixels[at-stride+j].to_i32() }
+        n += 4
+    }
+    let dc = if n == 0 { 128i32 } else { (sum+n/2)/n }
+    let c: [i32;16] = [0;16]
+    for j in 0u64..4 {
+        let r = at+j
+        let v = vp_lift(pixels[r].to_i32()-dc,pixels[r+stride].to_i32()-dc,
+            pixels[r+stride*2].to_i32()-dc,pixels[r+stride*3].to_i32()-dc)
+        for k in 0u64..4 { c[k*4+j] = v[k] }
+    }
+    for j in 0u64..4 {
+        let r = j*4
+        let v = vp_lift(c[r],c[r+1],c[r+2],c[r+3])
+        for k in 0u64..4 { c[r+k] = v[k] }
+    }
+    c
+}
+
+fn VpWriter.tokens(mut w: VpWriter,c: [i32;16],plane: u64,near: u64) -> u8 {
+    let end = 16u64
+    while end > 0 && c[VP_SCAN_4[(end-1)*3].to_u64()] == 0 { end -= 1 }
+    let base = if plane == 0 { 0u64 } else { 108u64 }
+    let cache: [u64;16] = [0;16]
+    let may_end = true
+    let ctx = near
+    for i in 0u64..16 {
+        let pos = VP_SCAN_4[i*3].to_u64()
+        let at = base+VP_BAND_4[i].to_u64()*18+ctx*3
+        if may_end { w.bit(VP_COEF_PROBS[at].to_u64(),i < end) }
+        if i == end { break }
+        let v = (if c[pos] < 0 { -c[pos] } else { c[pos] }).to_u64()
+        may_end = v != 0
+        w.bit(VP_COEF_PROBS[at+1].to_u64(),may_end)
+        if may_end {
+            let p = VP_COEF_PROBS[at+2].to_u64()
+            w.bit(p,v > 1)
+            if v > 1 { w.large(p,v) }
+            w.bit(128,c[pos] < 0)
+            cache[pos] = if v <= 2 { v } else if v < 5 { 3 } else if v < 11 { 4 } else { 5 }
+        }
+        if i < 15 { ctx = (1+cache[VP_SCAN_4[i*3+4].to_u64()]+cache[VP_SCAN_4[i*3+5].to_u64()]) >> 1 }
+    }
+    if end > 0 { 1 } else { 0 }
+}
+
+struct VpTile { av1: bool = false,av: AvWriter = AvWriter {},writer: VpWriter, above: Vec<u8>, left: Vec<u8>, width: u64, height: u64 }
+
+/// Split each 64x64 superblock into 8x8 blocks in Morton order. Every
+/// completed neighbour has the same partition mark, independent of pixels.
+fn VpTile.square(mut t: VpTile,pixels: [u8],x: u64,y: u64,level: u64) {
+    if x >= t.width || y >= t.height { return }
+    if level != 0 {
+        let half = 4u64 << level
+        let below = y+half < t.height
+        let beside = x+half < t.width
+        let at = level*12+(if x > 0 { 6u64 } else { 0 })+(if y > 0 { 3u64 } else { 0 })
+        if t.av1 {
+            t.av.partition(level,(at-level*12)/3,Neighbours { below,beside })
+        } else {
+            if below && beside { t.writer.bit(VP_KF_PARTITION_PROBS[at].to_u64(),true) }
+            if beside { t.writer.bit(VP_KF_PARTITION_PROBS[at+1].to_u64(),true) }
+            if below { t.writer.bit(VP_KF_PARTITION_PROBS[at+2].to_u64(),true) }
+        }
+        for i in 0u64..4 { t.square(pixels,x+half*(i%2),y+half*(i/2),level-1) }
+        return
+    }
+    if t.av1 {
+        t.av.symbol(CD_PART8,0,4,0)
+        t.av.flag(CD_SKIP[0].to_u64(),false)
+        t.av.symbol(CD_KF_Y,0,13,0)
+        t.av.symbol(CD_UV_CFL,0,14,0)
+    } else {
+        t.writer.bit(158,false) // whole 8x8
+        t.writer.bit(192,false) // residuals present
+        t.writer.bit(137,false) // DC prediction for Y
+        t.writer.bit(144,false) // DC prediction for U and V
+    }
+    let start = 0u64
+    for p in 0u64..3 {
+        let sub = if p == 0 { 1u64 } else { 2 }
+        let stride = t.width/sub
+        for j in 0..2/sub {
+            for k in 0..2/sub {
+                let cx = x/sub+4*k
+                let cy = y/sub+4*j
+                let a = p*t.width/4+cx/4
+                let l = p*t.height/4+cy/4
+                let c = vp_coeff(pixels,start+cy*stride+cx,stride,cx,cy)
+                let mark = if t.av1 { t.av.tokens(c,p,t.above[a],t.left[l]) }
+                    else { t.writer.tokens(c,p,(t.above[a]+t.left[l]).to_u64()) }
+                t.above[a] = mark
+                t.left[l] = mark
+            }
+        }
+        start += stride*(t.height/sub)
+    }
+}
+
+fn vp9_frame(pixels: [u8],w: u64,h: u64) -> Vec<u8> fails { std.Malformed } {
+    if w%8 != 0 || h%8 != 0 || w > 4096 || pixels.len != w*h*3/2 { fail std.Malformed { at: 0 } }
+    let t = VpTile { writer: VpWriter {},above: Vec.zeroed_u8(w*3/4),left: Vec.zeroed_u8(h*3/4),width:w,height:h }
+    t.writer.bit(128,false)
+    for row in 0..(h+63)/64 {
+        for col in 0..(w+63)/64 { t.square(pixels,col*64,row*64,3) }
+    }
+    for _ in 0u64..32 { t.writer.bit(128,false) }
+    let header = BitSink { data: [],bits: 0 }
+    header.put(0x83498342,32) // profile 0, shown resilient keyframe, sync
+    header.put(0,4)
+    header.put(w-1,16)
+    header.put(h-1,16)
+    header.put(0,26) // render size, context, filter, lossless quantizer, segments, one tile row
+    if w > 448 { header.put(0,1) }
+    header.put(2,16)
+    while header.bits%8 != 0 { header.put(0,1) }
+    header.put(0,16) // compressed header keeps default probabilities
+    for b in t.writer.bytes { header.data.push(b) }
+    header.data.push(0)
+    move header.data
+}

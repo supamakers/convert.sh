@@ -1,7 +1,7 @@
 namespace convertsh
 
 /// Encode exactly the planar samples in the Y4M file, with an explicit movie clock.
-fn y4m_mp4(data: [u8]) -> Vec<u8> fails { ffv1.Error, avcenc.Error, mp4write.Error, std.Malformed } {
+fn y4m_mp4(data: [u8],audio: Option<mp4read.Audio>) -> Vec<u8> fails { ffv1.Error, avcenc.Error, mp4write.Error, std.Malformed } {
     let m = y4m_header(data)?
     let stride = m.size.byte_len()?+6
     let count = (data.len-m.start)/stride
@@ -20,40 +20,7 @@ fn y4m_mp4(data: [u8]) -> Vec<u8> fails { ffv1.Error, avcenc.Error, mp4write.Err
         packets.push(move packet)
         times.push(m.rate.time(i,1000))
     }
-    let output = mp4write.mux(m.size.width,m.size.height,config.view_of(),packets.view_of(),times.view_of(),m.rate.time(1,1000000000),.None)?
+    let output = mp4write.mux(m.size.width,m.size.height,config.view_of(),packets.view_of(),times.view_of(),m.rate.time(1,1000000000),audio)?
     if output.len() > 67108864 { fail std.Malformed { at: output.len() } }
     move output
-}
-
-/// Decode in bitstream order. Store by presentation timestamp so B-frames land in display order.
-fn avc_y4m(movie: mp4read.Movie) -> Vec<u8> fails { avc.Error, std.Malformed } {
-    let w = movie.width
-    let h = movie.height
-    let n = movie.packets.len()
-    if movie.audio.is_some() || n == 0 || n > 10000 || n != movie.times_ms.len() ||
-        w < 16 || w > 4096 || h < 16 || h > 4096 || (w|h)%2 != 0 { fail std.Malformed { at: 0 } }
-    let size = w*h*3/2
-    if (size+6)*n+128 > 67108864 { fail std.Malformed { at: 0 } }
-    let rate = rate_for_duration(movie.frame_ns)?
-    let decoder = avc.Decoder.new(movie.config.view_of(),w,h)?
-    let format = decoder.format()
-    if format.chroma != 1 || format.depth != 8 { fail std.Malformed { at: 0 } }
-    let slots: Vec<Vec<u8>> = []
-    for i in 0..n { slots.push([]) }
-    for i in 0..n {
-        let ms = movie.times_ms[i]
-        if ms > 20000000 { fail std.Malformed { at: i } }
-        let index = (ms*rate.num+500*rate.den)/(1000*rate.den)
-        if index >= n || !slots[index].is_empty() || rate.time(index,1000) != ms { fail std.Malformed { at: i } }
-        let pixels = decoder.decode(movie.packets[i].view_of())?
-        if pixels.len() != size { fail std.Malformed { at: i } }
-        slots[index] = move pixels
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str("YUV4MPEG2 W$w H$h F${rate.num}:${rate.den} Ip A1:1 C420jpeg XYSCSS=420JPEG\n")
-    for pixels in slots {
-        out.push_str("FRAME\n")
-        out.push_bytes(pixels.view_of())
-    }
-    out.into_vec()
 }

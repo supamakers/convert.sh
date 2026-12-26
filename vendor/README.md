@@ -15,7 +15,13 @@ We use a reduced workspace because the upstream MP4 packages combine in-memory A
 - `opusdec` contains the upstream production sources with an explicit clone of the comb filter parameters for Blood 0.0.23. `opus` contains the Ogg module and the decoding subset of `opus.blood`, limited to 64 MiB of mono or stereo PCM. The dynamic library loader and native adapter are excluded.
 - `webm` uses the upstream production sources with VP8 frame identification, IVF and WebM identifiers and keyframe validation added. It uses the local Opus packet reader.
 
-The build also fetches the pinned AVC encoder and decoder, AAC, Layer II and Layer III decoders, VP8 encoder and decoder, VP9 decoder, HEVC decoder and writer and shared helpers directly from that commit. The VP9 and HEVC implementations use the Blood task pool. No C adapters are built.
+The alpha.9 additions use the same pin and license.
+
+- `hevcinfo` uses the pure Annex B description, bit reader, NAL splitter and picture ordering functions from `hevc/src`. The host decoder and C bindings are excluded. The local limits are 64 MiB and one million pictures.
+- `mp4write/src/hevc.blood` exposes the upstream HEVC prefix, packet and configuration validators. The local MP4 reader distinguishes avc1, hvc1 and hev1. The Matroska reader now has a descriptor-independent video index. The WebM writer can emit Matroska and preserve an Opus track.
+- The local VP9 and AV1 writers use selected probability tables, scans, prediction and transform logic adapted from `vp9dec/src` and `av1dec/src`. The arithmetic writers and coefficient encoding run in Blood. The mono Opus encoder in `opusdec/src/encode.blood` shares the upstream CELT allocation, energy and pulse models with the decoder. The local Opus package wraps its packets in Ogg.
+
+The build also fetches the pinned AVC encoder and decoder, AAC, Layer II and Layer III decoders, VP8 encoder and decoder, VP9 and AV1 decoders, HEVC decoder and writer and shared helpers directly from that commit. The VP9, AV1 and HEVC implementations use the Blood task pool. No C adapters are built.
 
 The incremental FLAC signature verifier in `src/flac_checksum.blood` comes from `flac/md5.blood` in the locked Blood package. Only the namespace, header comment and visibility were adapted. See the [Blood license](../notices/Blood-MIT.txt).
 

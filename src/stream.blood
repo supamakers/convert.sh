@@ -67,7 +67,7 @@ fn discard_partial(path: str, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sy
 }
 
 fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: str) -> u64
-    needs { std.sys.Fs } fails { std.sys.IoError, ffv1.Error, aacenc.Error, aac.Error, mp4read.Error, mp4write.Error, mkvwrite.TrackError, mp3file.Error, flac.Error, std.Malformed } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, mkvread.Error, opus.Error, avc.Error, hevcdec.Error, ffv1.Error, aacenc.Error, aac.Error, mp4read.Error, mp4write.Error, mkvwrite.TrackError, mp3file.Error, flac.Error, std.Malformed } {
     let stat = std.sys.Fs.stat_fd(input)?
     if stat.kind != std.sys.FileKind.File || stat != expected || stat.len > PCM_LIMIT {
         fail std.sys.io(.Invalid,"")
@@ -75,13 +75,24 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
     let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
     let size = try {
         if src == "y4m" { write_mkv(input,output,stat.len)? }
+        else if src == "mkv" { stream_mkv(input,output,stat.len)? }
+        else if dst == "y4m" || dst == "hevc" { stream_movie(input,output,stat.len,dst == "hevc")? }
         else if dst == "mkv" { mp4_to_mkv(input,output,stat.len)? }
         else if streams_aac(src,dst) { stream_aac(input,output,stat.len,src,dst)? }
         else if src == "mp3" { stream_mp3(input,output,stat.len,dst)? }
         else if src == "flac" { stream_decode(input,output,stat.len,dst)? }
         else {
             let s = read_pcm(input,stat.len,src)?
-            if aac_target(dst) { encode_aac_file(input,output,s,src != "wav",dst)? }
+            if dst == "opus" {
+                if s.hz != 48000 || s.channels != 1 || s.bits != 16 || s.size > 67108000 {
+                    fail opus.Error { reason: "Opus encoding requires 48 kHz mono PCM16 within 64 MiB" }
+                }
+                let data = std.sys.Fs.read_exact_at(input,s.start,s.size)?
+                let pcm = std.bytes.Bytes.new()
+                little_pcm16(data.view_of(),s.bits,src != "wav",mut pcm)
+                let encoded = opus.encode_mono(pcm.view_of())?
+                std.sys.Fs.write_all(output,encoded.view_of())?
+            } else if aac_target(dst) { encode_aac_file(input,output,s,src != "wav",dst)? }
             else if dst == "mp3" { stream_mp3_encode(input,output,s,src != "wav")? }
             else if dst == "flac" { stream_flac(input,output,s,src != "wav")? }
             else { stream_pcm(input,output,s,src,dst)? }
@@ -100,7 +111,7 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
 }
 
 fn stream_file(input: str, output: str, stat: std.sys.Stat, src: str, dst: str) -> u64
-    needs { std.sys.Fs } fails { std.sys.IoError, ffv1.Error, aacenc.Error, aac.Error, mp4read.Error, mp4write.Error, mkvwrite.TrackError, mp3file.Error, flac.Error, std.Malformed } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, mkvread.Error, opus.Error, avc.Error, hevcdec.Error, ffv1.Error, aacenc.Error, aac.Error, mp4read.Error, mp4write.Error, mkvwrite.TrackError, mp3file.Error, flac.Error, std.Malformed } {
     let fd = std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
     let n = try {
         transfer(fd,stat,output,src,dst)?

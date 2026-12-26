@@ -8,7 +8,7 @@ convert.sh plan "sales.csv" --to jsonl
 convert.sh "sales.csv" --to jsonl
 ```
 
-One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.8 supports **55 canonical formats and 308 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
+One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.9 supports **55 canonical formats and 318 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
 
 ## Try the alpha
 
@@ -59,9 +59,9 @@ Run an installer only once. It refuses existing paths. For a custom location set
 | Audio | 12 | WAV, FLAC, AIFF and AU to each other, signed 16-bit or 24-bit PCM |
 | Video | 6 | Y4M ↔ MKV, Y4M ↔ MP4, MOV → Y4M, MKV → MP4 with optional AAC |
 | Compressed audio | 51 | MP3 and AAC decoding and encoding, MP4/MOV/MKV audio extraction, AAC ↔ M4A |
-| Video container | 3 | MP4 or MOV → MKV, MOV → MP4 with H.264 and optional AAC-LC |
-| WebM, IVF and Opus | 21 | WebM, IVF and Y4M interchange, Opus extraction from WebM and audio conversion from both WebM and Ogg Opus |
-| HEVC | 2 | Raw H.265 Annex B ↔ Y4M |
+| Video container | 3 | MP4 or MOV → MKV, MOV → MP4 with H.264 or HEVC and optional AAC-LC |
+| WebM, IVF and Opus | 28 | WebM, IVF and Y4M interchange, WebM ↔ MKV, WebM or IVF → MP4, Opus extraction, encoding and audio conversion |
+| HEVC | 5 | Raw H.265 Annex B ↔ Y4M or MP4, MOV → raw HEVC |
 | Ebooks | 6 | TXT → EPUB, EPUB → TXT, Markdown, JSON, JSONL or DOCX |
 | Captions | 2 | Simple SRT ↔ WebVTT |
 | Word and PowerPoint | 5 | DOCX and PPTX → TXT or Markdown, TXT → DOCX |
@@ -86,7 +86,7 @@ SVG input uses intrinsic dimensions or the viewBox. Paths, shapes, groups, trans
 
 ## Streaming limits
 
-Fifty routes accept regular input files up to 2 GiB. The converter holds file metadata, packet indexes and codec state in memory. Keep the input unchanged until the CLI returns success. A large output may exceed the input limit of the reverse route.
+55 routes accept regular input files up to 2 GiB. The converter holds file metadata, packet indexes and codec state in memory. Keep the input unchanged until the CLI returns success. A large output may exceed the input limit of the reverse route.
 
 | Input | Output | Directions |
 |---|---|---:|
@@ -95,24 +95,38 @@ Fifty routes accept regular input files up to 2 GiB. The converter holds file me
 | WAV, AIFF or AU | MP3, AAC or M4A | 9 |
 | AAC and M4A | Each other, WAV, AIFF, AU or FLAC | 10 |
 | MP4 or MOV | AAC, M4A, WAV, AIFF, AU or FLAC | 12 |
-| MP4 or MOV | MKV | 2 |
+| MP4 or MOV | MKV, Y4M or HEVC | 6 |
+| MKV | Y4M | 1 |
 | Y4M | MKV | 1 |
 
-AAC encoding from PCM uses two passes. AAC decoding and copying read one packet at a time. AAC-LC is limited to 500,000 packets. Decoded PCM is capped at 2 GiB. Indexed MP4 and MOV files require one media data box and a movie metadata box no larger than 64 MiB. H.264 remuxing accepts up to a million frames with at most 64 MiB per video packet and 1 MiB per audio packet. It validates the video before writing clusters and cues. Streaming Y4M → MKV encodes one FFV1 frame at a time and patches the segment size at completion.
+AAC encoding from PCM uses two passes. AAC decoding and copying read one packet at a time. AAC-LC is limited to 500,000 packets. Decoded PCM is capped at 2 GiB. Indexed MP4 and MOV files require one media data box and a movie metadata box no larger than 64 MiB. H.264 and HEVC remuxing accepts up to a million frames with at most 64 MiB per video packet and 1 MiB per audio packet. It validates the video before writing clusters and cues. Streaming Y4M → MKV encodes one FFV1 frame at a time and patches the segment size at completion.
 
-## WebM, Opus and H.265
+## Choosing a video or audio codec
 
 ```sh
 convert.sh "screen.webm" --to opus
 convert.sh "voice.opus" --to wav
 convert.sh "silent.webm" --to ivf
+convert.sh "frames.y4m" "lossless.webm" --codec vp9
+convert.sh plan "frames.y4m" "lossless.ivf" --codec av1
+convert.sh "frames.y4m" "lossless.ivf" --codec av1
+convert.sh "frames.y4m" "movie.mp4" --codec hevc
+convert.sh "screen.webm" "with-audio.mp4"
+convert.sh "screen.webm" "copied.mkv"
+convert.sh "mono48.wav" --to opus
 convert.sh "frames.y4m" --to hevc
 convert.sh "capture.h265" --to y4m
 ```
 
-WebM ↔ IVF copies supported silent constant-rate VP8 and VP9 streams. Use Y4M to decode 8-bit 4:2:0 clips with one displayed frame per packet. IVF decoding expects consecutively numbered frames starting at zero. Y4M → IVF or WebM encodes lossy VP8 keyframes at quality 85. Audio-bearing WebM is refused for video-only outputs. WebM → .opus copies Opus packets into Ogg. WebM with Opus or .opus files can be decoded to 48 kHz mono or stereo WAV, AU, AIFF or FLAC, or re-encoded to MP3, AAC or M4A. No new VP9 or Opus bitstream is encoded.
+**WebM and IVF.** For silent constant-rate VP8, VP9 or AV1, copy WebM ↔ IVF or decode to Y4M. Allow one displayed picture per packet. VP8 and VP9 IVF decoding expects consecutive timestamps from zero. These routes use a 64 MiB input limit and a 64 MiB decoded video limit. WebM with audio is refused for silent outputs.
 
-HEVC uses raw Annex B streams (.hevc, .h265 or .265). The decoder requires signaled frame timing and a stable format. The encoder uses progressive 8-bit 4:2:0 Y4M and the ultrafast, zero-latency preset. Encoding is lossy. MP4 and MOV video routes still require H.264. The WebM, IVF, Opus and HEVC paths use in-memory buffers with a 64 MiB input limit.
+**Lossless video.** Y4M → IVF or WebM defaults to lossy VP8 keyframes at quality 85. Append `--codec vp9` or `--codec av1` for experimental native lossless keyframes. Both preserve the input YUV samples. They encode every frame independently, so files can be large. Use progressive 8-bit YUV420 with both dimensions divisible by eight. VP9 profile 0 supports up to 4096 × 4096 and AV1 Main up to 4096 × 2304. These choices also work with `plan` and `--to`.
+
+**Keeping sound.** WebM ↔ MKV copies VP8, VP9 or AV1 and an optional synchronized Opus track. WebM → MP4 encodes H.264 from 8-bit YUV420 and converts Opus to AAC-LC. Both encodes are lossy. IVF → MP4 is silent. Extra tracks, audio gaps and incompatible start times can cause refusal. Check synchronization after conversion. Metadata is omitted.
+
+**Opus.** WebM → .opus copies Opus packets into Ogg. Decode WebM with Opus or .opus to 48 kHz mono or stereo WAV, AU, AIFF or FLAC, or re-encode to MP3, AAC or M4A. WAV, AIFF and AU → .opus uses an experimental, lossy, fullband CELT encoder with 2.5 ms packets at about 259 kbit/s before Ogg overhead. It accepts only mono 48 kHz signed 16-bit PCM. There is no automatic resampling or downmixing. Keep these files and decoded PCM within 64 MiB.
+
+**HEVC.** Use .hevc, .h265 or .265 for Annex B. Raw HEVC → MP4 repackages video with signaled timing, including reordered pictures. MP4/MOV → HEVC extracts the video without sound or container timing. Raw playback or another remux may require timing information in the bitstream. For silent Y4M → MP4 append `--codec hevc` to choose H.265 over the default H.264. Both are lossy. Raw HEVC and HEVC-in-MP4 encoding use the ultrafast, zero-latency preset. MOV is input only.
 
 ## MP3, AAC, MP4, MOV and MKV
 
@@ -137,9 +151,9 @@ convert.sh "frames.y4m" --to mp4
 | AAC ↔ M4A | Corresponding audio container | Copy AAC packets unchanged |
 | WAV, FLAC, AU, AIFF, AAC, M4A, MP4, MOV, MKV | MP3 | Experimental 320 kbit/s MPEG-1 Layer III. Video input uses one AAC track and omits video |
 | Y4M or FFV1 MKV | MP4 | Encode H.264 video and retain an optional AAC-LC track from MKV |
-| H.264 MKV or MOV | MP4 | Copy video and optional AAC-LC audio |
-| MP4, MOV or H.264 MKV | Y4M | Decode silent H.264 in presentation order |
-| MP4 or MOV | MKV | Copy H.264 video and optional AAC-LC audio without re-encoding |
+| H.264 MKV or H.264/HEVC MOV | MP4 | Copy video and optional AAC-LC audio. HEVC requires constant frame rate |
+| MP4, MOV or MKV | Y4M | Decode silent H.264 in presentation order. MP4 and MOV also accept HEVC, MKV also accepts FFV1 |
+| MP4 or MOV | MKV | Copy H.264 or HEVC video and optional AAC-LC audio without re-encoding |
 
 The MP3 encoder accepts mono or stereo at 32, 44.1 or 48 kHz. It reduces 24-bit PCM to 16 bits. This first implementation uses long blocks and a fixed bitrate. It passes synthetic tone, noise, channel separation and gapless length checks. Broadband material can have audible distortion. Keep the source and audition the result before use.
 
@@ -147,9 +161,9 @@ Use M4A when trimming matters. Raw AAC uses ADTS framing and cannot preserve gap
 
 **Streaming MP3.** MP3 → WAV, AIFF, AU or FLAC accepts up to 2 GiB of input and 2 GiB of decoded PCM. A first pass checks packet boundaries and gapless trimming. The second pass decodes in windows. Leading tags and the first frame must fit in 16 MiB. WAV, AIFF and AU → MP3 also stream up to 2 GiB of input. FLAC → MP3 and MP3 → AAC/M4A still require input and decoded PCM within 64 MiB each.
 
-**Video with audio.** Use nonfragmented MP4 or MOV with unrotated H.264 video and at most one AAC-LC audio track for video conversions. For MKV → MP4 the reader accepts H.264 or progressive FFV1 v3 YUV420 with one optional AAC-LC track. H.264 packets are copied. FFV1 is decoded and re-encoded as H.264 one frame at a time. Compressed packets remain in memory. FFV1 transcoding requires constant frame rate, at most 10,000 frames and output up to 64 MiB. See the streaming table for larger MP4 and MOV inputs.
+**Video with audio.** Use nonfragmented MP4 or MOV with unrotated H.264 or HEVC (hvc1 or hev1) video and at most one AAC-LC audio track for video conversions. For MKV → MP4 the reader accepts H.264 or progressive FFV1 v3 YUV420 with one optional AAC-LC track. H.264 packets are copied. FFV1 is decoded and re-encoded as H.264 one frame at a time. Compressed packets remain in memory. FFV1 transcoding requires constant frame rate, at most 10,000 frames and output up to 64 MiB. See the streaming table for larger MP4 and MOV inputs.
 
-MKV input requires a finite Matroska segment, a default frame duration, millisecond timestamps and unlaced video SimpleBlocks. Audio must start at zero before any declared codec delay. Other codecs, extra tracks, subtitles or unusual edit lists may cause refusal. Use M4A to preserve supported AAC timing gaps. Track copies use millisecond timestamps. Check sync against the presentation timeline, since some readers expose AAC priming samples with negative timestamps. Metadata and chapters are omitted. Y4M cannot carry audio and conversions to Y4M reject movies with sound.
+For FFV1 or AVC, MKV input requires a finite Matroska segment, a default frame duration, millisecond timestamps and unlaced video SimpleBlocks. Audio must start at zero before any declared codec delay. Other codecs, extra tracks, subtitles or unusual edit lists may cause refusal. Use M4A to preserve supported AAC timing gaps. Track copies use millisecond timestamps. Check sync against the presentation timeline, since some readers expose AAC priming samples with negative timestamps. Metadata and chapters are omitted. Y4M cannot carry audio and conversions to Y4M reject movies with sound.
 
 ## Lossless media
 
@@ -168,7 +182,7 @@ Y4M carries silent video. The writer encodes lossless FFV1 v3 keyframes with sli
 
 - Use progressive, square-pixel, 8-bit planar 4:2:0 video with even dimensions of 16–4,096 pixels per axis. Y4M requires explicit `Ip`, `C420jpeg` or `C420`, and plain frame markers. The output assumes square pixels and JPEG chroma placement. Color, aspect and other metadata can be lost. Some readers warn that the FFV1 sample aspect ratio is unspecified.
 - Use integer rates from 1 to 120 fps, or multiples of 1000/1001 up to 120000/1001. Each packet timestamp is rounded independently to milliseconds. The Y4M routes require the expected presentation timeline starting at zero. Variable frame rates and live streams are unsupported on these routes.
-- Y4M → MKV accepts up to 2 GiB and a million frames. Other Y4M routes limit the raw stream to 64 MiB and 10,000 frames. A compressed clip can exceed the limit when decoded.
+- Y4M → MKV and silent MP4, MOV or MKV → Y4M accept up to 2 GiB of input and one million frames. Y4M output is capped at 2 GiB. Reverse conversions index packet locations and decode one packet at a time. Other Y4M routes retain the 64 MiB and 10,000-frame limits.
 
 ## Ebooks
 
@@ -204,7 +218,7 @@ CSV, TSV and JSONL require one worksheet. Multiple sheets return `multiple_sheet
 
 ## Limits worth checking
 
-- This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB on the 50 streaming routes above, 64 MiB on other audio, video, image, archive and PDF routes, and 8 MiB otherwise. Decoded audio on non-streaming MPEG routes and expanded byte streams are capped at 64 MiB. Peak RAM can exceed these limits.
+- This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB on the 55 streaming routes above, 64 MiB on other audio, video, image, archive and PDF routes, and 8 MiB otherwise. Decoded audio on non-streaming MPEG routes and expanded byte streams are capped at 64 MiB. Peak RAM can exceed these limits.
 - The CLI creates outputs exclusively with private permissions and refuses final-component input symlinks. Parent directories must already exist. Interruption or disk failure during a write may leave an incomplete new file. Verify contents before deleting any originals.
 - Raster conversion uses 8-bit channels and at most 16,777,216 pixels. It takes the first frame and ignores orientation, metadata and color profiles. JPEG is lossy at quality 90. JPEG and Netpbm require opaque input. GIF output is exact and limited to a representable palette of at most 256 colors. PBM thresholds luminance at 128. PGM writes grayscale. Farbfeld expands each channel to 16 bits.
 - PDF extraction is limited to compatible text streams without OCR or complete font mapping. Review the text.
@@ -224,6 +238,6 @@ python3 tests/verify.py
 python3 tests/streaming.py
 ```
 
-The build runs type checking, lint and Blood tests. The independent test harness uses Python 3, the Office libraries in `tests/requirements.txt`, FFmpeg (with libx264, libx265, libvpx, libopus and libmp3lame), FFprobe and zstd for fixtures and reference decoding. It runs the converter with an empty executable search path, compares actual coverage to the CLI registry and tests installation under a temporary prefix. The separate POSIX streaming suite needs about 2 GiB of temporary storage. It compares a six-minute variable-bitrate MP3 with independent decoding, checks AAC trimming and packet copies, compares large video frames and packet hashes, verifies sample hashes across large conversions and tests cleanup after a write failure. The archive includes the [upstream notices](notices/).
+The build runs type checking, lint and Blood tests. The independent test harness uses Python 3, the Office libraries in `tests/requirements.txt`, FFmpeg (with libx264, libx265, libvpx, libaom-av1, libvorbis, libopus and libmp3lame), FFprobe and zstd for fixtures and reference decoding. It runs the converter with an empty executable search path, compares actual coverage to the CLI registry and tests installation under a temporary prefix. The separate POSIX streaming suite needs about 3 GiB of temporary storage. It compares a six-minute variable-bitrate MP3 with independent decoding, checks AAC trimming and packet copies, compares large video frames and packet hashes, verifies sample hashes across large conversions and tests cleanup after a write failure. The archive includes the [upstream notices](notices/).
 
 The project uses the [MIT license](LICENSE). See the [Bloodmpeg source notes](vendor/README.md) for third-party code, version pins and local adaptations.

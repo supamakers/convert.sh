@@ -7,12 +7,13 @@ fn mp4_to_mkv(input: std.os.Fd, output: std.os.Fd, length: u64) needs { std.sys.
     let packets = move idx.video
     let sound = move idx.sound
     let movie = move idx.movie
-    let mp4read.Movie { width,height,config,times_ms,frame_ns,audio,.. } = move movie
+    let mp4read.Movie { width,height,config,hevc_tag,times_ms,frame_ns,audio,.. } = move movie
     if config.len() < 5 || packets.is_empty() || packets.len() != times_ms.len() { fail std.Malformed { at: 0 } }
-    let prefix = (config[4] & 3).to_u64()+1
+    let hevc = hevc_tag != ""
+    let prefix = if hevc { mp4write.hevc_prefix(config.view_of())? } else { (config[4] & 3).to_u64()+1 }
     let tracks: Vec<mkvwrite.TrackInfo> = []
     tracks.push(mkvwrite.TrackInfo {
-        kind: 1, codec: "V_MPEG4/ISO/AVC", private: move config, width,height,
+        kind: 1, codec: if hevc { "V_MPEGH/ISO/HEVC" } else { "V_MPEG4/ISO/AVC" }, private: move config, width,height,
         rate: 0,channels: 0,bit_depth: 0,default_ns: frame_ns,delay_ns: 0,preroll_ns: 0
     })
     let frames: Vec<mkvwrite.FrameInfo> = []
@@ -21,8 +22,14 @@ fn mp4_to_mkv(input: std.os.Fd, output: std.os.Fd, length: u64) needs { std.sys.
     for i in 0..videos {
         let s = packets[i]
         let data = std.sys.Fs.read_exact_at(input,s.at,s.size)?
-        mp4read.check_video_packet(data.view_of(),tracks[0].private.view_of())?
-        let key = mp4write.is_key(data.view_of(),prefix)?
+        let key = if hevc {
+            let kinds = mp4write.hevc_kinds(data.view_of(),prefix)?
+            if i == 0 { mp4write.check_hevc_config(tracks[0].private.view_of(),hevc_tag == "hvc1",kinds)? }
+            (kinds & 0x3F0000) != 0
+        } else {
+            mp4read.check_video_packet(data.view_of(),tracks[0].private.view_of())?
+            mp4write.is_key(data.view_of(),prefix)?
+        }
         if i == 0 && !key { fail std.Malformed { at: 0 } }
         frames.push(mkvwrite.FrameInfo {
             track: 0,time_ms: times_ms[i],len: s.size,key,discard_ns: 0,duration_ms: 0

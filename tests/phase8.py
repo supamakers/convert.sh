@@ -245,6 +245,10 @@ def large_media(call, decoded_hash):
         )
 
     assert digest("large-ffv1.mkv") == digest("large.y4m")
+    assert call("large-ffv1.mkv", "back-ffv1.y4m")["bytes"] > 67108864
+    assert digest("back-ffv1.y4m") == digest("large.y4m")
+    call("large-ffv1.mkv", "partial.y4m", code=3, limited=True)
+    assert not Path("partial.y4m").exists()
     ff(
         "-i",
         "large.y4m",
@@ -263,6 +267,17 @@ def large_media(call, decoded_hash):
         "over.mp4",
     )
     assert Path("over.mp4").stat().st_size > 67108864
+    # Exercise both large reverse paths, including an output write failure.
+    for ext in ["mp4", "mov"]:
+        src = f"video-only.{ext}"
+        dest = src + ".y4m"
+        ff("-i", "over.mp4", "-an", "-c:v", "copy", src)
+        assert Path(src).stat().st_size > 67108864
+        assert call(src, dest)["bytes"] > 67108864
+        assert digest(dest) == digest("large.y4m")
+        call(src, "partial.y4m", code=3, limited=True)
+        assert not Path("partial.y4m").exists()
+    print("Large MP4 and MOV reverse decoding and partial-write cleanup OK")
     call("over.mp4", "over.mkv")
     assert digest("over.mkv") == digest("over.mp4")
     call("over.mp4", "over.m4a")

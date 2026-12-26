@@ -34,3 +34,20 @@ pub fn decode(data: [u8]) -> (u16,Vec<u8>) fails { Error } {
     refuse(channels > 2,"expected mono or stereo Opus")?
     (channels.to_u16(),kept.to_vec())
 }
+
+/// 48 kHz signed little-endian PCM16 to fullband mono CELT.
+pub fn encode_mono(pcm: [u8]) -> Vec<u8> fails { Error } {
+    let packets = try { opusdec.encode_mono(pcm)? } catch {
+        opusdec.Error { reason } => fail Error { reason: reason.clone() },
+    }
+    let head = std.bytes.Bytes.new()
+    head.push_str("OpusHead")
+    head.push_byte(1)
+    head.push_byte(1)
+    head.push_u16_le(120)
+    head.push_u32_le(48000)
+    head.push_u16_le(0)
+    head.push_byte(0)
+    let padding = packets.len()*120-120-pcm.len/2
+    remux(Packets { head: head.into_vec(),packets: move packets,samples: [],skip:120,padding })?
+}

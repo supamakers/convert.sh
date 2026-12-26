@@ -35,25 +35,34 @@ fn mkv_mp4(data: [u8]) -> Vec<u8>
     move output
 }
 
-fn read_mkv(b: [u8]) -> Vec<u8> fails { mkvread.Error, avc.Error, ffv1.Error, std.Malformed } {
-    let m = mkvread.parse(b)?
-    if m.audio.is_some() { fail mkvread.Error { at: 0, reason: "Y4M cannot preserve audio. Choose MP4." } }
-    if m.avc {
-        return avc_y4m(mp4read.Movie { width: m.width, height: m.height, config: move m.config,
-            packets: move m.packets, times_ms: move m.times_ms, frame_ns: m.frame_ns, audio: .None })?
+fn stream_mkv(input: std.os.Fd,output: std.os.Fd,length: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError,mkvread.Error,mp4read.Error,avc.Error,ffv1.Error,std.Malformed } {
+    let scan = mkvread.VideoScan.new()
+    let buf = std.bytes.Bytes.new()
+    while scan.at < length {
+        read_block(input,scan.at,std.num.min(length-scan.at,scan.want),mut buf)?
+        scan.step(buf.view_of(),length)?
     }
-    let size = ffv1.Size { width: m.width, height: m.height }
-    let rate = rate_for_duration(m.frame_ns)?
-    let decoder = ffv1.Decoder.new(size,m.config.view_of())?
-    let n = m.packets.len()
-    if n > 10000 || (decoder.frame_bytes()+6)*n+128 > 67108864 { fail std.Malformed { at: 0 } }
-    let out = std.bytes.Bytes.new()
-    out.push_str("YUV4MPEG2 W${m.width} H${m.height} F${rate.num}:${rate.den} Ip A1:1 C420jpeg XYSCSS=420JPEG\n")
+    let (h264,idx) = mkvread.finish_video(move scan)?
+    let w = idx.movie.width
+    let h = idx.movie.height
+    if h264 {
+        if w < 16 || h < 16 || w > 4096 || h > 4096 || (w|h)%2 != 0 { fail std.Malformed { at: 0 } }
+        return stream_avc(input,output,idx)?
+    }
+    let rate = rate_for_duration(idx.movie.frame_ns)?
+    let size = ffv1.Size { width:w,height:h }
+    let decoder = ffv1.Decoder.new(size,idx.movie.config.view_of())?
+    let n = idx.video.len()
+    let line = "YUV4MPEG2 W$w H$h F${rate.num}:${rate.den} Ip A1:1 C420jpeg XYSCSS=420JPEG\n"
+    if (decoder.frame_bytes()+6)*n+line.len() > PCM_LIMIT { fail std.Malformed { at: 0 } }
+    std.sys.Fs.write_all(output,std.bytes.of_str(line))?
     for i in 0..n {
-        if m.times_ms[i] != rate.time(i,1000) { fail std.Malformed { at: i } }
-        let raw = decoder.decode(m.packets[i].view_of())?
-        out.push_str("FRAME\n")
-        out.push_bytes(raw.view_of())
+        if idx.movie.times_ms[i] != rate.time(i,1000) { fail std.Malformed { at:i } }
+        let s = idx.video[i]
+        read_block(input,s.at,s.size,mut buf)?
+        let raw = decoder.decode(buf.view_of())?
+        std.sys.Fs.write_all(output,b"FRAME\n")?
+        std.sys.Fs.write_all(output,raw.view_of())?
     }
-    out.into_vec()
 }

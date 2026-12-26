@@ -52,3 +52,23 @@ fn hevc_decode(b: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { hevcdec.Err
     if frames == 0 { fail std.Malformed { at: 0 } }
     move out
 }
+
+/// Annex B has no per-picture timestamps. Recover display order from
+/// picture order counts and use the rational frame rate in the stream.
+fn wrap_hevc(data: [u8]) -> Vec<u8> fails { hevcinfo.Error,mp4write.Error,std.Malformed } {
+    let d = hevcinfo.describe(data)?
+    let n = d.packets.len()
+    if d.rate_num == 0 || d.rate_den == 0 || n != d.places.len() {
+        fail hevcinfo.Error { reason: "HEVC stream lacks usable timing" }
+    }
+    let offsets: Vec<i64> = []
+    for i in 0..n { offsets.push((d.places[i].to_i64()-i.to_i64())*d.rate_den.to_i64()) }
+    let video = mp4write.HevcVideo {
+        width:d.width,height:d.height,tag:"hev1",config:move d.config,extra:[],
+        scale:d.rate_num,packets:move d.packets,deltas:Vec.filled<u64>(n,d.rate_den),
+        offsets,keys:move d.keys,wait:0,from:0,length:n*d.rate_den,matrix:[]
+    }
+    let bytes = mp4write.mux_hevc(video,.None)?
+    if bytes.len() > 67108864 { fail std.Malformed { at: 0 } }
+    move bytes
+}

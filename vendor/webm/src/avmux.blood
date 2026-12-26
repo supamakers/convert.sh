@@ -40,10 +40,10 @@ priv struct Group { first: u64, end: u64, cue: Option<u64> }
 pub fn mux_opus(ivf: [u8], ogg: [u8]) -> Vec<u8> fails { Error } {
     let v = read_ivf(ivf)?
     let audio = try { opus.demux(ogg)? } catch { opus.Error { reason } => fail Error { reason: "Opus: $reason" } }
-    write_av(v, audio)?
+    write_av(v, audio, "webm")?
 }
 
-priv fn write_av(v: Video, audio: opus.Packets) -> Vec<u8> fails { Error } {
+priv fn write_av(v: Video, audio: opus.Packets, doctype: str) -> Vec<u8> fails { Error } {
     let kept = kept_packets(audio)?
     let frames = prepare(v)?
     let items = interleave(frames, v.rate, audio, kept)
@@ -71,7 +71,7 @@ priv fn write_av(v: Video, audio: opus.Packets) -> Vec<u8> fails { Error } {
     let size = cues_at + element_len(4, cues.len())
 
     let out = std.bytes.Bytes.with_capacity(size + 64)
-    push_front(mut out, size, tracks_at, cues_at, info, tracks)
+    push_front(mut out, size, tracks_at, cues_at, info, tracks, doctype)
     for n in 0..groups.len() {
         let g = groups[n]
         let start = items[g.first].at
@@ -213,4 +213,14 @@ priv fn sample_ms(samples: u64) -> u64 {
 /// Samples at 48 kHz in nanoseconds, to the nearest.
 priv fn samples_ns(samples: u64) -> u64 {
     (samples * NS_PER_S + OPUS_RATE / 2) / OPUS_RATE
+}
+
+/// Write fresh cues and cluster offsets for either EBML document type.
+/// Require one synchronized Opus stream whenever there is audio.
+pub fn rewrap(data: [u8], matroska: bool) -> Vec<u8> fails { Error } {
+    let kind = if matroska { "matroska" } else { "webm" }
+    if !has_audio(data)? { return write_webm(read_webm(data,false)?,kind)? }
+    let ogg = extract_opus(data)?
+    let audio = try { opus.demux(ogg.view_of())? } catch { opus.Error { reason } => fail Error { reason: reason.clone() } }
+    write_av(read_webm(data,true)?,audio,kind)?
 }

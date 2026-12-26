@@ -1,14 +1,16 @@
 Package {
     name: "convertsh"
-    version: "0.1.0-alpha.8"
+    version: "0.1.0-alpha.9"
     entry: "convertsh.main"
     deps: [
+        Dep { name: "hevcinfo", caps: [] }
         Dep { name: "webm", caps: [] }
         Dep { name: "opus", caps: [] }
         Dep { name: "vp8enc", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "vp8enc" }, caps: [] }
         Dep { name: "vp8dec", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "vp8dec" }, caps: [] }
         Dep { name: "vp9dec", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "vp9dec" }, caps: [.Scheduler] }
         Dep { name: "hevcdec", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "hevcdec" }, caps: [.Scheduler] }
+        Dep { name: "av1dec", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "av1dec" }, caps: [.Scheduler] }
         Dep { name: "hevcwrite", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "hevcwrite" }, caps: [.Scheduler] }
         Dep { name: "toml", source: .Blood, caps: [] }
         Dep { name: "csv", source: .Blood, caps: [] }
