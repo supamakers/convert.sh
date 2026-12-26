@@ -66,6 +66,8 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
     let src = extension(input)
     let dst = extension(output)
     let engine = engine_for(src, dst)
+    // An animated PNG often uses the same extension as its still output.
+    if frame > 0 && src == "png" && dst == "png" { engine = "blood.image" }
     if frame > 0 && (engine != "blood.image" || dst == "zip") {
         return report("unsupported","",output,0,"Select a frame or page only for a still image output.",2)?
     }
@@ -159,7 +161,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
         return 0
     }
     if n == 1 && args[0] == "--help" {
-        std.sys.Stdio.write_out("convert.sh $VERSION\n\n  convert.sh INPUT OUTPUT [--codec vp8|vp9|av1|hevc]\n  convert.sh INPUT OUTPUT.png [--frame N] (GIF or WebP, starts at 1)\n  convert.sh INPUT.tiff OUTPUT.png [--page N] (starts at 1)\n  convert.sh INPUT OUTPUT.zip (all GIF or WebP frames, or all TIFF pages)\n  convert.sh INPUT --to EXT\n  convert.sh plan INPUT OUTPUT\n  convert.sh doctor\n  convert.sh formats [--from EXT]\n  convert.sh --version\n\nResults are JSON. Existing outputs are never overwritten.\n")?
+        std.sys.Stdio.write_out("convert.sh $VERSION\n\n  convert.sh INPUT OUTPUT [--codec vp8|vp9|av1|hevc]\n  convert.sh INPUT OUTPUT.png [--frame N] (GIF, WebP or APNG, starts at 1)\n  convert.sh INPUT.tiff OUTPUT.png [--page N] (starts at 1)\n  convert.sh INPUT OUTPUT.zip (all GIF, WebP or PNG frames, or all TIFF pages)\n  convert.sh INPUT --to EXT\n  convert.sh plan INPUT OUTPUT\n  convert.sh doctor\n  convert.sh formats [--from EXT]\n  convert.sh --version\n\nResults are JSON. Existing outputs are never overwritten.\n")?
         return 0
     }
     if n > 0 && args[0] == "formats" && (n == 1 || (n == 3 && args[1] == "--from")) {
@@ -176,8 +178,8 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
     if n >= first+4 && (args[n-2] == "--frame" || args[n-2] == "--page") {
         let page = args[n-2] == "--page"
         let src = extension(args[first])
-        if (page && src != "tiff") || (!page && !has(["gif","webp"],src)) {
-            return report("unsupported","","",0,"Use --page for TIFF or --frame for GIF and WebP.",2)?
+        if (page && src != "tiff") || (!page && !has(["gif","webp","png","apng"],src)) {
+            return report("unsupported","","",0,"Use --page for TIFF or --frame for GIF, WebP or animated PNG.",2)?
         }
         let value = args[n-1]
         for i in 0..value.len() {

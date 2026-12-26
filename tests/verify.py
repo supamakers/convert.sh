@@ -202,7 +202,9 @@ def all_images():
         '<svg width="97" height="65" xmlns="http://www.w3.org/2000/svg"><rect width="97" height="65" fill="black"/><rect width="48" height="65" fill="white"/></svg>'
     )
     ff("-i", "grid.ppm", "-compression_algo", "lzw", "grid.tiff")
-    for src in group + ["svg", "tiff"]:
+    for ext in ["pgm", "pbm"]:
+        convert("grid.ppm", "grid." + ext)
+    for src in group + ["svg", "tiff", "pgm", "pbm"]:
         if src == "svg":
             expected = (bytes([255]) * 4 * 48 + bytes([0, 0, 0, 255]) * 49) * 65
         elif src == "ff":
@@ -267,7 +269,7 @@ def all_images():
     Path("wide.svg").write_text('<svg width="257" height="1"/>')
     convert("wide.svg", "wide.ico", 5)
     print(
-        "145 still image routes, gradients, transparency, dimensions and unsupported SVG elements OK"
+        "169 still image routes, gradients, transparency, dimensions and unsupported SVG elements OK"
     )
 
 
@@ -455,6 +457,9 @@ with tempfile.TemporaryDirectory() as d:
     import phase12
 
     phase12.check(exe, exercise, convert, ff)
+    import phase13
+
+    phase13.check(exe, exercise, convert, ff)
     agent_flow()
     catalog = json.loads(subprocess.check_output([exe, "formats"]))
     declared = {

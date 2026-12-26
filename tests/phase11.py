@@ -65,7 +65,7 @@ def check(exe, exercise, convert, ff):
         run("anim11.gif", "missing11.png", "--frame", n, code=5 if n == "6" else 2)
         assert not Path("missing11.png").exists()
     run("anim11.gif", "single11.zip", "--frame", "1", code=2)
-    run("anim11.png", "invalid11.webp", "--frame", "1", code=2)
+    run("quiet11.jpg", "invalid11.webp", "--frame", "1", code=2)
     Path("short11.gif").write_bytes(Path("anim11.gif").read_bytes()[:-9])
     convert("short11.gif", "short11.zip", 5)
     assert not Path("short11.zip").exists()

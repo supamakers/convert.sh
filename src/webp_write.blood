@@ -1,0 +1,99 @@
+namespace convertsh
+
+/// A WebP frame can replace an even-aligned rectangle. Compare composed
+/// GIF canvases so that disposal and transparent pixels survive the copy.
+fn changed_webp(frame: view image.Image,prev: [u8]) -> (u64,u64,Vec<u8>) fails { image.Error } {
+    let w = frame.w.to_u64()
+    let h = frame.h.to_u64()
+    if prev.len == 0 { return (0,0,image.webp_encode(frame)?) }
+    let left = w
+    let top = h
+    let right = 0u64
+    let bottom = 0u64
+    let b = frame.pixels.view_of()
+    for y in 0..h {
+        for x in 0..w {
+            let pos = (y*w+x)*4
+            if std.bytes.load_u32_le(b,pos) == std.bytes.load_u32_le(prev,pos) { continue }
+            left = std.num.min(left,x)
+            right = std.num.max(right,x+1)
+            top = std.num.min(top,y)
+            bottom = y+1
+        }
+    }
+    // An identical frame still has a duration. Encode one unchanged pixel.
+    if right == 0 { left = 0; top = 0; right = 1; bottom = 1 }
+    left -= left%2
+    top -= top%2
+    if left == 0 && top == 0 && right == w && bottom == h {
+        return (0,0,image.webp_encode(frame)?)
+    }
+    let pixels = Vec.with_capacity_u8((right-left)*(bottom-top)*4)
+    for y in top..bottom { pixels.push_bytes(b[(y*w+left)*4..(y*w+right)*4]) }
+    let patch = image.Image { w:(right-left).to_u32(),h:(bottom-top).to_u32(),pixels:move pixels }
+    (left,top,image.webp_encode(patch)?)
+}
+
+fn webp_field(mut out: std.bytes.Bytes,v: u64) {
+    out.push_u16_le((v&65535).to_u16())
+    out.push_byte((v >> 16).to_u8())
+}
+
+fn gif_webp(data: [u8]) -> Vec<u8> fails { image.Error,std.Malformed } {
+    let reader = image.gif_open(data,image.Caps { max_pixels:16777216 })?
+    let w = reader.frame().w.to_u64()
+    let h = reader.frame().h.to_u64()
+    let prev: Vec<u8> = []
+    let frames = std.bytes.Bytes.new()
+    let count = 0u64
+    let flags = 2u32
+    while image.gif_next(data,mut reader)? is .Some(info) {
+        count += 1
+        check_canvas(reader,count)?
+        let (x,y,packet) = changed_webp(reader.frame(),prev.view_of())?
+        let b = packet.view_of()
+        if b.len < 25 || !std.bytes.eq(b[12..16],"VP8L") || b[20] != 47 { fail std.Malformed { at:count } }
+        let dimensions = std.bytes.load_u32_le(b,21)
+        if dimensions&0x10000000 != 0 { flags = flags | 16 }
+        // The VP8L chunk, including any padding, is already RIFF-compatible.
+        if frames.len()+packet.len()+60 > ARCHIVE_CAP { fail std.Malformed { at:count } }
+        frames.push_str("ANMF")
+        frames.push_u32_le((packet.len()+4).to_u32())
+        webp_field(mut frames,x/2)
+        webp_field(mut frames,y/2)
+        webp_field(mut frames,(dimensions&16383).to_u64())
+        webp_field(mut frames,((dimensions >> 14)&16383).to_u64())
+        webp_field(mut frames,info.delay_ms.to_u64())
+        frames.push_byte(2)
+        frames.push_bytes(b[12..])
+        prev.clear()
+        prev.push_bytes(reader.frame().pixels.view_of())
+    }
+    if count == 0 { fail std.Malformed { at:0 } }
+    if count == 1 {
+        // A still needs no animation wrapper. Reuse its encoded payload.
+        let still = std.bytes.Bytes.new()
+        still.push_str("RIFF")
+        still.push_u32_le((frames.len()-20).to_u32())
+        still.push_str("WEBP")
+        still.push_bytes(frames.view_of()[24..])
+        return still.into_vec()
+    }
+    // GIF stores repetitions after the first play. WebP counts total plays.
+    let loops = if reader.loop_count() is .Some(n) { if n == 0 { 0u32 } else { n+1 } } else { 1u32 }
+    if loops > 65535 { fail std.Malformed { at:0 } }
+    let out = std.bytes.Bytes.with_capacity(44+frames.len())
+    out.push_str("RIFF")
+    out.push_u32_le((36+frames.len()).to_u32())
+    out.push_str("WEBPVP8X")
+    out.push_u32_le(10)
+    out.push_u32_le(flags)
+    webp_field(mut out,w-1)
+    webp_field(mut out,h-1)
+    out.push_str("ANIM")
+    out.push_u32_le(6)
+    out.push_u32_le(0)
+    out.push_u16_le(loops.to_u16())
+    out.push_bytes(frames.view_of())
+    out.into_vec()
+}

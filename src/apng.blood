@@ -1,0 +1,213 @@
+namespace convertsh
+
+/// Each APNG frame uses the PNG header's color model and its own
+/// compressed stream. Index the ranges first, including skipped frames,
+/// so a bad sequence or truncated tail cannot produce a partial export.
+@derive(Copy)
+struct PngControl {
+    w: u64, h: u64, x: u64, y: u64
+    num: u16, den: u16
+    dispose: u8, blend: u8
+    first: u64, end: u64
+    idat: bool
+}
+
+struct PngAnimation {
+    w: u64, h: u64
+    shared: Vec<u8> = []
+    frames: Vec<PngControl> = []
+    loops: u32 = 0
+}
+
+fn png_number(b: [u8],at: u64) -> u64 { std.bytes.load_u32_be(b,at).to_u64() }
+
+fn png_animation(b: [u8]) -> PngAnimation fails { image.Error,std.Malformed } {
+    if b.len < 33 || !std.bytes.eq(b[..8],b"\x89PNG\r\n\x1a\n") || png_number(b,8) != 13 ||
+        !std.bytes.eq(b[12..16],"IHDR") { fail std.Malformed { at:0 } }
+    image.png_chunk(b,8)?.check_crc(b)?
+    let w = png_number(b,16)
+    let h = png_number(b,20)
+    if w == 0 || h == 0 || w*h > 16777216 { fail std.Malformed { at:16 } }
+    let anim = PngAnimation { w,h }
+    let at = 33u64
+    let count = 0u64
+    let sequence = 0u64
+    let declared = 0u64
+    let idat = false
+    let ended = false
+    let palette = false
+    let transparency = false
+    while at < b.len {
+        count += 1
+        if count > 65536 { fail std.Malformed { at } }
+        let chunk = image.png_chunk(b,at)?
+        chunk.check_crc(b)?
+        let size = png_number(b,at)
+        let kind = b[at+4..at+8]
+        let pos = at+8
+        let next = pos+size+4
+        let n = anim.frames.len()
+        if std.bytes.eq(kind,"acTL") {
+            if size != 8 || idat || declared != 0 { fail std.Malformed { at } }
+            declared = png_number(b,pos)
+            if declared == 0 || declared > 4095 || w*h*declared > 268435456 { fail std.Malformed { at } }
+            anim.loops = std.bytes.load_u32_be(b,pos+4)
+        } else if std.bytes.eq(kind,"PLTE") || std.bytes.eq(kind,"tRNS") {
+            if idat || size > 768 { fail std.Malformed { at } }
+            if std.bytes.eq(kind,"PLTE") {
+                if palette || transparency { fail std.Malformed { at } }
+                palette = true
+            } else {
+                if transparency { fail std.Malformed { at } }
+                transparency = true
+            }
+            anim.shared.push_bytes(b[at..next])
+        } else if std.bytes.eq(kind,"fcTL") {
+            if size != 26 || n >= declared || png_number(b,pos) != sequence ||
+                (n > 0 && anim.frames[n-1].end == 0) { fail std.Malformed { at } }
+            sequence += 1
+            let fw = png_number(b,pos+4)
+            let fh = png_number(b,pos+8)
+            let x = png_number(b,pos+12)
+            let y = png_number(b,pos+16)
+            let num = std.bytes.load_u16_be(b,pos+20)
+            let den = std.bytes.load_u16_be(b,pos+22)
+            let dispose = b[pos+24]
+            let blend = b[pos+25]
+            if fw == 0 || fh == 0 || x+fw > w || y+fh > h || dispose > 2 || blend > 1 ||
+                (!idat && (fw != w || fh != h)) { fail std.Malformed { at } }
+            anim.frames.push(PngControl { w:fw,h:fh,x,y,num,den:if den == 0 { 100 } else { den },
+                dispose,blend,first:next,end:0,idat:!idat })
+        } else if std.bytes.eq(kind,"IDAT") {
+            if ended || (n > 0 && !anim.frames[n-1].idat) { fail std.Malformed { at } }
+            idat = true
+            // Without a preceding fcTL this is the fallback poster only.
+            if n > 0 { anim.frames[n-1].end = next }
+        } else if std.bytes.eq(kind,"fdAT") {
+            if size < 4 || !idat || n == 0 || anim.frames[n-1].idat || png_number(b,pos) != sequence {
+                fail std.Malformed { at }
+            }
+            sequence += 1
+            anim.frames[n-1].end = next
+        } else if std.bytes.eq(kind,"IEND") {
+            if size != 0 || next != b.len || !idat || n != declared ||
+                (n > 0 && anim.frames[n-1].end == 0) { fail std.Malformed { at } }
+            return move anim
+        } else if kind[0]&32 == 0 { fail std.Malformed { at } }
+        if idat && !std.bytes.eq(kind,"IDAT") { ended = true }
+        at = next
+    }
+    fail std.Malformed { at }
+}
+
+fn png_part(mut out: std.bytes.Bytes,kind: str,data: [u8]) {
+    out.push_u32_be(data.len.to_u32())
+    let start = out.len()
+    out.push_str(kind)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[start..])
+    out.push_u32_be(crc)
+}
+
+/// Rebuild just this subimage so the native PNG decoder handles filters,
+/// interlacing, packed samples, palettes and transparency.
+fn png_patch(b: [u8],shared: [u8],f: PngControl) -> image.Image fails { image.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b[..8])
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(f.w.to_u32())
+    header.push_u32_be(f.h.to_u32())
+    header.push_bytes(b[24..29])
+    png_part(mut out,"IHDR",header.view_of())
+    out.push_bytes(shared)
+    let at = f.first
+    while at < f.end {
+        let stop = at+8+png_number(b,at)
+        let kind = b[at+4..at+8]
+        if std.bytes.eq(kind,"IDAT") { out.push_bytes(b[at..stop+4]) }
+        if std.bytes.eq(kind,"fdAT") { png_part(mut out,"IDAT",b[at+12..stop]) }
+        at = stop+4
+    }
+    png_part(mut out,"IEND",[])
+    image.decode(out.view_of(),image.Caps { max_pixels:f.w*f.h })?
+}
+
+/// Straight-alpha SOURCE or OVER. Save only the affected rectangle for
+/// PREVIOUS disposal. A transparent initial canvas also covers frame one.
+fn png_draw(mut canvas: image.Image,patch: image.Image,f: PngControl) -> Vec<u8> {
+    let saved: Vec<u8> = []
+    for y in 0..f.h {
+        let row = ((y+f.y)*canvas.w.to_u64()+f.x)*4
+        if f.dispose == 2 { saved.push_bytes(canvas.pixels.view_of()[row..row+4*f.w]) }
+        for x in 0..f.w {
+            let dst = row+4*x
+            let src = (y*f.w+x)*4
+            let a = patch.pixels[src+3].to_u64()
+            if f.blend == 0 || a == 255 {
+                for c in 0u64..4 { canvas.pixels[dst+c] = patch.pixels[src+c] }
+            } else if a > 0 {
+                let behind = canvas.pixels[dst+3].to_u64()*(255-a)
+                let alpha = a*255+behind
+                for c in 0u64..3 {
+                    let value = patch.pixels[src+c].to_u64()*a*255+canvas.pixels[dst+c].to_u64()*behind
+                    canvas.pixels[dst+c] = ((value+alpha/2)/alpha).to_u8()
+                }
+                canvas.pixels[dst+3] = ((alpha+127)/255).to_u8()
+            }
+        }
+    }
+    move saved
+}
+
+fn png_dispose(mut canvas: image.Image,f: PngControl,saved: [u8]) {
+    if f.dispose == 0 { return }
+    for y in 0..f.h {
+        let row = ((y+f.y)*canvas.w.to_u64()+f.x)*4
+        for i in 0..4*f.w {
+            canvas.pixels[row+i] = if f.dispose == 1 { 0 } else { saved[y*4*f.w+i] }
+        }
+    }
+}
+
+@derive(std.Json)
+struct PngEntry { file: str,delay_ms: u64,delay_num: u64,delay_den: u64 }
+
+@derive(std.Json)
+struct PngManifest { width: u32,height: u32,loop_count: Option<u32>,frames: Vec<PngEntry> }
+
+fn png_frames(b: [u8],require_animation: bool,target: u64,mut archive: PngBook)
+    -> (image.Image,PngManifest) fails { image.Error,zip.Error,std.Malformed,SelectionError } {
+    let a = png_animation(b)?
+    let width = a.w.to_u32()
+    let height = a.h.to_u32()
+    let n = a.frames.len()
+    if require_animation && n == 0 { fail std.Malformed { at:0 } }
+    let available = std.num.max(n,1)
+    if target > available { fail SelectionError { available } }
+    let manifest = PngManifest { width,height,loop_count:.None,frames:[] }
+    if n == 0 {
+        let img = image.decode(b,image.Caps { max_pixels:16777216 })?
+        if target == 0 {
+            let file = archive.add(img,"frame",1)?
+            manifest.frames.push(PngEntry { file:move file,delay_ms:0,delay_num:0,delay_den:1 })
+        }
+        return (move img,move manifest)
+    }
+    manifest.loop_count = .Some(a.loops)
+    let canvas = image.Image { w:width,h:height,pixels:Vec.zeroed_u8(a.w*a.h*4) }
+    for i in 0..n {
+        let f = a.frames[i]
+        let patch = png_patch(b,a.shared.view_of(),f)?
+        let saved = png_draw(mut canvas,patch,f)
+        if target == i+1 { break }
+        if target == 0 {
+            let file = archive.add(canvas,"frame",i+1)?
+            let num = f.num.to_u64()
+            let den = f.den.to_u64()
+            manifest.frames.push(PngEntry { file:move file,delay_ms:(1000*num+den/2)/den,
+                delay_num:num,delay_den:den })
+        }
+        png_dispose(mut canvas,f,saved.view_of())
+    }
+    (move canvas,move manifest)
+}

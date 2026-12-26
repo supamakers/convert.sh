@@ -1,0 +1,81 @@
+namespace convertsh
+
+/// Netpbm headers allow comments between tokens. Raw rasters have just
+/// one separator after the final number. Do not skip a pixel whose byte
+/// happens to look like whitespace or a '#'.
+@derive(Copy)
+struct NetCursor { pos: u64 }
+
+fn net_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+fn NetCursor.comment(mut p: NetCursor,b: [u8]) {
+    while p.pos < b.len && b[p.pos] != 10 && b[p.pos] != 13 { p.pos += 1 }
+}
+
+fn NetCursor.skip(mut p: NetCursor,b: [u8]) {
+    while p.pos < b.len {
+        if b[p.pos] == '#' { p.comment(b) }
+        else if net_space(b[p.pos]) { p.pos += 1 }
+        else { break }
+    }
+}
+
+fn NetCursor.number(mut p: NetCursor,b: [u8],limit: u64) -> u64 fails { std.Malformed } {
+    p.skip(b)
+    let start = p.pos
+    let v = 0u64
+    while p.pos < b.len {
+        let c = b[p.pos]
+        if net_space(c) || c == '#' { break }
+        if c < '0' || c > '9' { fail std.Malformed { at:p.pos } }
+        v = 10*v+(c-'0').to_u64()
+        if v > limit { fail std.Malformed { at:p.pos } }
+        p.pos += 1
+    }
+    if p.pos == start { fail std.Malformed { at:start } }
+    v
+}
+
+fn read_netpbm(b: [u8],bitmap: bool) -> image.Image fails { std.Malformed } {
+    if b.len < 3 || b[0] != 'P' || (!net_space(b[2]) && b[2] != '#') { fail std.Malformed { at:0 } }
+    let plain = b[1] == (if bitmap { '1' } else { '2' })
+    if !plain && b[1] != (if bitmap { '4' } else { '5' }) { fail std.Malformed { at:1 } }
+    let p = NetCursor { pos:2 }
+    let w = p.number(b,16777216)?
+    let h = p.number(b,16777216)?
+    let maxval = if bitmap { 1u64 } else { p.number(b,65535)? }
+    if w == 0 || h == 0 || w*h > 16777216 || maxval == 0 { fail std.Malformed { at:p.pos } }
+    let stride = if bitmap { (w+7)/8 } else if maxval > 255 { 2*w } else { w }
+    if !plain {
+        if p.pos < b.len && b[p.pos] == '#' { p.comment(b) }
+        if p.pos >= b.len || !net_space(b[p.pos]) { fail std.Malformed { at:p.pos } }
+        p.pos += 1
+        if b[p.pos-1] == 13 && p.pos+1+stride*h == b.len && b[p.pos] == 10 { p.pos += 1 }
+        if p.pos+stride*h != b.len { fail std.Malformed { at:p.pos } }
+    } else if b.len-p.pos < w*h { fail std.Malformed { at:p.pos } }
+    let pixels = Vec.zeroed_u8(w*h*4)
+    for y in 0..h {
+        let row = p.pos+y*stride
+        for x in 0..w {
+            let v = if plain && bitmap {
+                p.skip(b)
+                if p.pos == b.len || (b[p.pos] != '0' && b[p.pos] != '1') { fail std.Malformed { at:p.pos } }
+                p.pos += 1
+                (b[p.pos-1]-'0').to_u64()
+            } else if plain { p.number(b,maxval)? }
+            else if bitmap { (b[row+x/8].to_u64() >> (7-x%8))&1 }
+            else if maxval > 255 { std.bytes.load_u16_be(b,row+2*x).to_u64() }
+            else { b[row+x].to_u64() }
+            if v > maxval { fail std.Malformed { at:row+x } }
+            let gray = if bitmap { (1-v)*255 } else { (v*255+maxval/2)/maxval }
+            let at = (y*w+x)*4
+            for i in 0u64..3 { pixels[at+i] = gray.to_u8() }
+            pixels[at+3] = 255
+        }
+    }
+    if plain {
+        p.skip(b)
+        if p.pos != b.len { fail std.Malformed { at:p.pos } }
+    }
+    image.Image { w:w.to_u32(),h:h.to_u32(),pixels:move pixels }
+}

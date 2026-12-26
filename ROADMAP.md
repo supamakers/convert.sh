@@ -16,7 +16,8 @@ The project prioritizes trusted local files, a consistent JSON interface and nat
    - **Stereo and inter-frame video · alpha.10** — 55 labels, 319 tested directions. 57 routes accept 2 GiB inputs. Stereo Opus, lossless VP9 and AV1 previous-frame prediction, streaming MKV → MP4 with AAC, HEVC in MKV and quarter-turn camera orientation.
    - **Streaming audio and camera files, GIF and TIFF · alpha.11** — 56 labels, 332 tested directions. 69 routes accept 2 GiB inputs. MKV audio extraction, streaming MOV → MP4, streaming AAC-LC → MP3, 44.1 kHz Opus input, GIF frame selection and ZIP export, and classic TIFF reading.
    - **Image sequences, orientation and FLAC · alpha.12** — 56 labels, 346 tested directions. 69 routes accept 2 GiB inputs. Native TIFF encoding, page selection and ZIP export, animated WebP frame selection and ZIP export, JPEG EXIF correction and FLAC → Opus.
-   - **Next** — add PGM input, PBM input, APNG frame extraction, animated GIF → animated WebP and 24-bit WAV/AIFF/AU input for Opus.
+   - **Netpbm, animation and PCM · alpha.13** — 57 labels, 385 tested directions. 69 routes accept 2 GiB inputs. PGM and PBM reading, APNG selection and ZIP export, animated GIF → lossless WebP and 24-bit WAV, AIFF and AU → Opus.
+   - **Next** — preserve animation in GIF → APNG, WebP → APNG and APNG → WebP. Add PAM image input and PAM image output.
 4. **Rendering and specialist formats** — expand SVG styling and text rendering, add Office layout, richer ebook structure and 3D formats, and test interoperability on real-world archives.
 
 ## How to count support

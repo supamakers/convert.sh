@@ -88,7 +88,6 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
         else {
             let s = read_pcm(input,stat.len,src)?
             if dst == "opus" {
-                if s.bits != 16 { fail opus.Error { reason:"Use mono or stereo PCM16 for Opus" } }
                 let data = std.sys.Fs.read_exact_at(input,s.start,s.size)?
                 let encoded = opus_from_pcm(data.view_of(),s.hz,s.channels,s.bits,src != "wav")?
                 std.sys.Fs.write_all(output,encoded.view_of())?

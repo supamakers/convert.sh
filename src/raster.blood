@@ -37,19 +37,31 @@ fn raster(img: image.Image, dst: str) -> Vec<u8> {
 struct SelectionError { available: u64 }
 
 fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { SelectionError, std.compress.deflate.Error, zip.Error, image.Error, xml.Error, svg.Error, std.Malformed } {
+    if src == "gif" && dst == "webp" && frame == 0 { return gif_webp(data)? }
     if src == "gif" && dst == "zip" { return gif_archive(data)? }
     if src == "tiff" && dst == "zip" { return tiff_archive(data)? }
+    if (src == "png" || src == "apng") && dst == "zip" {
+        let archive = PngBook.new()
+        let (_,manifest) = png_frames(data,src == "apng",0,mut archive)?
+        return archive.finish(std.json.encode(manifest))?
+    }
     if src == "webp" && dst == "zip" {
         let webp = PngBook.new()
         let (_,manifest) = webp_frames(data,0,mut webp)?
         return webp.finish(std.json.encode(manifest))?
     }
     let img = match src {
+        "png" | "apng" => {
+            let archive = PngBook.new()
+            let (canvas,_) = png_frames(data,src == "apng",std.num.max(frame,1),mut archive)?
+            move canvas
+        },
         "webp" => {
             let webp = PngBook.new()
             let (canvas,_) = webp_frames(data,std.num.max(frame,1),mut webp)?
             move canvas
         },
+        "pgm" | "pbm" => read_netpbm(data,src == "pbm")?,
         "jpeg" => jpeg_upright(data)?,
         "gif" => gif_still(data,std.num.max(1,frame))?,
         "tiff" => read_tiff(data,std.num.max(1,frame))?,
