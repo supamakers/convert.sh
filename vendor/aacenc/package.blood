@@ -1,0 +1,9 @@
+Package {
+    name: "aacenc"
+    caps: []
+    deps: [
+        Dep { name: "mp4read", caps: [] }
+        Dep { name: "aacvlc", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "aacvlc" }, caps: [] }
+        Dep { name: "aacfilter", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "aacfilter" }, caps: [] }
+    ]
+}

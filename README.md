@@ -8,7 +8,7 @@ convert.sh plan "sales.csv" --to jsonl
 convert.sh "sales.csv" --to jsonl
 ```
 
-One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.4 supports **37 canonical formats and 146 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
+One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.5 supports **41 canonical formats and 177 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
 
 ## Try the alpha
 
@@ -57,6 +57,8 @@ Run an installer only once. It refuses existing paths. For a custom location set
 | JSON | 2 | JSON arrays ↔ JSON Lines |
 | Audio | 12 | WAV, FLAC, AIFF and AU to each other, signed 16-bit or 24-bit PCM |
 | Video | 2 | Y4M ↔ single-track FFV1 v3 Matroska (.mkv) |
+| Compressed audio | 30 | MP3 and AAC decoding, AAC encoding, MP4 audio extraction, AAC ↔ M4A |
+| Video container | 1 | MP4 → MKV with H.264 and optional AAC-LC |
 | Captions | 2 | Simple SRT ↔ WebVTT |
 | Word and PowerPoint | 5 | DOCX and PPTX → TXT or Markdown, TXT → DOCX |
 | Workbooks | 6 | XLSX → CSV, TSV, JSON or JSONL, CSV and TSV → XLSX |
@@ -64,6 +66,30 @@ Run an installer only once. It refuses existing paths. For a custom location set
 | Markup and configuration | 2 | Markdown → HTML fragment, TOML → JSON |
 
 Aliases include aif, snd, jpg, b64, markdown, htm, ndjson, gzip, zstd, webvtt and farbfeld. Use bin for unstructured bytes. There is no automatic file upload or fallback installation.
+
+## MP3, AAC and MP4
+
+```sh
+convert.sh "interview.mp3" --to wav
+convert.sh "lecture.mp4" --to m4a
+convert.sh "recording.wav" --to m4a
+convert.sh "clip.mp4" --to mkv
+```
+
+| Input | Output | Operation |
+|---|---|---|
+| MP3 | WAV, FLAC, AU, AIFF | Decode MPEG Layer III to 16-bit mono or stereo, honoring supported delay and padding tags |
+| AAC, M4A, MP4 | WAV, FLAC, AU, AIFF | Decode one AAC-LC audio track to 16-bit mono or stereo, omitting video |
+| MP3, WAV, FLAC, AU, AIFF | AAC, M4A | Lossy AAC-LC encoding at a target of up to 80 kbit/s per channel. 24-bit PCM is reduced to 16 bits first |
+| MP4 | M4A, AAC | Extract one AAC track without re-encoding. All other tracks are omitted |
+| AAC ↔ M4A | Corresponding audio container | Copy AAC packets unchanged |
+| MP4 | MKV | Copy H.264 video and optional AAC-LC audio without re-encoding |
+
+Use M4A when trimming matters. Raw AAC uses ADTS framing and cannot preserve gapless edits. Re-encoding MP3 adds another lossy generation. Exporting decoded audio to FLAC preserves the decoded samples. It cannot recover detail lost during earlier compression.
+
+These routes process files up to 64 MiB in memory, with a separate 64 MiB limit for decoded PCM. Use ordinary nonfragmented MP4 or M4A files with at most one audio track. Encrypted files, arbitrary codecs, MP3 encoding, MP4 output and H.264 transcoding are unsupported. Conversions omit tags and chapter metadata. A successful plan checks paths, limits and suffixes. The decoder validates the contents during conversion.
+
+MP4 → MKV requires an unrotated AVC video track. Presentation times are rounded to milliseconds. Readers can expose the initial AAC encoder delay as samples with negative timestamps. Check alignment on the presentation timeline. The resulting AVC file cannot be passed to the FFV1-only MKV → Y4M route.
 
 ## Lossless media
 
@@ -74,13 +100,13 @@ convert.sh "frames.y4m" --to mkv
 convert.sh "archive.mkv" --to y4m
 ```
 
-Audio conversions preserve integer samples, bit depth, channel count and sample rate. Inputs must be mono or stereo with a whole-number rate up to 384 kHz. Supported profiles include classic PCM WAV, common PCM WAVE_FORMAT_EXTENSIBLE layouts, FLAC, uncompressed AIFF and signed linear PCM AU. Tags, cues and other metadata are omitted. There is no resampling, float PCM, AIFF-C, MP3 or AAC support.
+Conversions between WAV, AIFF, AU and FLAC preserve integer samples, bit depth, channel count and sample rate. Inputs must be mono or stereo with a whole-number rate up to 384 kHz. Supported profiles include classic PCM WAV, common PCM WAVE_FORMAT_EXTENSIBLE layouts, FLAC, uncompressed AIFF and signed linear PCM AU. Tags, cues and other metadata are omitted. There is no resampling, float PCM or AIFF-C support.
 
-WAV, AIFF and AU inputs stream in bounded blocks up to a **2 GiB input file**. This covers all nine routes from these formats, including FLAC encoding. The reader skips metadata by offset, accepts up to 65,536 RIFF or IFF chunks and checks the file size and identity before writing. It checks for input changes again after conversion. Leave the source unchanged and wait for the success report before reading the output.
+For these lossless conversions, WAV, AIFF and AU inputs stream in bounded blocks up to a **2 GiB input file**. This covers all nine routes from these formats, including FLAC encoding. The reader skips metadata by offset, accepts up to 65,536 RIFF or IFF chunks and checks the file size and identity before writing. It checks for input changes again after conversion. Leave the source unchanged and wait for the success report before reading the output.
 
 FLAC input still uses whole-stream verification. Both the FLAC input and decoded samples must fit in 64 MiB each. A large recording can be encoded to FLAC even when it exceeds the current decoder limits. Keep the original until you have verified the output.
 
-The video pair is for short, silent clips. The writer encodes lossless FFV1 v3 keyframes with slice checksums. The reader also accepts compatible FFmpeg FFV1 v3 streams with inter frames. It rejects extra tracks, so attempting to convert a movie with audio fails before writing. A successful plan only checks the extension pair and file constraints. The codec and timing checks run during conversion.
+The Y4M ↔ MKV pair is for short, silent clips. The writer encodes lossless FFV1 v3 keyframes with slice checksums. The reader also accepts compatible FFmpeg FFV1 v3 streams with inter frames. It rejects extra tracks, so attempting to convert a movie with audio fails before writing. A successful plan only checks the extension pair and file constraints. The codec and timing checks run during conversion.
 
 - Use progressive, square-pixel, 8-bit planar 4:2:0 video with even dimensions of 16–4,096 pixels per axis. Y4M requires explicit `Ip`, `C420jpeg` or `C420`, and plain frame markers. The output assumes square pixels and JPEG chroma placement. Color, aspect and other metadata can be lost. Some readers warn that the FFV1 sample aspect ratio is unspecified.
 - Use integer rates from 1 to 120 fps, or multiples of 1000/1001 up to 120000/1001. Each packet timestamp is rounded independently to milliseconds. The Matroska reader requires a finite segment, one video track numbered 1, default frame duration, a millisecond time base, and unlaced SimpleBlocks on the expected timeline starting at zero. Variable frame rates and live streams are unsupported.
@@ -108,12 +134,12 @@ CSV, TSV and JSONL require one worksheet. Multiple sheets return `multiple_sheet
 
 ## Limits worth checking
 
-- This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB for WAV, AIFF and AU, 64 MiB for FLAC, video, images and PDFs, and 8 MiB otherwise. Only WAV, AIFF and AU inputs stream. Decoded FLAC and decompressed streams are capped at 64 MiB. Peak RAM can exceed these limits.
+- This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB on the nine streaming PCM routes, 64 MiB on other audio, video, image and PDF routes, and 8 MiB otherwise. Decoded FLAC and decompressed streams are capped at 64 MiB. Peak RAM can exceed these limits.
 - The CLI creates outputs exclusively with private permissions and refuses final-component input symlinks. Parent directories must already exist. Interruption or disk failure during a write may leave an incomplete new file. Verify contents before deleting any originals.
 - Raster conversion uses 8-bit channels and at most 16,777,216 pixels. It takes the first frame and ignores orientation, metadata and color profiles. JPEG is lossy at quality 90. JPEG and Netpbm require opaque input. GIF output is exact and limited to a representable palette of at most 256 colors. PBM thresholds luminance at 128. PGM writes grayscale. Farbfeld expands each channel to 16 bits.
 - PDF extraction is limited to compatible text streams without OCR or complete font mapping. Review the text.
 - CSV and TSV to JSON or JSONL require unique nonempty headers and uniform row widths. All cell values are strings. JSONL skips blank lines. TOML dates, times and nonfinite floats become strings. Captions require full hour timestamps, numeric or absent identifiers, and simple text. Layout settings are unsupported.
-- No MP4, Office layout, 3D, general archive extraction or external media engine is included in this build. Track progress with [ROADMAP.md](ROADMAP.md).
+- No Office layout, 3D, general archive extraction or external media engine is included in this build. Track progress with [ROADMAP.md](ROADMAP.md).
 
 ## Build from source
 
@@ -128,6 +154,6 @@ python3 tests/verify.py
 python3 tests/streaming.py
 ```
 
-The build runs type checking, lint and Blood tests. The independent test harness uses Python 3, the Office libraries in `tests/requirements.txt`, FFmpeg, FFprobe and zstd for fixtures and reference decoding. It runs the converter with an empty executable search path, compares actual coverage to the CLI registry and tests installation under a temporary prefix. The separate POSIX streaming suite needs about 400 MiB of temporary storage. It verifies sample hashes across large conversions and tests cleanup after a write failure. The archive includes the [upstream notices](notices/).
+The build runs type checking, lint and Blood tests. The independent test harness uses Python 3, the Office libraries in `tests/requirements.txt`, FFmpeg (with libx264 and libmp3lame), FFprobe and zstd for fixtures and reference decoding. It runs the converter with an empty executable search path, compares actual coverage to the CLI registry and tests installation under a temporary prefix. The separate POSIX streaming suite needs about 400 MiB of temporary storage. It verifies sample hashes across large conversions and tests cleanup after a write failure. The archive includes the [upstream notices](notices/).
 
-The project uses the [MIT license](LICENSE).
+The project uses the [MIT license](LICENSE). See the [Bloodmpeg source notes](vendor/README.md) for third-party code, version pins and local adaptations.

@@ -13,10 +13,12 @@ fn report(status: str, engine: str, output: str, bytes: u64, note: str, code: u8
 
 
 fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str) -> Vec<u8>
-    fails { ffv1.Error, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
+    fails { mkvwrite.TrackError, mp3file.Error, mp4read.Error, mp4write.Error, aac.Error, aacenc.Error, ffv1.Error, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
         std.compress.gzip.Error, std.compress.deflate.Error, std.compress.zstd.Error, toml.Error } {
     let b = file.view_of()
     match engine {
+        "blood.remux" => mp4_to_mkv(b)?,
+        "blood.mpeg" => mpeg_audio(b,src,dst)?,
         "blood.ffv1" => if dst == "mkv" { write_mkv(b)? } else { read_mkv(b)? },
         "blood.audio" => decode_flac(b,dst)?,
         "blood.docx" => write_docx(file)?,
@@ -58,11 +60,11 @@ fn run(input: str, output: str, preview: bool) -> u8
     if engine.is_empty() { return report("unsupported", engine, output, 0, "Run convert.sh formats for supported routes.", 2)? }
     if std.sys.Fs.exists(output)? { return report("output_exists", engine, output, 0, "Choose a new path.", 4)? }
     let streaming = engine == "blood.audio" && src != "flac"
-    let limit = if streaming { PCM_LIMIT } else if engine == "blood.image" || engine == "blood.audio" || engine == "blood.ffv1" || engine == "blood.pdf" { 67108864u64 } else { 8388608u64 }
+    let limit = if streaming { PCM_LIMIT } else if engine == "blood.remux" || engine == "blood.mpeg" || engine == "blood.image" || engine == "blood.audio" || engine == "blood.ffv1" || engine == "blood.pdf" { 67108864u64 } else { 8388608u64 }
     let stat = std.sys.Fs.lstat(input)?
     if stat.kind != std.sys.FileKind.File { return report("not_regular_file",engine,output,0,"Use a regular file.",3)? }
     if stat.len > limit { return report("too_large",engine,output,0,"Input limit $limit bytes.",3)? }
-    let note = if streaming { "Streaming PCM input up to 2 GiB. Lossless 16/24-bit mono or stereo. Sample rate preserved. Metadata discarded." } else { explain(engine,dst) }
+    let note = if streaming { "Streaming PCM input up to 2 GiB. Lossless 16/24-bit mono or stereo. Sample rate preserved. Metadata discarded." } else { explain(engine,src,dst) }
     if preview { return report("planned",engine,output,0,note,0)? }
     if streaming {
         let written = try {
@@ -73,10 +75,21 @@ fn run(input: str, output: str, preview: bool) -> u8
         }
         return report("ok",engine,output,written,note,0)?
     }
-    let file = std.sys.Fs.read_regular_bounded_nofollow(input, limit)?
     let result = try {
-        convert(file, engine, src, dst)?
+        if engine == "blood.mpeg" && has(["wav","au","aiff"],src) {
+            encode_pcm(input,stat,src,dst)?
+        } else {
+            let file = std.sys.Fs.read_regular_bounded_nofollow(input,limit)?
+            convert(file,engine,src,dst)?
+        }
     } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind,path),
+        mp4read.Error { reason, .. } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        mkvwrite.TrackError { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        mp4write.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        mp3file.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        aac.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        aacenc.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         SheetError.Multiple => return report("multiple_sheets",engine,output,0,"Choose JSON to retain every worksheet.",5)?,
         SheetError.Uncached => return report("uncached_formula",engine,output,0,"A formula lacks a cached result. Recalculate and save the workbook before exporting.",5)?,
         SheetError.Limit => return report("office_limit",engine,output,0,"Document exceeds the size or cell limits of this build.",5)?,

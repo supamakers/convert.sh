@@ -8,7 +8,7 @@ version=$(dist/convert.sh --version | cut -d' ' -f2)
 name=convert-sh-$version-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)
 target="dist/$name.zip"
 if [ -e "$target" ]; then echo "Existing archive left untouched: $target" >&2; exit 1; fi
-zip -q "$target" dist/convert.sh README.md ROADMAP.md LICENSE install.sh package.blood package.lock \
-    src/*.blood scripts/*.sh tests/*.py tests/requirements.txt notices/* skills/convert-sh/SKILL.md skills/convert-sh/agents/openai.yaml
+zip -q "$target" dist/convert.sh README.md ROADMAP.md LICENSE install.sh workspace.blood package.blood package.lock \
+    vendor/README.md vendor/*/package.blood vendor/*/src/*.blood src/*.blood scripts/*.sh tests/*.py tests/requirements.txt notices/* skills/convert-sh/SKILL.md skills/convert-sh/agents/openai.yaml
 (cd dist && shasum -a 256 "$name.zip" >"$name.zip.sha256")
 printf '%s\n' "$target"

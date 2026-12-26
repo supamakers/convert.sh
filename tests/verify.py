@@ -377,6 +377,10 @@ with tempfile.TemporaryDirectory() as d:
 
     media.audio(exercise, convert, ff)
     media.video(exercise, convert, ff)
+    import mpeg
+
+    mpeg.mpeg(exercise, convert, ff)
+    mpeg.remux(exercise, convert, ff)
     visited.update([("pdf", "txt"), ("wav", "flac"), ("flac", "wav")])
     images()
     errors()

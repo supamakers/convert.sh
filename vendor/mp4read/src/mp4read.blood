@@ -1,0 +1,964 @@
+/// Reads ordinary (not fragmented) MP4 and QuickTime MOV files that hold one H.264 video track in
+/// Baseline, Main or High profile and at most one AAC-LC audio track. Everything else is refused.
+/// Timecode and data tracks are skipped. This build rejects uncompressed audio during remux.
+///
+/// `parse` takes a file held in memory. `open_index` reads one from disk and leaves the video there.
+/// `extract_audio` takes only the AAC-LC track and does not care what the other tracks hold.
+/// `read_adts` and `write_adts` handle AAC-LC on its own in an .aac file.
+namespace mp4read
+
+/// Why a file was refused, and the byte offset where that was noticed. For `write_adts` it is the
+/// offset in the output.
+@derive(Show)
+pub struct Error {
+    pub at: u64
+    pub reason: str
+}
+
+pub struct Movie {
+    pub width: u64
+    pub height: u64
+    /// The AVCDecoderConfigurationRecord: the avcC box without its header.
+    pub config: Vec<u8>
+    /// One access unit each, in decode order. Every NAL unit has a big-endian length in front of
+    /// it, and `(config[4] & 3) + 1` says how many bytes that length takes (4 in FFmpeg's files).
+    pub packets: Vec<Vec<u8>>
+    /// The presentation time of each packet after the edit list, rounded to the nearest
+    /// millisecond. It follows `packets`, so with B-frames it goes back and forth.
+    pub times_ms: Vec<u64>
+    /// Nominal duration from the longest run of equal decode deltas, rounded down.
+    pub frame_ns: u64
+    pub audio: Option<Audio>
+}
+
+/// An AAC-LC track. A packet plays at `times_ms - delay_ns` on the clock of `Movie.times_ms`.
+pub struct Audio {
+    /// The AudioSpecificConfig.
+    pub config: Vec<u8>
+    /// Samples per second.
+    pub rate: u64
+    pub channels: u64
+    /// One raw AAC frame of 1024 samples each.
+    pub packets: Vec<Vec<u8>>
+    /// Rounded to the nearest millisecond. The first packet is at zero, before the delay.
+    pub times_ms: Vec<u64>
+    /// How much decoded sound to drop at the start: Matroska's CodecDelay.
+    pub delay_ns: u64
+    /// How much to drop from the end of the last packet, always less than the whole packet:
+    /// Matroska's DiscardPadding.
+    pub padding_ns: u64
+    /// How long after the movie the sound starts. The readers here leave it at zero and refuse a track
+    /// that starts late, and only the MP4 writer looks at it.
+    pub wait_ns: u64 = 0
+}
+
+const MAX_FRAMES: u64 = 100000
+const MAX_SOUNDS: u64 = 500000
+/// Samples in an AAC-LC packet.
+const AAC_FRAME: u64 = 1024
+/// Bytes in an ADTS header without a checksum.
+const ADTS_HEAD: u64 = 7
+/// An ADTS frame counts its own bytes, header included, in 13 bits.
+const MAX_ADTS: u64 = 8191
+/// Times up to here can be multiplied by 1000 without overflow.
+const MAX_TICKS: u64 = 0x20000000000000
+/// Larger durations are negative numbers to some readers.
+const MAX_DELTA: u64 = 0x7FFFFFFF
+
+@derive(Copy)
+priv struct Atom {
+    kind: u64
+    at: u64
+    start: u64
+    end: u64
+}
+
+@derive(Copy)
+priv struct Format {
+    rate: u64
+    channels: u64
+    /// The channel configuration, which is zero for a layout that is spelled out.
+    number: u64
+}
+
+/// Decode times in ticks.
+priv struct Clock {
+    ticks: Vec<u64>
+    /// Where the last sample ends.
+    total: u64
+    /// The delta with the longest run.
+    nominal: u64
+}
+
+/// The part of a track that plays. Without an edit list it is all of it, from time zero.
+@derive(Copy)
+priv struct Edit {
+    at: u64
+    /// Track ticks of nothing before the track starts.
+    wait: u64
+    /// The track tick that plays first.
+    start: u64
+    /// In movie ticks. Zero means no limit.
+    length: u64
+}
+
+/// Where one packet lies in the file, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub at: u64
+    pub size: u64
+}
+
+/// What the parsers need to know about a file. Tables are read from a buffer that holds the moov
+/// box, which is either the whole file or that box alone.
+priv struct Source {
+    /// In the buffer.
+    moov: Atom
+    /// In the file.
+    mdat: Atom
+    /// The movie clock's ticks per second.
+    scale: u64
+    /// Where the buffer starts in the file.
+    base: u64
+}
+
+/// Turns a file offset into an offset from `base`. It wraps around when the media data comes before
+/// the buffer, and `in_file` undoes that.
+@overflow(wrap)
+priv fn in_buffer(at: u64, base: u64) -> u64 { at - base }
+
+@overflow(wrap)
+priv fn in_file(e: Error, base: u64) -> Error { Error { at: e.at + base, reason: e.reason.clone() } }
+
+/// A big-endian number of `size` bytes, `offset` bytes into the atom's payload.
+priv fn field(d: [u8], a: Atom, offset: u64, size: u64) -> u64 fails { Error } {
+    if a.end - a.start < offset + size { fail Error { at: a.at, reason: "short box" } }
+    let from = a.start + offset
+    let v: u64 = 0
+    for i in from..from + size {
+        v = (v << 8) | d[i].to_u64()
+    }
+    v
+}
+
+priv fn tag(name: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..4 { v = v * 256 + name.byte(i).to_u64() }
+    v
+}
+
+/// The box at `at` inside `parent`. The whole file is a parent of kind 0.
+priv fn atom(d: [u8], at: u64, parent: Atom) -> Atom fails { Error } {
+    let room = Atom { kind: 0, at, start: at, end: parent.end }
+    let size = field(d, room, 0, 4)?
+    let kind = field(d, room, 4, 4)?
+    let head: u64 = 8
+    if size == 1 {
+        size = field(d, room, 8, 8)?
+        head = 16
+    } else if size == 0 && parent.kind == 0 {
+        size = parent.end - at
+    }
+    if size < head { fail Error { at, reason: "bad box size" } }
+    if size > parent.end - at { fail Error { at, reason: "box runs past its parent" } }
+    Atom { kind, at, start: at + head, end: at + size }
+}
+
+/// The only `name` box in `parent`. The first `skip` payload bytes are not boxes.
+priv fn find(d: [u8], parent: Atom, skip: u64, name: str) -> Option<Atom> fails { Error } {
+    let _ = field(d, parent, skip, 0)?
+    let want = tag(name)
+    let found: Option<Atom> = .None
+    let at = parent.start + skip
+    while at < parent.end {
+        let a = atom(d, at, parent)?
+        if a.kind == want {
+            if found.is_some() { fail Error { at, reason: "more than one $name box" } }
+            found = .Some(a)
+        }
+        at = a.end
+    }
+    found
+}
+
+priv fn need(d: [u8], parent: Atom, name: str) -> Atom fails { Error } {
+    let .Some(a) = find(d, parent, 0, name)? else { fail Error { at: parent.at, reason: "no $name box" } }
+    a
+}
+
+/// Row count of a version 0 table whose rows start `head` bytes in, right after the count.
+priv fn rows(d: [u8], a: Atom, head: u64, width: u64) -> u64 fails { Error } {
+    if field(d, a, 0, 1)? != 0 { fail Error { at: a.at, reason: "unknown table version" } }
+    let n = field(d, a, head - 4, 4)?
+    if a.end - a.start - head != n * width { fail Error { at: a.at, reason: "bad table size" } }
+    n
+}
+
+/// Whether a box with a version byte uses its version 1 layout.
+priv fn wide(d: [u8], a: Atom) -> bool fails { Error } {
+    let version = field(d, a, 0, 1)?
+    if version > 1 { fail Error { at: a.at, reason: "unknown box version" } }
+    version == 1
+}
+
+/// Ticks per second from an mvhd or mdhd box.
+priv fn timescale(d: [u8], a: Atom) -> u64 fails { Error } {
+    let offset: u64 = if wide(d, a)? { 20 } else { 12 }
+    let scale = field(d, a, offset, 4)?
+    if scale == 0 { fail Error { at: a.at, reason: "bad timescale" } }
+    scale
+}
+
+/// The converter shows frames as they are coded, so a rotated or flipped track is refused.
+priv fn check_matrix(d: [u8], tkhd: Atom) -> () fails { Error } {
+    let from: u64 = if wide(d, tkhd)? { 52 } else { 40 }
+    for i in 0..9 {
+        let want: u64 = if i == 8 { 0x40000000 } else if i == 0 || i == 4 { 0x10000 } else { 0 }
+        if field(d, tkhd, from + i * 4, 4)? != want {
+            fail Error { at: tkhd.at, reason: "rotated or transformed video" }
+        }
+    }
+}
+
+/// Accepts no edit list, or one edit at normal speed that may follow one empty edit.
+priv fn read_edit(d: [u8], trak: Atom, movie_scale: u64, scale: u64) -> Edit fails { Error } {
+    let edit = Edit { at: trak.at, wait: 0, start: 0, length: 0 }
+    let .Some(edts) = find(d, trak, 0, "edts")? else { return edit }
+    let .Some(elst) = find(d, edts, 0, "elst")? else { return edit }
+    let at = elst.at
+    edit.at = at
+    let size: u64 = if wide(d, elst)? { 8 } else { 4 }
+    let empty: u64 = if size == 8 { std.u64.MAX } else { 0xFFFFFFFF }
+    let n = field(d, elst, 4, 4)?
+    if n == 0 { return edit }
+    let row: u64 = 8
+    if field(d, elst, row + size, size)? == empty {
+        let wait = field(d, elst, row, size)?
+        if wait > MAX_DELTA { fail Error { at, reason: "edit starts too late" } }
+        // The movie clock is often the coarser one, so FFmpeg rounds to the nearest tick too.
+        edit.wait = (wait * scale + movie_scale / 2) / movie_scale
+        if edit.wait > MAX_TICKS { fail Error { at, reason: "edit starts too late" } }
+        row += size * 2 + 4
+        n -= 1
+        if n == 0 { fail Error { at, reason: "edit list shows nothing" } }
+    }
+    if n > 1 { fail Error { at, reason: "more than one edit" } }
+    edit.length = field(d, elst, row, size)?
+    edit.start = field(d, elst, row + size, size)?
+    if edit.start == empty { fail Error { at, reason: "edit list shows nothing" } }
+    if edit.start > MAX_TICKS { fail Error { at, reason: "bad edit start" } }
+    if field(d, elst, row + size * 2, 4)? != 0x10000 { fail Error { at, reason: "edit changes the speed" } }
+    edit
+}
+
+/// Whether `a` ticks of one clock come before `b` ticks of another. Whole seconds are compared
+/// first so that nothing can overflow.
+priv fn before(a: u64, a_scale: u64, b: u64, b_scale: u64) -> bool {
+    if a / a_scale != b / b_scale { return a / a_scale < b / b_scale }
+    (a % a_scale) * b_scale < (b % b_scale) * a_scale
+}
+
+priv fn millis(ticks: u64, scale: u64) -> u64 { (ticks * 1000 + scale / 2) / scale }
+
+/// Copies the avcC payload after walking its parameter sets.
+priv fn read_config(d: [u8], avcc: Atom) -> Vec<u8> fails { Error } {
+    let at = avcc.at
+    if field(d, avcc, 0, 1)? != 1 { fail Error { at, reason: "unknown avcC version" } }
+    let profile = field(d, avcc, 1, 1)?
+    // High 10, High 4:2:2 and High 4:4:4 Predictive follow High.
+    let known = match profile { 66 | 77 | 100 | 110 | 122 | 244 => true, _ => false }
+    if !known {
+        fail Error { at, reason: "H.264 profile is not Baseline, Main or High" }
+    }
+    if field(d, avcc, 4, 1)? & 3 == 2 { fail Error { at, reason: "bad NAL length size" } }
+    let p: u64 = 5
+    for kind in [7u64, 8] {
+        let n = field(d, avcc, p, 1)?
+        // The sequence set count shares its byte with three reserved bits.
+        if kind == 7 { n = n & 31 }
+        p += 1
+        if n == 0 { fail Error { at, reason: "no parameter sets" } }
+        for i in 0..n {
+            let size = field(d, avcc, p, 2)?
+            if size == 0 || field(d, avcc, p + 2, 1)? & 31 != kind { fail Error { at, reason: "bad parameter set" } }
+            p += 2 + size
+            let _ = field(d, avcc, p, 0)?
+        }
+    }
+    // High profile adds the pixel format and more parameter sets. Old files may leave them out.
+    if profile >= 100 && avcc.end - avcc.start > p {
+        // The higher profiles may have more colour or depth than decoders here take, and they say so. Copies carry it.
+        if profile == 100 && field(d, avcc, p, 1)? & 3 > 1 { fail Error { at, reason: "unsupported chroma" } }
+        if profile == 100 && (field(d, avcc, p + 1, 1)? & 7 != 0 || field(d, avcc, p + 2, 1)? & 7 != 0) {
+            fail Error { at, reason: "video is not 8-bit" }
+        }
+        if field(d, avcc, p + 3, 1)? != 0 { fail Error { at, reason: "extended parameter sets" } }
+    }
+    std.slice.to_vec(d[avcc.start..avcc.end])
+}
+
+priv fn read_clock(d: [u8], stts: Atom, frames: u64) -> Clock fails { Error } {
+    let ticks: Vec<u64> = []
+    let total: u64 = 0
+    let nominal: u64 = 0
+    let most: u64 = 0
+    for i in 0..rows(d, stts, 8, 8)? {
+        let n = field(d, stts, 8 + i * 8, 4)?
+        let delta = field(d, stts, 12 + i * 8, 4)?
+        if n > frames - ticks.len() { fail Error { at: stts.at, reason: "more times than frames" } }
+        if delta > MAX_DELTA { fail Error { at: stts.at, reason: "bad frame duration" } }
+        // Only the very last frame may leave its duration out.
+        if delta == 0 && n > 0 && (n > 1 || ticks.len() + 1 != frames) {
+            fail Error { at: stts.at, reason: "two frames at the same time" }
+        }
+        if n > most {
+            most = n
+            nominal = delta
+        }
+        for k in 0..n {
+            ticks.push(total)
+            total += delta
+        }
+    }
+    if ticks.len() != frames { fail Error { at: stts.at, reason: "fewer times than frames" } }
+    Clock { ticks, total, nominal }
+}
+
+/// Turns decode times into presentation times in milliseconds.
+priv fn show_times(d: [u8], stbl: Atom, move ticks: Vec<u64>, edit: Edit, movie_scale: u64, scale: u64) -> Vec<u64>
+    fails { Error }
+{
+    let frames = ticks.len()
+    // How far each frame moves ahead or back, in 32-bit two's complement.
+    let moves: Vec<u64> = []
+    if find(d, stbl, 0, "ctts")? is .Some(ctts) {
+        let signed = wide(d, ctts)?
+        let n = field(d, ctts, 4, 4)?
+        if ctts.end - ctts.start != 8 + n * 8 { fail Error { at: ctts.at, reason: "bad table size" } }
+        for i in 0..n {
+            let count = field(d, ctts, 8 + i * 8, 4)?
+            let offset = field(d, ctts, 12 + i * 8, 4)?
+            if count > frames - moves.len() { fail Error { at: ctts.at, reason: "more offsets than frames" } }
+            if !signed && offset > MAX_DELTA { fail Error { at: ctts.at, reason: "bad frame offset" } }
+            for k in 0..count { moves.push(offset) }
+        }
+        if moves.len() != frames { fail Error { at: ctts.at, reason: "fewer offsets than frames" } }
+    }
+    for i in 0..frames {
+        let ahead = ticks[i]
+        let back = edit.start
+        if moves.len() > 0 {
+            if moves[i] > MAX_DELTA { back += 0x100000000 - moves[i] } else { ahead += moves[i] }
+        }
+        if ahead < back { fail Error { at: edit.at, reason: "edit cuts off frames" } }
+        ticks[i] = ahead - back
+    }
+    let sorted = ticks.clone()
+    sorted.sort()
+    for i in 1..frames {
+        if sorted[i] == sorted[i - 1] { fail Error { at: stbl.at, reason: "two frames at the same time" } }
+    }
+    let last = sorted[frames - 1]
+    if edit.length != 0 && !before(last, scale, edit.length, movie_scale) {
+        fail Error { at: edit.at, reason: "edit cuts off frames" }
+    }
+    if last > MAX_TICKS - edit.wait { fail Error { at: edit.at, reason: "video is too long" } }
+    for i in 0..frames { ticks[i] = millis(ticks[i] + edit.wait, scale) }
+    ticks
+}
+
+/// A video sample must be a run of whole NAL units. `prefix` is the size of a NAL unit's length.
+priv fn check_unit(d: [u8], at: u64, end: u64, prefix: u64) fails { Error } {
+    let sample = Atom { kind: 0, at, start: at, end }
+    let p: u64 = 0
+    while p < end - at {
+        let size = field(d, sample, p, prefix)?
+        if size == 0 { fail Error { at: at + p, reason: "empty NAL unit" } }
+        p += prefix + size
+        if p > end - at { fail Error { at, reason: "NAL unit runs past its frame" } }
+    }
+}
+
+/// Where the samples of a track are. No two samples in the file may share bytes, so `left` counts
+/// down what the mdat box can still hold.
+priv fn locate(d: [u8], stbl: Atom, source: Source, limit: u64, mut left: u64) -> Vec<Span> fails { Error } {
+    let mdat = source.mdat
+    let stsz = need(d, stbl, "stsz")?
+    let same = field(d, stsz, 4, 4)?
+    let frames = field(d, stsz, 8, 4)?
+    if frames == 0 { fail Error { at: stsz.at, reason: "track has no packets" } }
+    if frames > limit { fail Error { at: stsz.at, reason: "too many frames" } }
+    let _ = rows(d, stsz, 12, if same == 0 { 4 } else { 0 })?
+
+    let width: u64 = 4
+    let table = find(d, stbl, 0, "stco")?
+    if find(d, stbl, 0, "co64")? is .Some(long) {
+        if table.is_some() { fail Error { at: long.at, reason: "both stco and co64" } }
+        width = 8
+        table = .Some(long)
+    }
+    let .Some(offsets) = table else { fail Error { at: stbl.at, reason: "no chunk offsets" } }
+    let chunks = rows(d, offsets, 8, width)?
+    let stsc = need(d, stbl, "stsc")?
+    let runs = rows(d, stsc, 8, 12)?
+    if runs == 0 || field(d, stsc, 8, 4)? != 1 { fail Error { at: stsc.at, reason: "bad chunk map" } }
+
+    let packets: Vec<Span> = []
+    let run: u64 = 0
+    for c in 0..chunks {
+        if run + 1 < runs && field(d, stsc, 20 + run * 12, 4)? == c + 1 { run += 1 }
+        let per_chunk = field(d, stsc, 12 + run * 12, 4)?
+        if per_chunk == 0 || field(d, stsc, 16 + run * 12, 4)? != 1 {
+            fail Error { at: stsc.at, reason: "bad chunk map" }
+        }
+        if per_chunk > frames - packets.len() { fail Error { at: stsc.at, reason: "chunks hold too many frames" } }
+        let at = field(d, offsets, 8 + c * width, width)?
+        if at < mdat.start || at > mdat.end { fail Error { at: offsets.at, reason: "chunk outside the media data" } }
+        for k in 0..per_chunk {
+            let size = if same != 0 { same } else { field(d, stsz, 12 + packets.len() * 4, 4)? }
+            if size == 0 { fail Error { at: stsz.at, reason: "empty frame" } }
+            if size > mdat.end - at {
+                fail Error { at: in_buffer(at, source.base), reason: "frame outside the media data" }
+            }
+            if size > left { fail Error { at: in_buffer(at, source.base), reason: "frames overlap" } }
+            left -= size
+            packets.push(Span { at, size })
+            at += size
+        }
+    }
+    // A run that never started has a chunk number that is out of order or past the end.
+    if run + 1 != runs { fail Error { at: stsc.at, reason: "bad chunk map" } }
+    if packets.len() != frames { fail Error { at: stsc.at, reason: "chunks hold too few frames" } }
+    packets
+}
+
+/// Copies packets out of a file held in memory.
+priv fn copy_packets(d: [u8], spans: [Span]) -> Vec<Vec<u8>> {
+    let packets = Vec.with_capacity<Vec<u8>>(spans.len())
+    for s in spans { packets.push(std.slice.to_vec(d[s.at..s.at + s.size])) }
+    packets
+}
+
+/// The MPEG-4 descriptor at `offset`, which must have this tag.
+priv fn descriptor(d: [u8], parent: Atom, offset: u64, kind: u64) -> Atom fails { Error } {
+    if field(d, parent, offset, 1)? != kind { fail Error { at: parent.at, reason: "bad esds descriptor" } }
+    let size: u64 = 0
+    let p = offset + 1
+    // Seven bits a byte. The top bit says that another byte follows, up to four.
+    loop {
+        let b = field(d, parent, p, 1)?
+        p += 1
+        size = size * 128 + (b & 127)
+        if b < 128 { break }
+        if p == offset + 5 { fail Error { at: parent.at, reason: "bad esds descriptor" } }
+    }
+    let _ = field(d, parent, p + size, 0)?
+    let start = parent.start + p
+    Atom { kind, at: parent.at, start, end: start + size }
+}
+
+/// Up to 32 bits of the atom's payload, starting `from` bits in.
+priv fn bits(d: [u8], a: Atom, from: u64, count: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    for i in from..from + count { v = v * 2 + ((field(d, a, i / 8, 1)? >> (7 - i % 8)) & 1) }
+    v
+}
+
+/// Finds the AudioSpecificConfig in an mp4a entry's esds box.
+priv fn sound_config(d: [u8], esds: Atom) -> Atom fails { Error } {
+    if field(d, esds, 0, 4)? != 0 { fail Error { at: esds.at, reason: "unknown box version" } }
+    let stream = descriptor(d, esds, 4, 3)?
+    // The top three flags announce optional fields that MP4 files have no use for.
+    if field(d, stream, 2, 1)? >= 32 { fail Error { at: esds.at, reason: "bad esds descriptor" } }
+    let decoder = descriptor(d, stream, 3, 4)?
+    if field(d, decoder, 0, 1)? != 0x40 { fail Error { at: esds.at, reason: "audio is not AAC-LC" } }
+    descriptor(d, decoder, 13, 5)?
+}
+
+/// Channel count of a layout spelled out in the configuration, and the bit where it ends.
+/// FFmpeg writes one for layouts without a number of their own, such as 5.1(side).
+priv fn channel_layout(d: [u8], asc: Atom, from: u64, index: u64) -> (u64, u64) fails { Error } {
+    // A tag, then the profile and sample rate again, which have to agree.
+    if bits(d, asc, from + 4, 2)? != 1 || bits(d, asc, from + 6, 4)? != index {
+        fail Error { at: asc.at, reason: "unsupported audio channels" }
+    }
+    // Front, side and back elements, then those for low frequencies, data and coupling.
+    let speakers = bits(d, asc, from + 10, 4)? + bits(d, asc, from + 14, 4)? + bits(d, asc, from + 18, 4)?
+    let channels = bits(d, asc, from + 22, 2)?
+    let others = channels * 4 + bits(d, asc, from + 24, 3)? * 4 + bits(d, asc, from + 27, 4)? * 5
+    let p = from + 31
+    // Three optional notes on mixing down.
+    for size in [4u64, 4, 3] { p += if bits(d, asc, p, 1)? == 1 { size + 1 } else { 1 } }
+    // One bit for each speaker element says whether it is a pair.
+    for _ in 0..speakers {
+        channels += 1 + bits(d, asc, p, 1)?
+        p += 5
+    }
+    // A comment follows on the next whole byte, after its length.
+    p = (p + others + 7) / 8 * 8
+    p += 8 + bits(d, asc, p, 8)? * 8
+    let _ = field(d, asc, p / 8, 0)?
+    (channels, p)
+}
+
+/// Samples per second for each index that AAC gives to a rate.
+priv fn sample_rates() -> Vec<u64> {
+    [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+}
+
+/// Sample rate and channel count from an AudioSpecificConfig. Those of HE-AAC are the ones of its
+/// AAC-LC core, which plays without the high frequencies, or in mono, where they are not decoded.
+priv fn sound_format(d: [u8], asc: Atom) -> Format fails { Error } {
+    let at = asc.at
+    // HE-AAC may give its own type, 5 or 29, in front of its core's.
+    let kind = bits(d, asc, 0, 5)?
+    let layered = kind == 5 || kind == 29
+    if kind != 2 && !layered { fail Error { at, reason: "audio is not AAC-LC" } }
+    let rates = sample_rates()
+    let index = bits(d, asc, 5, 4)?
+    let p: u64 = 9
+    let rate: u64 = 0
+    if index == 15 {
+        rate = bits(d, asc, 9, 24)?
+        p = 33
+    } else if index < rates.len() {
+        rate = rates[index]
+    }
+    if rate == 0 || rate > 96000 { fail Error { at, reason: "bad audio sample rate" } }
+    let layout = p
+    if layered {
+        // The rate with the high frequencies, then the core's type.
+        if (asc.end - asc.start) * 8 < p + 13 { fail Error { at, reason: "audio is not AAC-LC" } }
+        p += if bits(d, asc, p + 4, 4)? == 15 { 28 } else { 4 }
+        if bits(d, asc, p + 4, 5)? != 2 { fail Error { at, reason: "audio is not AAC-LC" } }
+        p += 5
+    }
+    // 960-sample frames, a core coder, and an extension flag that AAC-LC does not have.
+    if bits(d, asc, p + 4, 3)? != 0 { fail Error { at, reason: "unsupported AAC frames" } }
+    // Zero stands for a layout that follows, 13 for 24 channels.
+    let counts: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 0, 8, 0]
+    let number = bits(d, asc, layout, 4)?
+    let channels = counts[number]
+    p += 7
+    if number == 0 {
+        let (counted, _) = channel_layout(d, asc, p, index)?
+        channels = counted
+    }
+    if channels == 0 || channels > 8 { fail Error { at, reason: "unsupported audio channels" } }
+    Format { rate, channels, number }
+}
+
+/// The only entry of a sample description table.
+priv fn description(d: [u8], stbl: Atom) -> Atom fails { Error } {
+    let stsd = need(d, stbl, "stsd")?
+    if field(d, stsd, 4, 4)? != 1 { fail Error { at: stsd.at, reason: "need one sample description" } }
+    atom(d, stsd.start + 8, stsd)?
+}
+
+/// The esds box of an mp4a entry. QuickTime's versions 1 and 2 have more fields in front of the
+/// boxes and may hold the esds box inside a wave box. An entry that is not laid out as its version
+/// says is an unknown one.
+priv fn sound_esds(d: [u8], entry: Atom) -> Atom fails { Error } {
+    let version = field(d, entry, 8, 2)?
+    if version > 2 { fail Error { at: entry.at, reason: "unknown audio description" } }
+    let from: u64 = if version == 0 { 28 } else if version == 1 { 44 } else { 64 }
+    let found: Option<Atom> = .None
+    if version == 0 {
+        found = esds_in(d, entry, from, 0)?
+    } else {
+        found = try { esds_in(d, entry, from, 0)? } catch { Error { .. } => fail Error { at: entry.at, reason: "unknown audio description" } }
+        if found.is_none() { fail Error { at: entry.at, reason: "unknown audio description" } }
+    }
+    let .Some(esds) = found else { fail Error { at: entry.at, reason: "no esds box" } }
+    esds
+}
+
+/// The only esds box among the boxes of `parent` that start `from` bytes in, or in a wave box among
+/// them. QuickTime may end the list with four or more zero bytes.
+priv fn esds_in(d: [u8], parent: Atom, from: u64, depth: u64) -> Option<Atom> fails { Error } {
+    let found: Option<Atom> = .None
+    let at = parent.start + from
+    if at > parent.end { fail Error { at: parent.at, reason: "short box" } }
+    while parent.end - at >= 8 {
+        let room = Atom { kind: 0, at, start: at, end: parent.end }
+        if field(d, room, 0, 4)? == 0 { break }
+        let a = atom(d, at, parent)?
+        at = a.end
+        let inner: Option<Atom> = .None
+        if a.kind == tag("esds") {
+            inner = .Some(a)
+        } else if a.kind == tag("wave") && depth == 0 {
+            inner = esds_in(d, a, 0, 1)?
+        }
+        if inner is .Some(x) {
+            if found.is_some() { fail Error { at: a.at, reason: "more than one esds box" } }
+            found = .Some(x)
+        }
+    }
+    found
+}
+
+/// An audio track without its packets, and where those are.
+priv fn read_audio(d: [u8], trak: Atom, source: Source, mut left: u64) -> (Audio, Vec<Span>) fails { Error } {
+    let movie_scale = source.scale
+    let mdia = need(d, trak, "mdia")?
+    let stbl = need(d, need(d, mdia, "minf")?, "stbl")?
+    let entry = description(d, stbl)?
+    if entry.kind != tag("mp4a") { fail Error { at: entry.at, reason: "audio codec is not mp4a" } }
+    let esds = sound_esds(d, entry)?
+    let asc = sound_config(d, esds)?
+    let Format { rate, channels, .. } = sound_format(d, asc)?
+    let mdhd = need(d, mdia, "mdhd")?
+    // HE-AAC is mostly timed by its output, which has twice the rate of its core.
+    let scale = timescale(d, mdhd)?
+    if scale != rate && scale != 2 * rate { fail Error { at: mdhd.at, reason: "audio clock is not its sample rate" } }
+    let frame = AAC_FRAME * (scale / rate)
+
+    let edit = read_edit(d, trak, movie_scale, scale)?
+    if edit.wait != 0 { fail Error { at: edit.at, reason: "audio starts late" } }
+    let packets = locate(d, stbl, source, MAX_SOUNDS, mut left)?
+    let clock = read_clock(d, need(d, stbl, "stts")?, packets.len())?
+    let last = clock.ticks[packets.len() - 1]
+    // The last packet is cut short by its own duration, by the edit, or by both.
+    let end = std.num.min(clock.total, last + frame)
+    if edit.length != 0 {
+        // Past the end of the track the exact length does not matter.
+        let seconds = std.num.min(edit.length / movie_scale, clock.total / scale + 1)
+        let rest = ((edit.length % movie_scale) * scale + movie_scale / 2) / movie_scale
+        end = std.num.min(end, edit.start + seconds * scale + rest)
+    }
+    if end <= last || end <= edit.start { fail Error { at: edit.at, reason: "edit cuts off audio packets" } }
+    // Nanoseconds of a longer delay would not fit.
+    if edit.start > 0xFFFFFFFF { fail Error { at: edit.at, reason: "bad edit start" } }
+    let times_ms: Vec<u64> = []
+    for t in clock.ticks { times_ms.push(millis(t, scale)) }
+    let audio = Audio {
+        config: std.slice.to_vec(d[asc.start..asc.end]),
+        rate,
+        channels,
+        packets: [],
+        times_ms,
+        delay_ns: (edit.start * 1000000000 + scale / 2) / scale,
+        padding_ns: ((last + frame - end) * 1000000000 + scale / 2) / scale,
+    }
+    if edit.start != 0 || edit.length != 0 { return (audio, packets) }
+    let found = try { read_gapless(d, source.moov)? } catch { Error { .. } => .None }
+    let .Some((start, end, kept)) = found else { return (audio, packets) }
+    let total = packets.len() * frame
+    if kept == 0 || kept > total || start + end != total - kept { return (audio, packets) }
+    if end >= frame { fail Error { at: source.moov.at, reason: "gapless tag cuts off audio packets" } }
+    audio.delay_ns = (start * 1000000000 + scale / 2) / scale
+    audio.padding_ns = (end * 1000000000 + scale / 2) / scale
+    (audio, packets)
+}
+
+/// Refuses a fragmented file.
+priv fn check_whole(d: [u8], moov: Atom) fails { Error } {
+    if find(d, moov, 0, "mvex")?.is_some() { fail Error { at: moov.at, reason: "fragmented file" } }
+}
+
+/// The parts of a file held in memory.
+priv fn open(data: [u8]) -> Source fails { Error } {
+    let file = Atom { kind: 0, at: 0, start: 0, end: data.len() }
+    if data.len() < 8 || field(data, file, 4, 4)? != tag("ftyp") {
+        fail Error { at: 0, reason: "not an MP4 file" }
+    }
+    let moov = need(data, file, "moov")?
+    check_whole(data, moov)?
+    let mdat = need(data, file, "mdat")?
+    Source { moov, mdat, scale: timescale(data, need(data, moov, "mvhd")?)?, base: 0 }
+}
+
+/// What a track holds, such as "vide" or "soun".
+priv fn handler(data: [u8], trak: Atom) -> u64 fails { Error } {
+    field(data, need(data, need(data, trak, "mdia")?, "hdlr")?, 8, 4)?
+}
+
+/// Parses a whole MP4 or MOV file held in memory. The result owns copies of everything it needs.
+pub fn parse(data: [u8]) -> Movie fails { Error } {
+    read_movie(data, true, false)?
+}
+
+/// Read just the AVC track. Discarded audio and subtitle tracks need no codec support.
+pub fn video_only(data: [u8]) -> Movie fails { Error } {
+    read_movie(data, false, false)?
+}
+
+/// Like `parse`, for a copy that keeps the way the video is turned. `display_matrix` says how.
+pub fn parse_copy(data: [u8]) -> Movie fails { Error } {
+    read_movie(data, true, true)?
+}
+
+/// Like `video_only`, for a copy that keeps the way the video is turned.
+pub fn video_only_copy(data: [u8]) -> Movie fails { Error } {
+    read_movie(data, false, true)?
+}
+
+/// The nine numbers, 36 bytes, of the video track's transformation matrix from its tkhd box, as
+/// the file holds them. The identity matrix is 00010000 00000000 00000000 00000000 00010000 ...
+/// 40000000. A file without a video track gives the identity matrix.
+pub fn display_matrix(data: [u8]) -> Vec<u8> fails { Error } {
+    let moov = open(data)?.moov
+    let at = moov.start
+    while at < moov.end {
+        let a = atom(data, at, moov)?
+        at = a.end
+        if a.kind != tag("trak") || handler(data, a)? != tag("vide") { continue }
+        let tkhd = need(data, a, "tkhd")?
+        let from: u64 = if wide(data, tkhd)? { 52 } else { 40 }
+        let _ = field(data, tkhd, from + 32, 4)?
+        return std.slice.to_vec(data[tkhd.start + from..tkhd.start + from + 36])
+    }
+    identity_matrix()
+}
+
+/// The matrix that leaves the video as it is coded.
+pub fn identity_matrix() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..9 {
+        out.push_u32_be(if i == 8 { 0x40000000 } else if i == 0 || i == 4 { 0x10000 } else { 0 })
+    }
+    out
+}
+
+priv fn read_movie(data: [u8], keep_audio: bool, turned: bool) -> Movie fails { Error } {
+    let (movie, video, sound) = read_tracks(data, open(data)?, keep_audio, turned, MAX_FRAMES)?
+    let prefix = prefix_size(movie.config)
+    for s in video { check_unit(data, s.at, s.at + s.size, prefix)? }
+    let Movie { width, height, config, times_ms, frame_ns, audio, .. } = move movie
+    let filled: Option<Audio> = .None
+    if move audio is .Some(track) {
+        track.packets = copy_packets(data, sound)
+        filled = .Some(move track)
+    }
+    Movie { width, height, config, packets: copy_packets(data, video), times_ms, frame_ns, audio: move filled }
+}
+
+/// How many bytes the length of a NAL unit takes.
+priv fn prefix_size(config: [u8]) -> u64 { (config[4] & 3).to_u64() + 1 }
+
+/// A movie without its packets, then where those of the video and of the audio are.
+priv fn read_tracks(data: [u8], source: Source, keep_audio: bool, turned: bool, limit: u64) -> (Movie, Vec<Span>, Vec<Span>)
+    fails { Error }
+{
+    let moov = source.moov
+    let movie_scale = source.scale
+    let video: Option<Atom> = .None
+    let sound: Option<Atom> = .None
+    let at = moov.start
+    while at < moov.end {
+        let a = atom(data, at, moov)?
+        at = a.end
+        if a.kind != tag("trak") { continue }
+        let holds = handler(data, a)?
+        if holds == tag("vide") {
+            if video.is_some() { fail Error { at: a.at, reason: "more than one video track" } }
+            video = .Some(a)
+        } else if !keep_audio { continue }
+        else if holds == tag("soun") {
+            if is_pcm_track(data, a)? { fail Error { at: a.at, reason: "uncompressed audio cannot be copied on this route" } }
+            if sound.is_some() { fail Error { at: a.at, reason: "more than one audio track" } }
+            sound = .Some(a)
+        } else if holds == tag("tmcd") || holds == tag("data") || holds == tag("text") {
+            // Timecode and data tracks carry nothing to show or hear, and FFmpeg ignores them too. A text
+            // track holds the titles of chapters. Subtitles have the handler sbtl.
+            continue
+        } else {
+            fail Error { at: a.at, reason: "track is not video or audio" }
+        }
+    }
+    let .Some(trak) = video else { fail Error { at: moov.at, reason: "no video track" } }
+    if !turned { check_matrix(data, need(data, trak, "tkhd")?)? }
+    let mdia = need(data, trak, "mdia")?
+    let scale = timescale(data, need(data, mdia, "mdhd")?)?
+    let stbl = need(data, need(data, mdia, "minf")?, "stbl")?
+
+    let entry = description(data, stbl)?
+    if entry.kind != tag("avc1") { fail Error { at: entry.at, reason: "codec is not avc1" } }
+    let width = field(data, entry, 24, 2)?
+    let height = field(data, entry, 26, 2)?
+    if width == 0 || height == 0 { fail Error { at: entry.at, reason: "bad video size" } }
+    if find(data, entry, 78, "clap")?.is_some() { fail Error { at: entry.at, reason: "cropped video" } }
+    if find(data, entry, 78, "pasp")? is .Some(pasp) {
+        let across = field(data, pasp, 0, 4)?
+        let down = field(data, pasp, 4, 4)?
+        if across == 0 || across != down {
+            fail Error { at: pasp.at, reason: "pixels are not square" }
+        }
+    }
+    let .Some(avcc) = find(data, entry, 78, "avcC")? else { fail Error { at: entry.at, reason: "no avcC box" } }
+    let config = read_config(data, avcc)?
+
+    let left = source.mdat.end - source.mdat.start
+    let packets = locate(data, stbl, source, limit, mut left)?
+    let stts = need(data, stbl, "stts")?
+    let Clock { ticks, nominal, .. } = read_clock(data, stts, packets.len())?
+    let frame_ns = nominal * 1000000000 / scale
+    if frame_ns == 0 { fail Error { at: stts.at, reason: "bad frame duration" } }
+    let edit = read_edit(data, trak, movie_scale, scale)?
+    let times_ms = show_times(data, stbl, move ticks, edit, movie_scale, scale)?
+    let audio: Option<Audio> = .None
+    let sounds: Vec<Span> = []
+    if sound is .Some(track) {
+        let (found, spans) = read_audio(data, track, source, mut left)?
+        audio = .Some(found)
+        sounds = spans
+    }
+    (Movie { width, height, config, packets: [], times_ms, frame_ns, audio }, packets, sounds)
+}
+
+/// Up to 16 hexadecimal digits of the atom's payload.
+priv fn hex_field(d: [u8], a: Atom, offset: u64, digits: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    for i in offset..offset + digits {
+        let c = field(d, a, i, 1)?
+        let n: u64 = if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else {
+            fail Error { at: a.at, reason: "bad hexadecimal number" }
+        }
+        v = v * 16 + n
+    }
+    v
+}
+
+/// The iTunSMPB tag, where Apple's encoder says how many samples to drop at the start and at the
+/// end and how many are left in between.
+priv fn read_gapless(d: [u8], moov: Atom) -> Option<(u64, u64, u64)> fails { Error } {
+    let meta = need(d, need(d, moov, "udta")?, "meta")?
+    let .Some(list) = find(d, meta, 4, "ilst")? else { return .None }
+    let at = list.start
+    while at < list.end {
+        let item = atom(d, at, list)?
+        at = item.end
+        if item.kind != tag("----") { continue }
+        let name = need(d, item, "name")?
+        if d[name.start..name.end] != b"\x00\x00\x00\x00iTunSMPB" { continue }
+        // Four numbers after the value's type and language, each with a space in front.
+        let value = need(d, item, "data")?
+        return .Some((hex_field(d, value, 18, 8)?, hex_field(d, value, 27, 8)?, hex_field(d, value, 36, 16)?))
+    }
+    .None
+}
+
+/// The AAC-LC track of an M4A or MP4 file held in memory, as `parse` returns it. Video, cover art,
+/// subtitles and other tracks may hold anything and are not checked, but there must be exactly one
+/// audio track.
+///
+/// Without an edit list, the start and end to drop come from an iTunSMPB tag if there is one. A tag
+/// that does not add up to the length of the track is ignored.
+pub fn extract_audio(data: [u8]) -> Audio fails { Error } {
+    let source = open(data)?
+    let moov = source.moov
+    let sound: Option<Atom> = .None
+    let at = moov.start
+    while at < moov.end {
+        let a = atom(data, at, moov)?
+        at = a.end
+        if a.kind != tag("trak") || handler(data, a)? != tag("soun") { continue }
+        if sound.is_some() { fail Error { at: a.at, reason: "more than one audio track" } }
+        sound = .Some(a)
+    }
+    let .Some(track) = sound else { fail Error { at: moov.at, reason: "no audio track" } }
+    let left = source.mdat.end - source.mdat.start
+    let (audio, spans) = read_audio(data, track, source, mut left)?
+    audio.packets = copy_packets(data, spans)
+    audio
+}
+
+/// Reads a whole .aac file held in memory: ADTS frames of AAC-LC with one packet in each, back to
+/// back from the first byte to the last. Tags around them are refused. ADTS has no way to say how
+/// much sound to drop, so `delay_ns` and `padding_ns` are zero. Checksums are skipped, not checked.
+pub fn read_adts(data: [u8]) -> Audio fails { Error } {
+    if data.len() == 0 { fail Error { at: 0, reason: "no ADTS frames" } }
+    let config: Vec<u8> = []
+    let rate: u64 = 0
+    let channels: u64 = 0
+    let packets: Vec<Vec<u8>> = []
+    let times_ms: Vec<u64> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let left = data.len() - at
+        if left < ADTS_HEAD { fail Error { at, reason: "short ADTS header" } }
+        let head = Atom { kind: 0, at, start: at, end: at + ADTS_HEAD }
+        // The sync word, then the MPEG version, which makes no difference, and a layer of zero.
+        if bits(data, head, 0, 12)? != 0xFFF || bits(data, head, 13, 2)? != 0 {
+            fail Error { at, reason: "no ADTS frame here" }
+        }
+        // The profile is one less than the object type in an AudioSpecificConfig.
+        if bits(data, head, 16, 2)? != 1 { fail Error { at, reason: "audio is not AAC-LC" } }
+        let index = bits(data, head, 18, 4)?
+        if index >= sample_rates().len() { fail Error { at, reason: "bad audio sample rate" } }
+        // Zero says that the first packet holds the layout.
+        let number = bits(data, head, 23, 3)?
+        if number == 0 { fail Error { at, reason: "unsupported audio channels" } }
+        let size = bits(data, head, 30, 13)?
+        // Several packets in a frame cannot be told apart without decoding them.
+        if bits(data, head, 54, 2)? != 0 { fail Error { at, reason: "more than one packet in an ADTS frame" } }
+        // A checksum follows the header unless this bit is set.
+        let skip = if bits(data, head, 15, 1)? == 1 { ADTS_HEAD } else { ADTS_HEAD + 2 }
+        if size < skip { fail Error { at, reason: "bad ADTS frame size" } }
+        if size == skip { fail Error { at, reason: "empty frame" } }
+        if size > left { fail Error { at, reason: "ADTS frame runs past the file" } }
+        if packets.len() == MAX_SOUNDS { fail Error { at, reason: "too many frames" } }
+
+        let word = (2 << 11) | (index << 7) | (number << 3)
+        let own: Vec<u8> = [(word >> 8).to_u8(), (word & 255).to_u8()]
+        if packets.len() == 0 {
+            let format = sound_format(own, Atom { kind: 0, at, start: 0, end: 2 })?
+            rate = format.rate
+            channels = format.channels
+            config = own
+        } else if own != config {
+            fail Error { at, reason: "audio format changes" }
+        }
+        times_ms.push(millis(packets.len() * AAC_FRAME, rate))
+        packets.push(std.slice.to_vec(data[at + skip..at + size]))
+        at += size
+    }
+    Audio { config, rate, channels, packets, times_ms, delay_ns: 0, padding_ns: 0 }
+}
+
+/// Writes the packets of an AAC-LC track as an .aac file, one ADTS frame each.
+///
+/// ADTS holds neither times nor trimming. Packets that are not back to back, to within half a
+/// packet, are refused. `delay_ns` and `padding_ns` are left out, as FFmpeg does when it copies, so
+/// players also play the encoder's delay and the padding.
+pub fn write_adts(audio: Audio) -> Vec<u8> fails { Error } {
+    let asc = Atom { kind: 0, at: 0, start: 0, end: audio.config.len() }
+    let Format { rate, channels, number } = sound_format(audio.config, asc)?
+    if audio.rate != rate || audio.channels != channels {
+        fail Error { at: 0, reason: "audio does not match its configuration" }
+    }
+    // The configuration may spell a rate out, but ADTS only has room for an index.
+    let rates = sample_rates()
+    let index: u64 = 0
+    while index < rates.len() && rates[index] != rate { index += 1 }
+    if index == rates.len() { fail Error { at: 0, reason: "ADTS cannot hold this sample rate" } }
+    if number == 0 || number > 7 { fail Error { at: 0, reason: "ADTS cannot hold these audio channels" } }
+    let count = audio.packets.len()
+    if count == 0 { fail Error { at: 0, reason: "track has no packets" } }
+    if count > MAX_SOUNDS { fail Error { at: 0, reason: "too many frames" } }
+    if audio.times_ms.len() != count { fail Error { at: 0, reason: "packets and times differ in number" } }
+
+    let out: Vec<u8> = []
+    for i in 0..count {
+        let at = out.len()
+        let time = audio.times_ms[i]
+        let even = millis(i * AAC_FRAME, rate)
+        let off = if time > even { time - even } else { even - time }
+        if off > millis(AAC_FRAME / 2, rate) { fail Error { at, reason: "audio packets are not back to back" } }
+        let size = audio.packets[i].len()
+        if size == 0 { fail Error { at, reason: "empty frame" } }
+        if size > MAX_ADTS - ADTS_HEAD { fail Error { at, reason: "frame is too large for ADTS" } }
+        size += ADTS_HEAD
+        // Sync word, MPEG-4, no checksum, then AAC-LC.
+        out.push_bytes(b"\xFF\xF1")
+        out.push((0x40 | (index << 2) | (number >> 2)).to_u8())
+        out.push((((number & 3) << 6) | (size >> 11)).to_u8())
+        out.push(((size >> 3) & 255).to_u8())
+        // A buffer fullness of all ones means a variable bit rate. One packet is coded as zero.
+        out.push((((size & 7) << 5) | 31).to_u8())
+        out.push(0xFC)
+        out.push_bytes(audio.packets[i])
+    }
+    out
+}

@@ -1,12 +1,45 @@
 Lock {
   deps: [
     LockedDep {
+      name: "aac"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:cef98c99f235d71053ff572122712369c697124cac799dc38f4c80401ebbea94"
+      path: "aac"
+      deps: ["aacfilter", "aacvlc"]
+    }
+    LockedDep {
+      name: "aacfilter"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:72084259bc26e7125939ee06fd82ef1faed604bafc860a3cd2f747bc0b4c302c"
+      path: "aacfilter"
+    }
+    LockedDep {
+      name: "aacvlc"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:cf5e697d34cc1d6b726442cda8db47e93357ece740052cde9698c18785b8af4a"
+      path: "aacvlc"
+    }
+    LockedDep {
       name: "ansi"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
       commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
       hash: "blake3:b864048934c46c722a31dd0620dedaff891ec6af515303737d317db56d186634"
       path: "pkg/ansi"
+    }
+    LockedDep {
+      name: "avchead"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:09ec180ba60719cc1090a5b581b01d5f16574d75b74182e5bd49f21d10a003ce"
+      path: "avchead"
     }
     LockedDep {
       name: "csv"
@@ -61,6 +94,33 @@ Lock {
       hash: "blake3:cc5541fe98de46ff69c2a2cb8c8bc17aed24513a6fdf129e87a81ac8267f47fb"
       path: "pkg/md"
       deps: ["ansi", "html"]
+    }
+    LockedDep {
+      name: "mkvwrite"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:b135077ae5d5c345347b265209aa94c4ba20c45ab0980f34c4f4b56657ebf486"
+      path: "mkvwrite"
+      deps: ["avchead"]
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "mp2dec"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:ca7522e00ec2907de0101190243ba3e36d9578700b44258033e3a26139ca86d4"
+      path: "mp2dec"
+    }
+    LockedDep {
+      name: "mp3dec"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:ae1c0839a3551526c79600e8828e4a63498a0140622826aafd6ab367068ae4af"
+      path: "mp3dec"
+      deps: ["mp2dec"]
     }
     LockedDep {
       name: "pdf"

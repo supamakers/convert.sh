@@ -1,0 +1,118 @@
+namespace convertsh
+
+fn aac_target(ext: str) -> bool { ext == "aac" || ext == "m4a" }
+
+/// Preserve AAC packets on container changes. ADTS cannot store the gapless edit.
+fn wrap_aac(track: mp4read.Audio, dst: str) -> Vec<u8> fails { mp4read.Error, mp4write.Error } {
+    if dst == "aac" { return mp4read.write_adts(track)? }
+    mp4write.audio_only(track)?
+}
+
+fn encode_aac(samples: [u8], hz: u32, channels: u16, bits: u16, dst: str) -> Vec<u8>
+    fails { aacenc.Error, mp4write.Error, mp4read.Error, std.Malformed } {
+    let step = frame_bytes(hz,channels,bits)?
+    if samples.len == 0 || samples.len%step.to_u64() != 0 { fail std.Malformed { at: 0 } }
+    let rate = hz.to_u64()
+    let ch = channels.to_u64()
+    let bitrate = if rate < 20000 { 4*rate*ch } else { 80000*ch }
+    if bits == 16 { return wrap_aac(aacenc.encode(samples,rate,ch,bitrate)?,dst)? }
+    // The encoder accepts PCM16. Retain the two most significant bytes per signed sample.
+    let pcm = std.bytes.Bytes.with_capacity(samples.len/3*2)
+    let i = 0u64
+    while i < samples.len {
+        pcm.push_byte(samples[i+1])
+        pcm.push_byte(samples[i+2])
+        i += 3
+    }
+    wrap_aac(aacenc.encode(pcm.view_of(),rate,ch,bitrate)?,dst)?
+}
+
+/// Reuse the RIFF, IFF and AU readers on the same verified descriptor as the sample read.
+fn encode_pcm(input: str, expected: std.sys.Stat, src: str, dst: str) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, aacenc.Error, mp4read.Error, mp4write.Error } {
+    let fd = std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
+    let result = try {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if stat != expected || stat.kind != std.sys.FileKind.File || stat.len > 67108864 {
+            fail std.sys.io(.Invalid,input)
+        }
+        let format = read_pcm(fd,stat.len,src)?
+        let data = std.sys.Fs.read_exact_at(fd,format.start,format.size)?
+        if std.sys.Fs.stat_fd(fd)? != stat { fail std.sys.io(.Invalid,input) }
+        if src == "wav" {
+            encode_aac(data.view_of(),format.hz,format.channels,format.bits,dst)?
+        } else {
+            let little = std.bytes.Bytes.with_capacity(format.size)
+            swap_pcm(data.view_of(),format.bits,mut little)
+            encode_aac(little.view_of(),format.hz,format.channels,format.bits,dst)?
+        }
+    } catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e },
+    }
+    std.sys.Fs.close(move fd)?
+    result
+}
+
+fn render_s16(samples: [u8], rate: u32, channels: u16, dst: str) -> Vec<u8>
+    fails { flac.Error, std.Malformed, aacenc.Error, mp4read.Error, mp4write.Error } {
+    let s = pcm_span(rate,channels,16,0,samples.len)?
+    if dst == "flac" {
+        let format = flac.Format { sample_rate: rate,channels: channels.to_u8(),bits_per_sample: 16 }
+        return flac.encode(format,samples)?
+    }
+    if aac_target(dst) { return encode_aac(samples,rate,channels,16,dst)? }
+    let out = pcm_header(s,dst)?
+    if dst == "wav" { out.push_bytes(samples) } else { swap_pcm(samples,16,mut out) }
+    out.into_vec()
+}
+
+fn trim_samples(ns: u64, rate: u64) -> u64 fails { std.Malformed } {
+    if ns > 60000000000 || rate > 96000 { fail std.Malformed { at: 0 } }
+    (ns*rate+500000000)/1000000000
+}
+
+/// Take edit-list delay and padding from the container, never from the filename.
+fn decode_aac(track: mp4read.Audio, dst: str) -> Vec<u8>
+    fails { std.Malformed, aac.Error, flac.Error, aacenc.Error, mp4read.Error, mp4write.Error } {
+    if track.packets.is_empty() || track.channels < 1 || track.channels > 2 || track.wait_ns != 0 {
+        fail std.Malformed { at: 0 }
+    }
+    let decoder = aac.Decoder.open(track.rate,track.channels,track.config.view_of(),track.packets[0].view_of())?
+    let ch = decoder.channels()
+    let hz = decoder.rate()
+    if ch < 1 || ch > 2 || decoder.replicates() { fail std.Malformed { at: 0 } }
+    let total = track.packets.len()*decoder.samples()
+    let align = 2*ch
+    let skip = trim_samples(track.delay_ns,hz)?
+    let trim = trim_samples(track.padding_ns,hz)?
+    if total*align > 67108864 || skip+trim >= total { fail std.Malformed { at: 0 } }
+    let out = std.bytes.Bytes.with_capacity(total*align)
+    for packet in track.packets {
+        let samples = decoder.decode(packet.view_of())?
+        if samples.len() != decoder.samples()*ch { fail std.Malformed { at: 0 } }
+        for sample in samples { out.push_u16_le(sample.to_u16()) }
+    }
+    let pcm = out.view_of()
+    render_s16(pcm[skip*align..(total-trim)*align],hz.to_u32(),ch.to_u16(),dst)?
+}
+
+fn mpeg_audio(data: [u8], src: str, dst: str) -> Vec<u8>
+    fails { std.Malformed, flac.Error, mp3file.Error, mp4read.Error, mp4write.Error, aac.Error, aacenc.Error } {
+    if src == "mp3" {
+        let decoded = mp3file.decode(data)?
+        return render_s16(decoded.pcm.view_of(),decoded.rate,decoded.channels,dst)?
+    }
+    if src == "flac" {
+        let samples: Vec<u8> = []
+        let fmt = flac.decode_into(data,67108864,mut samples)?
+        return encode_aac(samples.view_of(),fmt.sample_rate,fmt.channels.to_u16(),fmt.bits_per_sample.to_u16(),dst)?
+    }
+    let track = if src == "aac" { mp4read.read_adts(data)? } else { mp4read.extract_audio(data)? }
+    if aac_target(dst) { return wrap_aac(track,dst)? }
+    decode_aac(track,dst)?
+}
+
+test "AAC trim rounds to the nearest sample" {
+    assert trim_samples(23219955,44100)? == 1024
+    assert trim_samples(21333333,48000)? == 1024
+}

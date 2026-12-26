@@ -1,0 +1,119 @@
+/// An AAC-LC encoder for sound of 1 to 8 channels (ISO/IEC 14496-3, subpart 4).
+///
+/// Every frame goes through a windowed MDCT with block switching, a hearing model that finds how
+/// much noise each band can hide, and a search for the scalefactors that trade that noise against
+/// bits at one price for the whole file. The price is set so that the average bitrate comes out as
+/// asked. Loud or complex frames therefore get more bits than quiet ones.
+namespace aacenc
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// Samples per channel in a packet.
+const FRAME: u64 = 1024
+/// The decoder's input buffer per channel in bits, which no packet may exceed.
+const MOST_BITS: u64 = 6144
+/// Rates by sampling frequency index.
+const RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+/// The packet count `mp4read` and `mp4write` stop at.
+const MOST_PACKETS: u64 = 500000
+
+/// The highest bitrate in bits per second that AAC-LC allows at this sample rate.
+pub fn max_bitrate(rate: u64, channels: u64) -> u64 { MOST_BITS * full_channels(channels) * rate / FRAME }
+
+/// The lowest bitrate `encode` accepts at this sample rate.
+pub fn min_bitrate(rate: u64, channels: u64) -> u64 { rate * full_channels(channels) / 8 }
+
+/// Encodes signed 16-bit little-endian samples, interleaved in the order of the
+/// speakers of `channel_mask`, to AAC-LC packets without ADTS headers. `bitrate` is the target average in bits per second.
+///
+/// Decoders return 1024 samples of start-up sound before the first real one, which `delay_ns`
+/// covers, and `padding_ns` covers what the last packet holds beyond the end. Sound so
+/// simple that the finest coding here takes fewer bits than asked for gets a lower bitrate.
+pub fn encode(pcm: [u8], rate: u64, channels: u64, bitrate: u64) -> mp4read.Audio fails { Error } {
+    let _ = check_format(rate, channels, bitrate)?
+    if pcm.len() % (2 * channels) != 0 { fail Error { reason: "PCM data ends inside a sample" } }
+    let count = pcm.len() / (2 * channels)
+    let scan = Scan.new(rate, channels, bitrate, count)?
+    let piece = PIECE * 2 * channels
+    let at: u64 = 0
+    while at < pcm.len() {
+        let end = least(at + piece, pcm.len())
+        scan.feed(pcm[at..end])?
+        at = end
+    }
+    let encoder = scan.finish()?
+    let packets: Vec<Vec<u8>> = []
+    at = 0
+    while at < pcm.len() {
+        let end = least(at + piece, pcm.len())
+        for p in encoder.push(pcm[at..end])? { packets.push(p.clone()) }
+        at = end
+    }
+    let frames = encoder.frames()
+    mp4read.Audio {
+        config: encoder.config()
+        rate
+        channels
+        packets
+        times_ms: [frame_time_ms(k, rate) for k in 0..frames]
+        delay_ns: encoder.delay_ns()
+        padding_ns: encoder.padding_ns()
+    }
+}
+
+/// Checks that `encode` takes this sound format and bitrate, and returns the index of the rate.
+pub fn check_format(rate: u64, channels: u64, bitrate: u64) -> u64 fails { Error } {
+    if channels == 0 || channels > 8 { fail Error { reason: "AAC encoder supports 1 to 8 channels, not $channels" } }
+    let index: u64 = 0
+    while index < 13 && RATES[index] != rate { index += 1 }
+    if index == 13 { fail Error { reason: "unsupported AAC sample rate $rate" } }
+    let low = min_bitrate(rate, channels)
+    let high = max_bitrate(rate, channels)
+    if bitrate < low || bitrate > high {
+        fail Error { reason: "AAC bitrate must be from $low to $high bits per second here, not $bitrate" }
+    }
+    index
+}
+
+/// The speakers of a channel count as a WAV channel mask: mono, stereo, 3.0, 4.0, 5.0, 5.1, 6.1 and
+/// 7.1. The packets cannot say that they are for others.
+pub fn channel_mask(channels: u64) -> u64 {
+    match channels {
+        1 => 0x4,
+        2 => 0x3,
+        3 => 0x7,
+        4 => 0x107,
+        5 => 0x37,
+        6 => 0x3F,
+        7 => 0x13F,
+        8 => 0x63F,
+        _ => 0,
+    }
+}
+
+/// The channel configuration for a channel count. Every decoder takes number 7 for 7.1, although it
+/// was meant for five speakers in front.
+priv fn configuration(channels: u64) -> u64 {
+    match channels {
+        7 => 11,
+        8 => 7,
+        _ => channels,
+    }
+}
+
+/// Object type 2, the rate, the channels, then 1024-sample frames and no extensions.
+priv fn config_bytes(rate: u64, channels: u64) -> Vec<u8> {
+    let index: u64 = 0
+    while RATES[index] != rate { index += 1 }
+    [(2 * 8 + index / 2).to_u8(), (index % 2 * 128 + configuration(channels) * 8).to_u8()]
+}
+
+priv fn nanoseconds(count: u64, rate: u64) -> u64 { (count * 1000000000 + rate / 2) / rate }
+
+/// The sample at `index` among those of all channels.
+@inline
+priv fn sample(pcm: [u8], index: u64) -> f64 {
+    let word = pcm[2 * index].to_i64() | (pcm[2 * index + 1].to_i64() << 8)
+    (if word >= 32768 { word - 65536 } else { word }).to_f64()
+}

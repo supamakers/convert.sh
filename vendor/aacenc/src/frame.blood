@@ -1,0 +1,361 @@
+namespace aacenc
+
+/// A syntax element: one channel, a pair of channels that share what they can, or a low-frequency
+/// channel.
+struct Seat {
+    /// The code of the element: 0, 1 or 3.
+    kind: u64
+    /// Its number among the elements of the same kind.
+    tag: u64
+    /// Its channels, counted in the order of the samples.
+    places: Vec<u64>
+}
+
+/// The elements for a channel count in the order that the channel configuration asks for. Samples
+/// come in the order of a WAV file with the speakers of `channel_mask`.
+priv fn seats(channels: u64) -> Vec<Seat> {
+    let center = Seat { kind: 0, tag: 0, places: [2] }
+    let front = Seat { kind: 1, tag: 0, places: [0, 1] }
+    let low = Seat { kind: 3, tag: 0, places: [3] }
+    match channels {
+        1 => [Seat { kind: 0, tag: 0, places: [0] }],
+        2 => [front],
+        3 => [center, front],
+        4 => [center, front, Seat { kind: 0, tag: 1, places: [3] }],
+        5 => [center, front, Seat { kind: 1, tag: 1, places: [3, 4] }],
+        6 => [center, front, Seat { kind: 1, tag: 1, places: [4, 5] }, low],
+        7 => [center, front, Seat { kind: 1, tag: 1, places: [4, 5] }, Seat { kind: 0, tag: 1, places: [6] }, low],
+        _ => [center, front, Seat { kind: 1, tag: 1, places: [6, 7] }, Seat { kind: 1, tag: 2, places: [4, 5] }, low],
+    }
+}
+
+/// The channels that count for the bitrate. The low-frequency one takes next to nothing.
+priv fn full_channels(channels: u64) -> u64 { if channels >= 6 { channels - 1 } else { channels } }
+
+/// A low-frequency channel sends no more bands than this, the lowest 560 to 1100 Hz.
+const LOW_BANDS: u64 = 12
+
+/// Everything about one element that is reused from frame to frame.
+struct Coder {
+    seat: Seat
+    channels: u64
+    analysis: aacfilter.Analysis
+    long: Model
+    short: Model
+    steps: Steps
+    books: Books
+    /// The number of bands worth sending in long and short windows.
+    long_bands: u64
+    short_bands: u64
+    /// By channel: the spectrum, and the noise each band of each window can hide.
+    lines: Vec<Vec<f64>>
+    hidden: Vec<Vec<f64>>
+    /// The spectrum in bitstream order. The noise each band can hide follows the flat band order.
+    ordered: Vec<Vec<f64>>
+    weights: Vec<Vec<f64>>
+    block: Vec<f64>
+    sides: Vec<Side>
+    plan: Plan
+    /// For each band, whether the two channels are coded as their middle and difference.
+    joint: Vec<bool>
+    /// Hidden energy per line at which flat and shaped noise cost the same, from the loudness of the
+    /// whole sound.
+    heard: f64
+}
+
+/// One coder for each element. `power` is the mean square of the samples of the sound.
+priv fn new_coders(rate: u64, channels: u64, bitrate: u64, power: f64) -> Vec<Coder> fails { Error } {
+    let coders: Vec<Coder> = []
+    for seat in seats(channels) { coders.push(new_coder(rate, seat.clone(), bitrate / full_channels(channels), power)?) }
+    coders
+}
+
+/// `bitrate` is that of one channel.
+priv fn new_coder(rate: u64, move seat: Seat, bitrate: u64, power: f64) -> Coder fails { Error } {
+    let long = new_model(rate, false)?
+    let short = new_model(rate, true)?
+    let top = bandwidth(rate, bitrate) * WIDEN
+    let channels = seat.places.len()
+    let bands = bands_below(long.bands, top, rate)
+    Coder {
+        heard: std.f64.max(HEARD_SHARE * power, HEARD_LEAST)
+        channels
+        long_bands: if seat.kind == 3 { least(bands, LOW_BANDS) } else { bands }
+        seat
+        analysis: aacfilter.Analysis.new()
+        short_bands: bands_below(short.bands, top, rate)
+        long
+        short
+        steps: new_steps()
+        books: new_books()?
+        lines: [floats(1024) for _ in 0..channels]
+        hidden: [floats(MOST_BANDS + 8) for _ in 0..channels]
+        ordered: [floats(1024) for _ in 0..channels]
+        weights: [floats(MOST_BANDS) for _ in 0..channels]
+        block: floats(2048)
+        sides: [new_side() for _ in 0..channels]
+        plan: Plan { sequence: 0, groups: [1], count: 0, starts: [0] }
+        joint: [false for _ in 0..MOST_BANDS]
+    }
+}
+
+/// The highest frequency to send in hertz for a bitrate per channel. At low rates the bits do more
+/// good further down.
+priv fn bandwidth(rate: u64, bitrate: u64) -> f64 {
+    let points: [(f64, f64); 8] = [
+        (12000.0, 5000.0), (24000.0, 8000.0), (32000.0, 11000.0), (48000.0, 14500.0),
+        (64000.0, 16500.0), (80000.0, 18000.0), (96000.0, 19500.0), (128000.0, 20500.0),
+    ]
+    let b = bitrate.to_f64()
+    if b <= points[0].0 { return points[0].1 }
+    for i in 1u64..8 {
+        if b < points[i].0 {
+            let (x0, y0) = points[i - 1]
+            let (x1, y1) = points[i]
+            return y0 + (y1 - y0) * (b - x0) / (x1 - x0)
+        }
+    }
+    if b < 160000.0 { 20500.0 } else { rate.to_f64() / 2.0 }
+}
+
+/// The number of bands that start below a frequency.
+priv fn bands_below(bands: Vec<u64>, hertz: f64, rate: u64) -> u64 {
+    let count = bands.len() - 1
+    let lines = bands[count]
+    let used: u64 = 0
+    for b in 0..count {
+        if bands[b].to_f64() * rate.to_f64() / (2 * lines).to_f64() < hertz { used = b + 1 }
+    }
+    used
+}
+
+/// The 2048 samples that frame `k` transforms, from sample `k * 1024 - 1024` on, for each channel
+/// in turn. Both ends of the sound continue with silence. `pcm` holds the samples from number `from`
+/// on, out of `count`, and `out` keeps the value it has for any sample that is not among them.
+priv fn fill_window(mut out: Vec<f64>, pcm: [u8], channels: u64, count: u64, from: u64, k: u64) -> () {
+    let held = pcm.len() / (2 * channels)
+    for i in 0u64..2 * FRAME {
+        let at = k * FRAME + i
+        if at < FRAME || at - FRAME >= count || at - FRAME < from || at - FRAME - from >= held { continue }
+        for ch in 0..channels {
+            out[ch * 2 * FRAME + i] = sample(pcm, (at - FRAME - from) * channels + ch)
+        }
+    }
+}
+
+/// Transforms a frame from its `window` and works out the weight of noise in each band, ready to
+/// solve. A low-frequency channel only has long windows, whatever `sequence` the others take.
+priv fn prepare(mut coders: Vec<Coder>, window: [f64], sequence: u64) -> () fails { Error } {
+    for i in 0..coders.len() {
+        prepare_element(mut coders[i], window, if coders[i].seat.kind == 3 { 0 } else { sequence })?
+    }
+}
+
+priv fn prepare_element(mut c: Coder, window: [f64], sequence: u64) -> () fails { Error } {
+    for ch in 0..c.channels {
+        let from = c.seat.places[ch] * 2 * FRAME
+        for i in 0u64..2048 { c.block[i] = window[from + i] }
+        try { c.analysis.process(c.block, sequence, SHAPE, SHAPE, mut c.lines[ch])? } catch {
+            aacfilter.Error { reason } => fail Error { reason }
+        }
+    }
+    if sequence == 2 { prepare_short(mut c) } else { prepare_long(mut c, sequence) }
+    if c.channels == 2 { join(mut c) }
+    for ch in 0..c.channels {
+        load(mut c.sides[ch], c.plan, c.ordered[ch])
+        for b in 0..c.plan.starts.len() - 1 { c.sides[ch].weight[b] = c.weights[ch][b] }
+    }
+}
+
+/// The cost of one unit of noise energy in a band of `lines` lines that can hide `hidden` units.
+///
+/// The search settles where noise costs the same per bit everywhere. A price proportional to
+/// `lines^-0.7 / hidden^GAMMA` puts the noise level between two aims: with GAMMA 1 it follows what
+/// the ear can hide, band by band, and with GAMMA 0 every line gets the same noise (least squared
+/// error). Measured against FFmpeg's encoder at the same bitrate, pure hearing-model noise lost 6 to
+/// 7 dB of signal-to-noise ratio on tones and small noise; a quarter of the way keeps most of the
+/// shaping and wins that back. `heard` is the hidden energy per line at which both aims agree, which
+/// keeps the prices at the same scale for loud and quiet sound alike.
+priv fn weigh(c: Coder, lines: u64, hidden: f64) -> f64 {
+    let each = hidden / lines.to_f64()
+    9.5 * std.f64.pow(lines.to_f64(), -0.7) / (std.f64.pow(each, GAMMA) * std.f64.pow(c.heard, 1.0 - GAMMA))
+}
+
+/// How much of the hearing model's shape the noise keeps, from 0 (flat noise) to 1 (all of it).
+const GAMMA: f64 = 0.25
+/// `heard` as a share of the mean square of the samples, and the least it can be. A line of a
+/// transform of 2048 samples holds about 2048 times the power of the sound.
+const HEARD_SHARE: f64 = 0.82
+const HEARD_LEAST: f64 = 100.0
+/// How far past the table's bandwidth to send lines. Lines left out count as error in full.
+const WIDEN: f64 = 1.12
+
+priv fn prepare_long(mut c: Coder, sequence: u64) -> () {
+    let count = c.long_bands
+    c.plan = Plan { sequence, groups: [1], count, starts: c.long.bands[0..=count].to_vec() }
+    let all = c.long.bands.len() - 1
+    for ch in 0..c.channels {
+        thresholds(mut c.long, c.lines[ch], mut c.hidden[ch].items.slice_mut(0, all))
+        for i in 0u64..1024 { c.ordered[ch][i] = c.lines[ch][i] }
+        for b in 0..count {
+            c.weights[ch][b] = weigh(c, c.long.bands[b + 1] - c.long.bands[b], c.hidden[ch][b])
+        }
+    }
+}
+
+priv fn prepare_short(mut c: Coder) -> () {
+    let count = c.short_bands
+    let all = c.short.bands.len() - 1
+    for ch in 0..c.channels {
+        for w in 0u64..8 {
+            thresholds(
+                mut c.short, c.lines[ch][w * 128..(w + 1) * 128],
+                mut c.hidden[ch].items.slice_mut(w * all, (w + 1) * all),
+            )
+            // Noise right after a loud window stays hidden for a few milliseconds.
+            if w > 0 {
+                for b in 0..all {
+                    c.hidden[ch][w * all + b] = std.f64.max(c.hidden[ch][w * all + b], 0.3 * c.hidden[ch][(w - 1) * all + b])
+                }
+            }
+        }
+    }
+    let groups = group(c, all)
+    let starts: Vec<u64> = [0]
+    let at: u64 = 0
+    let first: u64 = 0
+    for g in 0..groups.len() {
+        for b in 0..count {
+            let from = c.short.bands[b]
+            let to = c.short.bands[b + 1]
+            for ch in 0..c.channels { c.weights[ch][g * count + b] = 0.0 }
+            for w in first..first + groups[g] {
+                for ch in 0..c.channels {
+                    c.weights[ch][g * count + b] +=
+                        weigh(c, to - from, c.hidden[ch][w * all + b]) / groups[g].to_f64()
+                    for i in from..to { c.ordered[ch][at + i - from] = c.lines[ch][w * 128 + i] }
+                }
+                at += to - from
+            }
+            starts.push(at)
+        }
+        first += groups[g]
+    }
+    c.plan = Plan { sequence: 2, groups, count, starts }
+}
+
+/// Groups neighbouring short windows of similar level, which then share their scalefactors.
+priv fn group(c: Coder, all: u64) -> Vec<u64> {
+    let out: Vec<u64> = [1]
+    // The first window of the current group.
+    let first: u64 = 0
+    for w in 1u64..8 {
+        let apart: f64 = 0.0
+        let bands: f64 = 0.0
+        for ch in 0..c.channels {
+            for b in 0..c.short_bands {
+                let ratio = c.hidden[ch][w * all + b] / c.hidden[ch][first * all + b]
+                apart += std.f64.log2(ratio).abs()
+                bands += 1.0
+            }
+        }
+        // Side information per group costs about as much as a 5 dB mismatch.
+        if apart < 1.7 * bands {
+            out[out.len() - 1] += 1
+        } else {
+            out.push(1)
+            first = w
+        }
+    }
+    out
+}
+
+/// Turns bands of a stereo pair into middle and difference where that should take fewer bits.
+priv fn join(mut c: Coder) -> () {
+    for b in 0..c.plan.starts.len() - 1 {
+        let from = c.plan.starts[b]
+        let to = c.plan.starts[b + 1]
+        let a = c.weights[0][b]
+        let z = c.weights[1][b]
+        // Noise in either one reaches both speakers.
+        let both = a + z
+        // Magnitudes in units of about half a step at the hidden noise level.
+        let left = std.f64.sqrt(a * PRECISION)
+        let right = std.f64.sqrt(z * PRECISION)
+        let shared = std.f64.sqrt(both * PRECISION)
+        let apart = 1.0
+        let joined = 1.0
+        let change = 0.0
+        for i in from..to {
+            let l = c.ordered[0][i]
+            let r = c.ordered[1][i]
+            apart = apart * ((1.0 + l.abs() * left) * (1.0 + r.abs() * right))
+            joined = joined * ((1.0 + (l + r).abs() * 0.5 * shared) * (1.0 + (l - r).abs() * 0.5 * shared))
+            if (i - from) % 4 == 3 {
+                change += std.f64.log2(joined / apart)
+                apart = 1.0
+                joined = 1.0
+            }
+        }
+        c.joint[b] = change < 0.0
+        if change < 0.0 {
+            for i in from..to {
+                let l = c.ordered[0][i]
+                let r = c.ordered[1][i]
+                c.ordered[0][i] = 0.5 * (l + r)
+                c.ordered[1][i] = 0.5 * (l - r)
+            }
+            c.weights[0][b] = both
+            c.weights[1][b] = both
+        }
+    }
+}
+
+const PRECISION: f64 = 0.5
+
+/// Solves the prepared frame at a price and writes its packet.
+priv fn finish(mut coders: Vec<Coder>, price: f64) -> Vec<u8> {
+    let b = new_bits()
+    for coder in mut coders { finish_element(mut b, mut coder, price) }
+    put(mut b, 7, 3)
+    align(mut b)
+    b.data
+}
+
+priv fn finish_element(mut b: Bits, mut c: Coder, price: f64) -> () {
+    let used: u64 = 0
+    for ch in 0..c.channels {
+        solve(mut c.sides[ch], c.plan, c.steps, c.books, price)
+        used = most(used, used_bands(c.sides[ch], c.plan))
+    }
+    for ch in 0..c.channels { choose_books(mut c.sides[ch], c.plan, c.books, used) }
+    put(mut b, c.seat.kind, 3)
+    put(mut b, c.seat.tag, 4)
+    let pair = c.channels == 2
+    if pair {
+        // Both channels share their window information.
+        put(mut b, 1, 1)
+        write_info(mut b, c.plan, used)
+        write_joint(mut b, c, used)
+    }
+    for ch in 0..c.channels { write_channel(mut b, c.sides[ch], c.plan, c.books, used, pair) }
+}
+
+/// Writes which bands are coded as middle and difference.
+priv fn write_joint(mut b: Bits, c: Coder, used: u64) -> () {
+    let total = c.plan.groups.len() * used
+    let set: u64 = 0
+    for g in 0..c.plan.groups.len() {
+        for i in 0..used {
+            if c.joint[g * c.plan.count + i] { set += 1 }
+        }
+    }
+    if set == 0 || set == total {
+        put(mut b, if set == 0 { 0 } else { 2 }, 2)
+        return
+    }
+    put(mut b, 1, 2)
+    for g in 0..c.plan.groups.len() {
+        for i in 0..used { put(mut b, if c.joint[g * c.plan.count + i] { 1 } else { 0 }, 1) }
+    }
+}

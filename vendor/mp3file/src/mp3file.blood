@@ -1,0 +1,164 @@
+/// Decode-only subset adapted from bloodmpeg/mp3. See vendor/README.md.
+namespace mp3file
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+pub struct Samples { pub rate: u32, pub channels: u16, pub pcm: Vec<u8> }
+
+const MAX_PCM: u64 = 67108864
+const DECODER_DELAY: u64 = 529
+
+/// Where the audio is in a file.
+struct Layout {
+    /// The first and last byte of the frames with sound, without the info frame.
+    start: u64
+    end: u64
+    frames: u64
+    first: mp3dec.Head
+    /// The size of the free-format frames without their padding byte, or 0 in other files.
+    free: u64
+    /// The info frame's offset, if there is one.
+    info: Option<u64>
+    /// Samples per channel to drop from the decoded sound.
+    skip: u64
+    trim: u64
+}
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+fn be32(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() << 24 | d[at + 1].to_u64() << 16 | d[at + 2].to_u64() << 8 | d[at + 3].to_u64()
+}
+
+fn has(d: [u8], at: u64, tag: str) -> bool {
+    d.len() - at >= tag.len() && std.bytes.eq(d[at..at + tag.len()], tag)
+}
+
+/// Reads the four header bytes at `at`, which must be inside the file. `free` is the size of
+/// free-format frames, which do not say it.
+fn header(d: [u8], at: u64, free: u64) -> mp3dec.Head fails { Error } {
+    let .Some(h) = mp3dec.read_head(d, at) else {
+        let layer = d[at + 1] >> 1 & 3
+        let sync = d[at] == 0xFF && d[at + 1] & 0xE0 == 0xE0 && d[at + 1] >> 3 & 3 != 1
+        refuse(sync && layer >= 2, "MPEG Layer I and II audio is not supported")?
+        fail Error { reason: "no MP3 frame at byte $at" }
+    }
+    if h.size == 0 && free != 0 { h.size = free + (if h.padded { 1 } else { 0 }) }
+    h
+}
+
+/// Skips ID3v2 tags and zeros in front of the first frame.
+fn skip_tags(d: [u8]) -> u64 fails { Error } {
+    let at: u64 = 0
+    while has(d, at, "ID3") {
+        refuse(d.len() - at < 10, "truncated ID3 tag")?
+        let size: u64 = 0
+        for i in 6..10 {
+            refuse(d[at + i] > 127, "damaged ID3 tag")?
+            size = size << 7 | d[at + i].to_u64()
+        }
+        // A footer repeats the header.
+        size += if d[at + 5] & 0x10 != 0 { 20 } else { 10 }
+        refuse(size > d.len() - at, "truncated ID3 tag")?
+        at += size
+        while at < d.len() && d[at] == 0 { at += 1 }
+    }
+    while at < d.len() && d[at] == 0 { at += 1 }
+    at
+}
+
+/// Whether what follows the last frame is a tag or padding.
+fn is_tail(d: [u8], at: u64) -> bool {
+    for tag in ["TAG", "APETAGEX", "LYRICSBEGIN", "ID3"] { if has(d, at, tag) { return true } }
+    for i in at..d.len() { if d[i] != 0 { return false } }
+    true
+}
+
+/// Checks every frame of a file. A damaged or cut one is an error, since it would change the length.
+fn scan(d: [u8]) -> Layout fails { Error } {
+    let at = skip_tags(d)?
+    refuse(d.len() - at < 4, "no MP3 frames")?
+    let first = header(d, at, 0)?
+    let free: u64 = 0
+    if first.size == 0 {
+        // The distance to the next frame gives the size.
+        let .Some(size) = mp3dec.free_size(d, at) else {
+            fail Error { reason: "cannot find the end of the free-format MP3 frame at byte $at" }
+        }
+        free = size
+        first = header(d, at, free)?
+    }
+    refuse(first.size > d.len() - at, "truncated MP3 frame at byte $at")?
+
+    // A Xing or Info tag follows the side information. VBRI is always at 36.
+    let frame = d[at..at + first.size]
+    let tag = 4 + mp3dec.side_size(first)
+    let info: Option<u64> = .None
+    let promised: Option<u64> = .None
+    let (delay, padding) = (0u64, 0u64)
+    if first.size >= tag + 8 && (has(frame, tag, "Xing") || has(frame, tag, "Info")) {
+        info = .Some(at)
+        let flags = frame[tag + 7]
+        let p = tag + 8
+        if flags & 1 != 0 {
+            refuse(p + 4 > first.size, "damaged MP3 info frame")?
+            promised = .Some(be32(frame, p))
+            p += 4
+        }
+        p += (if flags & 2 != 0 { 4 } else { 0 }) + (if flags & 4 != 0 { 100 } else { 0 }) +
+            (if flags & 8 != 0 { 4 } else { 0 })
+        // LAME's part: the encoder's name, and 12 bits each of delay and padding at byte 21.
+        if p + 24 <= first.size && frame[p] != 0 {
+            delay = frame[p + 21].to_u64() << 4 | (frame[p + 22] >> 4).to_u64()
+            padding = (frame[p + 22] & 15).to_u64() << 8 | frame[p + 23].to_u64()
+        }
+    } else if first.size >= 40 && has(frame, 36, "VBRI") {
+        info = .Some(at)
+    }
+    if info.is_some() { at += first.size }
+
+    let start = at
+    let frames: u64 = 0
+    while at < d.len() {
+        if is_tail(d, at) { break }
+        refuse(d.len() - at < 4, "truncated MP3 frame at byte $at")?
+        let h = header(d, at, free)?
+        refuse(h.rate != first.rate || h.channels != first.channels || h.size == 0, "the MP3 format changes at byte $at")?
+        refuse(h.size > d.len() - at, "truncated MP3 frame at byte $at")?
+        at += h.size
+        frames += 1
+    }
+    refuse(frames == 0, "no MP3 frames")?
+    // Joined files have more frames than the first one's count, and then its padding is not at the
+    // end. Some encoders count the info frame too.
+    let count = promised.unwrap_or(frames)
+    refuse(count > frames + 1, "truncated MP3: $frames of $count frames")?
+    let tagged = delay != 0 || padding != 0
+    let skip = if tagged { delay + DECODER_DELAY } else { 0 }
+    let trim = if tagged && count >= frames && padding > DECODER_DELAY { padding - DECODER_DELAY } else { 0 }
+    refuse(skip + trim >= frames * first.samples, "the MP3 has no sound left after trimming")?
+    Layout { start, end: at, frames, first, free, info, skip, trim }
+}
+
+/// Decode interleaved signed 16-bit samples and remove signaled encoder padding.
+pub fn decode(data: [u8]) -> Samples fails { Error } {
+    let layout = scan(data)?
+    let h = layout.first
+    let align = h.channels * 2
+    let total = layout.frames * h.samples * align
+    refuse(total > MAX_PCM, "decoded PCM exceeds 64 MiB")?
+
+    let pcm = Vec.with_capacity<u8>(total)
+    let decoder = mp3dec.decoder_new()
+    let at = layout.start
+    for _ in 0..layout.frames {
+        let size = header(data, at, layout.free)?.size
+        decoder.frame(data[at..at + size], mut pcm)
+        at += size
+    }
+    refuse(pcm.len() != total, "damaged MP3: ${pcm.len()} of $total bytes of sound")?
+    let kept = pcm.slice(layout.skip * align,total - layout.trim * align)
+    Samples { rate: h.rate.to_u32(), channels: h.channels.to_u16(), pcm: move kept }
+}

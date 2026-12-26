@@ -1,0 +1,132 @@
+namespace aacenc
+
+/// The lowest price of a bit, where noise is far below anything audible, and the highest.
+const LEAST_PRICE: f64 = 0.00001
+const MOST_PRICE: f64 = 1000000000.0
+/// Frames tried before encoding to find the price.
+const TRIALS: u64 = 96
+
+/// The frame that stands for the `i`-th of `count` equal parts of the `frames` when measuring.
+///
+/// Taking the middle one each time could fall into step with a beat, so the choice is spread
+/// evenly by multiples of the golden ratio.
+priv fn trial_frame(i: u64, count: u64, frames: u64) -> u64 {
+    let first = i * frames / count
+    let width = (i + 1) * frames / count - first
+    first + (i * 618 + 309) % 1000 * width / 1000
+}
+
+/// Frames tried before encoding to find the price, and the rough search among them.
+priv fn trial_count(frames: u64) -> u64 { least(frames, TRIALS) }
+priv fn rough_count(frames: u64) -> u64 { least(trial_count(frames), 12) }
+
+/// The input of every frame that `find_price` measures, kept so that the sound it comes from need
+/// not be at hand then.
+struct Trials {
+    /// The frames in increasing order, and the window of each.
+    ks: Vec<u64>
+    windows: Vec<Vec<f64>>
+}
+
+priv fn new_trials(frames: u64, channels: u64) -> Trials {
+    let ks: Vec<u64> = []
+    for i in 0..rough_count(frames) { ks.push(trial_frame(i, rough_count(frames), frames)) }
+    for i in 0..trial_count(frames) {
+        let k = trial_frame(i, trial_count(frames), frames)
+        if !ks.contains(k) { ks.push(k) }
+    }
+    ks.sort()
+    Trials { windows: [floats(channels * 2 * FRAME) for _ in 0..ks.len()], ks }
+}
+
+/// Takes the part of the sound that `pcm` holds, which starts at sample number `from`.
+fn Trials.take(mut t: Trials, pcm: [u8], channels: u64, count: u64, from: u64) -> () {
+    for i in 0..t.ks.len() { fill_window(mut t.windows[i], pcm, channels, count, from, t.ks[i]) }
+}
+
+/// Where the window of frame `k` is. `k` must be one of the frames taken.
+fn Trials.find(t: Trials, k: u64) -> u64 {
+    let i: u64 = 0
+    while t.ks[i] != k { i += 1 }
+    i
+}
+
+/// The largest packet a decoder has to take.
+priv fn most_bytes(coders: Vec<Coder>) -> u64 {
+    let channels: u64 = 0
+    for c in coders { if c.seat.kind != 3 { channels += c.channels } }
+    MOST_BITS * channels / 8
+}
+
+/// Finds the price at which sample frames average `share` bits. `sizes` gets their sizes there.
+priv fn find_price(
+    mut c: Vec<Coder>, trials: Trials, shapes: Vec<u64>, share: f64, mut sizes: Vec<f64>,
+) -> f64 fails { Error } {
+    let count = sizes.len()
+    // A rough search on few frames, then a fine one on all of them around its result.
+    let rough = rough_count(shapes.len())
+    let (guess, _) = scan(mut c, trials, shapes, share, rough, LEAST_PRICE, MOST_PRICE, 13)?
+    // Thirty-two steps of three cover the whole range of prices.
+    for attempt in 0u64..32 {
+        let low = std.f64.max(LEAST_PRICE, guess / 3.0)
+        let high = std.f64.min(MOST_PRICE, guess * 3.0)
+        let (price, found) = scan(mut c, trials, shapes, share, count, low, high, 4)?
+        // The few frames can be so unlike the rest that the price lies outside this range.
+        // Rounding can leave a price that sits on an end of the range a hair inside it.
+        let outside = (price <= low * 1.000001 && low > LEAST_PRICE) || (price >= high * 0.999999 && high < MOST_PRICE)
+        if !outside || attempt == 31 {
+            for i in 0..count { sizes[i] = found[i] }
+            return polish(mut c, trials, shapes, share, price, mut sizes)?
+        }
+        guess = price
+    }
+    guess
+}
+
+/// Measures the frames again at three prices close around `price`, where sizes fall by nearly the
+/// same ratio from one to the next, and returns the price that interpolation puts at `share`. The
+/// first search spans a wide range, and its interpolation can miss by a few percent.
+priv fn polish(
+    mut c: Vec<Coder>, trials: Trials, shapes: Vec<u64>, share: f64, price: f64, mut sizes: Vec<f64>,
+) -> f64 fails { Error } {
+    let count = sizes.len()
+    let low = std.f64.max(LEAST_PRICE, price / 1.25)
+    let high = std.f64.min(MOST_PRICE, price * 1.25)
+    let (fine, found) = scan(mut c, trials, shapes, share, count, low, high, 3)?
+    // At either end of the range or of the prices there was nothing to interpolate between.
+    if fine <= low * 1.000001 || fine >= high * 0.999999 { return price }
+    for i in 0..count { sizes[i] = found[i] }
+    fine
+}
+
+/// Measures `count` frames at `points` prices spaced evenly by ratio, and interpolates the price at
+/// which they average `share` bits, along with the size of each frame at that price.
+priv fn scan(
+    mut c: Vec<Coder>, trials: Trials, shapes: Vec<u64>, share: f64, count: u64, low: f64, high: f64, points: u64,
+) -> (f64, Vec<f64>) fails { Error } {
+    let frames = shapes.len()
+    let ratio = std.f64.pow(high / low, 1.0 / (points - 1).to_f64())
+    let prices: Vec<f64> = [low * std.f64.pow(ratio, i.to_f64()) for i in 0..points]
+    let sizes: Vec<Vec<f64>> = [floats(count) for _ in 0..points]
+    let means = floats(points)
+    for i in 0..count {
+        let k = trial_frame(i, count, frames)
+        prepare(mut c, trials.windows[trials.find(k)], shapes[k])?
+        for p in 0..points {
+            // A packet over the limit will be made to fit it, and the bits go to others.
+            sizes[p][i] = (least(finish(mut c, prices[p]).len(), most_bytes(c)) * 8).to_f64()
+            means[p] += sizes[p][i] / count.to_f64()
+        }
+    }
+    if means[0] <= share { return (prices[0], sizes[0].clone()) }
+    let p: u64 = 1
+    while p < points && means[p] > share { p += 1 }
+    if p == points { return (prices[points - 1], sizes[points - 1].clone()) }
+    // Sizes fall by about the same ratio from one price to the next, so interpolate their logarithms.
+    let part = std.f64.log2(means[p - 1] / share) / std.f64.log2(means[p - 1] / means[p])
+    let between: Vec<f64> = [sizes[p - 1][i] * std.f64.pow(sizes[p][i] / sizes[p - 1][i], part) for i in 0..count]
+    let sum = 0.0
+    for v in between { sum += v }
+    for i in 0..count { between[i] = between[i] * share * count.to_f64() / sum }
+    (prices[p - 1] * std.f64.pow(ratio, part), between)
+}
