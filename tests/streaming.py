@@ -1,0 +1,123 @@
+"""Exercise large files in a temporary directory. No fixture is retained."""
+
+import hashlib
+import json
+import os
+import random
+import resource
+import signal
+import struct
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def large_wave(path):
+    """72 MiB plus a final 24-bit sample, odd padded metadata and a trailing chunk."""
+    n = 72 * 1024 * 1024 + 3
+    rng = random.Random(29)
+    block = bytearray(3 * 32768)
+    block[::3] = rng.randbytes(32768)
+    block[1::3] = rng.randbytes(32768)
+    digest = hashlib.sha256()
+    with path.open("wb") as f:
+        f.write(b"RIFF" + struct.pack("<I", n + 36 + 12 + 1 + 10) + b"WAVE")
+        f.write(b"JUNK\x03\0\0\0abc\0")
+        f.write(b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 44100, 132300, 3, 24))
+        f.write(b"data" + struct.pack("<I", n))
+        for _ in range(n // len(block)):
+            f.write(block)
+            digest.update(block)
+        final = b"\xff\xff\x80"
+        digest.update(final)
+        f.write(final + b"\0JUNK\x02\0\0\0xy")
+    return digest.hexdigest()
+
+
+def decoded_hash(path):
+    return (
+        subprocess.check_output(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-xerror",
+                "-nostdin",
+                "-i",
+                path,
+                "-c:a",
+                "pcm_s24le",
+                "-f",
+                "hash",
+                "-hash",
+                "sha256",
+                "-",
+            ],
+            text=True,
+            timeout=60,
+        )
+        .strip()
+        .split("=")[1]
+    )
+
+
+def limited_write():
+    # Only the converter child gets this limit. Turn the signal into a write error.
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (32768, 32768))
+
+
+def check(exe):
+    def call(*args, code=0, limited=False):
+        proc = subprocess.run(
+            [exe, *args],
+            env=dict(os.environ, PATH="/nonexistent"),
+            capture_output=True,
+            timeout=90,
+            restore_signals=not limited,
+            preexec_fn=limited_write if limited else None,
+        )
+        assert proc.returncode == code, (
+            args,
+            proc.returncode,
+            proc.stderr,
+            proc.stdout,
+        )
+        return json.loads(proc.stdout)
+
+    src = Path("source.wav")
+    checksum = large_wave(src)
+    assert src.stat().st_size > 67108864
+    assert call("plan", src, "large.aiff")["status"] == "planned"
+    assert not Path("large.aiff").exists()
+    assert call(src, "limited.aiff", code=3, limited=True)["status"] == "io_error"
+    assert not Path("limited.aiff").exists()
+    for inp, out in [
+        (src, "large.aiff"),
+        ("large.aiff", "large.au"),
+        ("large.au", "large.wav"),
+        ("large.aiff", "encoded.flac"),
+    ]:
+        res = call(inp, out)
+        assert res["status"] == "ok" and res["bytes"] == Path(out).stat().st_size
+        assert decoded_hash(out) == checksum
+    assert call(src, "large.aiff", code=4)["status"] == "output_exists"
+    assert decoded_hash("large.aiff") == checksum
+    with open("cap.au", "wb") as f:
+        f.truncate(2**31 + 1)
+    assert call("plan", "cap.au", "cap.wav", code=3)["status"] == "too_large"
+    assert not Path("cap.wav").exists()
+    # The old decoder limit still applies to FLAC files, including compressed data.
+    with open("cap.flac", "wb") as f:
+        f.truncate(67108865)
+    assert call("plan", "cap.flac", "cap.wav", code=3)["status"] == "too_large"
+    print(
+        "72 MiB PCM24 streaming, decoded hashes, failed-write cleanup and file limits OK"
+    )
+
+
+if __name__ == "__main__":
+    binary = Path(__file__).resolve().parents[1] / "dist" / "convert.sh"
+    with tempfile.TemporaryDirectory() as d:
+        os.chdir(d)
+        check(binary)

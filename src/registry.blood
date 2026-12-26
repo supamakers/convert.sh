@@ -1,6 +1,6 @@
 namespace convertsh
 
-pub const VERSION: str = "0.1.0-alpha.3"
+pub const VERSION: str = "0.1.0-alpha.4"
 
 fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm"] }
 fn audio_formats() -> Vec<str> { ["wav","flac","aiff","au"] }
@@ -76,7 +76,7 @@ fn explain(engine: str, dst: str) -> str {
     }
     match engine {
         "blood.ffv1" => "Single silent FFV1 v3 video track. Progressive constant-rate 8-bit YUV420 only. Metadata omitted.",
-        "blood.audio" => "Lossless 16/24-bit PCM, mono or stereo. Sample rate preserved. Metadata discarded.",
+        "blood.audio" => "FLAC input and decoded samples each limited to 64 MiB. Lossless 16/24-bit mono or stereo. Sample rate preserved. Metadata discarded.",
         "blood.office" => "Body paragraphs in document or slide order. Layout, images, notes and formatting omitted. No OCR.",
         "blood.docx" => "Plain UTF-8 text to Word. One paragraph per line.",
         "blood.xlsx" => "One worksheet with literal text cells. All rows must have equal width.",

@@ -8,7 +8,7 @@ convert.sh plan "sales.csv" --to jsonl
 convert.sh "sales.csv" --to jsonl
 ```
 
-One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.3 supports **37 canonical formats and 146 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
+One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.4 supports **37 canonical formats and 146 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
 
 ## Try the alpha
 
@@ -76,6 +76,10 @@ convert.sh "archive.mkv" --to y4m
 
 Audio conversions preserve integer samples, bit depth, channel count and sample rate. Inputs must be mono or stereo with a whole-number rate up to 384 kHz. Supported profiles include classic PCM WAV, common PCM WAVE_FORMAT_EXTENSIBLE layouts, FLAC, uncompressed AIFF and signed linear PCM AU. Tags, cues and other metadata are omitted. There is no resampling, float PCM, AIFF-C, MP3 or AAC support.
 
+WAV, AIFF and AU inputs stream in bounded blocks up to a **2 GiB input file**. This covers all nine routes from these formats, including FLAC encoding. The reader skips metadata by offset, accepts up to 65,536 RIFF or IFF chunks and checks the file size and identity before writing. It checks for input changes again after conversion. Leave the source unchanged and wait for the success report before reading the output.
+
+FLAC input still uses whole-stream verification. Both the FLAC input and decoded samples must fit in 64 MiB each. A large recording can be encoded to FLAC even when it exceeds the current decoder limits. Keep the original until you have verified the output.
+
 The video pair is for short, silent clips. The writer encodes lossless FFV1 v3 keyframes with slice checksums. The reader also accepts compatible FFmpeg FFV1 v3 streams with inter frames. It rejects extra tracks, so attempting to convert a movie with audio fails before writing. A successful plan only checks the extension pair and file constraints. The codec and timing checks run during conversion.
 
 - Use progressive, square-pixel, 8-bit planar 4:2:0 video with even dimensions of 16–4,096 pixels per axis. Y4M requires explicit `Ip`, `C420jpeg` or `C420`, and plain frame markers. The output assumes square pixels and JPEG chroma placement. Color, aspect and other metadata can be lost. Some readers warn that the FFV1 sample aspect ratio is unspecified.
@@ -104,7 +108,7 @@ CSV, TSV and JSONL require one worksheet. Multiple sheets return `multiple_sheet
 
 ## Limits worth checking
 
-- This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Conversion is in memory. Maximum input is 64 MiB for audio, video, images and PDFs and 8 MiB otherwise. Decoded audio and decompressed streams are capped at 64 MiB. Peak RAM can exceed these limits.
+- This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB for WAV, AIFF and AU, 64 MiB for FLAC, video, images and PDFs, and 8 MiB otherwise. Only WAV, AIFF and AU inputs stream. Decoded FLAC and decompressed streams are capped at 64 MiB. Peak RAM can exceed these limits.
 - The CLI creates outputs exclusively with private permissions and refuses final-component input symlinks. Parent directories must already exist. Interruption or disk failure during a write may leave an incomplete new file. Verify contents before deleting any originals.
 - Raster conversion uses 8-bit channels and at most 16,777,216 pixels. It takes the first frame and ignores orientation, metadata and color profiles. JPEG is lossy at quality 90. JPEG and Netpbm require opaque input. GIF output is exact and limited to a representable palette of at most 256 colors. PBM thresholds luminance at 128. PGM writes grayscale. Farbfeld expands each channel to 16 bits.
 - PDF extraction is limited to compatible text streams without OCR or complete font mapping. Review the text.
@@ -121,8 +125,9 @@ export CC=/opt/homebrew/opt/llvm@20/bin/clang
 ./scripts/build.sh
 python3 -m pip install -r tests/requirements.txt  # in a test virtual environment
 python3 tests/verify.py
+python3 tests/streaming.py
 ```
 
-The build runs type checking, lint and Blood tests. The independent test harness uses Python 3, the Office libraries in `tests/requirements.txt`, FFmpeg, FFprobe and zstd for fixtures and reference decoding. It runs the converter with an empty executable search path, compares actual coverage to the CLI registry and tests installation under a temporary prefix. The archive includes the [upstream notices](notices/).
+The build runs type checking, lint and Blood tests. The independent test harness uses Python 3, the Office libraries in `tests/requirements.txt`, FFmpeg, FFprobe and zstd for fixtures and reference decoding. It runs the converter with an empty executable search path, compares actual coverage to the CLI registry and tests installation under a temporary prefix. The separate POSIX streaming suite needs about 400 MiB of temporary storage. It verifies sample hashes across large conversions and tests cleanup after a write failure. The archive includes the [upstream notices](notices/).
 
 The project uses the [MIT license](LICENSE).

@@ -1,6 +1,6 @@
 Package {
     name: "convertsh"
-    version: "0.1.0-alpha.3"
+    version: "0.1.0-alpha.4"
     toolchain: "0.0.23"
     entry: "convertsh.main"
     deps: [

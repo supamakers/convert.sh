@@ -18,7 +18,7 @@ fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str) -> Vec<u8>
     let b = file.view_of()
     match engine {
         "blood.ffv1" => if dst == "mkv" { write_mkv(b)? } else { read_mkv(b)? },
-        "blood.audio" => write_audio(read_audio(b,src)?,dst)?,
+        "blood.audio" => decode_flac(b,dst)?,
         "blood.docx" => write_docx(file)?,
         "blood.xlsx" => write_xlsx(b,src)?,
         "blood.workbook" => read_xlsx(b,dst)?,
@@ -57,12 +57,22 @@ fn run(input: str, output: str, preview: bool) -> u8
     let engine = engine_for(src, dst)
     if engine.is_empty() { return report("unsupported", engine, output, 0, "Run convert.sh formats for supported routes.", 2)? }
     if std.sys.Fs.exists(output)? { return report("output_exists", engine, output, 0, "Choose a new path.", 4)? }
-    let limit = if engine == "blood.image" || engine == "blood.audio" || engine == "blood.ffv1" || engine == "blood.pdf" { 67108864u64 } else { 8388608u64 }
+    let streaming = engine == "blood.audio" && src != "flac"
+    let limit = if streaming { PCM_LIMIT } else if engine == "blood.image" || engine == "blood.audio" || engine == "blood.ffv1" || engine == "blood.pdf" { 67108864u64 } else { 8388608u64 }
     let stat = std.sys.Fs.lstat(input)?
     if stat.kind != std.sys.FileKind.File { return report("not_regular_file",engine,output,0,"Use a regular file.",3)? }
     if stat.len > limit { return report("too_large",engine,output,0,"Input limit $limit bytes.",3)? }
-    let note = explain(engine,dst)
+    let note = if streaming { "Streaming PCM input up to 2 GiB. Lossless 16/24-bit mono or stereo. Sample rate preserved. Metadata discarded." } else { explain(engine,dst) }
     if preview { return report("planned",engine,output,0,note,0)? }
+    if streaming {
+        let written = try {
+            stream_audio(input,output,stat,src,dst)?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.io(kind,path),
+            _ => return report("invalid_or_unsupported_input",engine,output,0,note,5)?,
+        }
+        return report("ok",engine,output,written,note,0)?
+    }
     let file = std.sys.Fs.read_regular_bounded_nofollow(input, limit)?
     let result = try {
         convert(file, engine, src, dst)?
