@@ -35,19 +35,19 @@ pub fn decode(data: [u8]) -> (u16,Vec<u8>) fails { Error } {
     (channels.to_u16(),kept.to_vec())
 }
 
-/// 48 kHz signed little-endian PCM16 to fullband mono CELT.
-pub fn encode_mono(pcm: [u8]) -> Vec<u8> fails { Error } {
-    let packets = try { opusdec.encode_mono(pcm)? } catch {
+/// 48 kHz signed little-endian PCM16 to fullband mono or stereo CELT.
+pub fn encode_pcm(pcm: [u8],channels: u64) -> Vec<u8> fails { Error } {
+    let packets = try { opusdec.encode_pcm(pcm,channels)? } catch {
         opusdec.Error { reason } => fail Error { reason: reason.clone() },
     }
     let head = std.bytes.Bytes.new()
     head.push_str("OpusHead")
     head.push_byte(1)
-    head.push_byte(1)
+    head.push_byte(channels.to_u8())
     head.push_u16_le(120)
     head.push_u32_le(48000)
     head.push_u16_le(0)
     head.push_byte(0)
-    let padding = packets.len()*120-120-pcm.len/2
+    let padding = packets.len()*120-120-pcm.len/(2*channels)
     remux(Packets { head: head.into_vec(),packets: move packets,samples: [],skip:120,padding })?
 }

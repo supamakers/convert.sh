@@ -229,7 +229,7 @@ def encoders(exe, exercise, convert, ff):
         assert not Path("unaligned.webm").exists()
     run("nine.y4m", "--to", "mp4", "--codec", "vp9", code=2)
     run("nine.y4m", "--to", "webm", "--codec", "unknown", code=2)
-    print("Independent VP9 and AV1 lossless keyframe encoding OK")
+    print("Independent VP9 and AV1 lossless encoding OK")
 
     def signal(path):
         return array("h", ff("-i", path, "-f", "s16le", "-"))
@@ -255,8 +255,8 @@ def encoders(exe, exercise, convert, ff):
     ff("-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.03", "quiet9.wav")
     exercise("quiet9.wav", "quiet9.opus")
     assert signal("quiet9.opus") == signal("quiet9.wav")
-    for rate, channels in [(44100, 1), (48000, 2)]:
-        src = f"invalid9-{rate}.wav"
+    for rate, channels in [(44100, 1), (44100, 2)]:
+        src = f"invalid9-{rate}-{channels}.wav"
         ff("-i", "mono9.wav", "-ar", str(rate), "-ac", str(channels), src)
         convert(src, "bad9.opus", 5)
         assert not Path("bad9.opus").exists()

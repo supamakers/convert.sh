@@ -1,4 +1,4 @@
-/// In-memory FFV1 or AVC video and optional AAC-LC. Adapted from Bloodmpeg.
+/// In-memory FFV1, HEVC or AVC video and optional AAC-LC. Adapted from Bloodmpeg.
 /// See vendor/README.md for the upstream pin and local changes.
 namespace mkvread
 
@@ -11,9 +11,10 @@ pub struct Error {
 
 pub struct Movie {
     pub avc: bool
+    pub hevc: bool = false
     pub width: u64
     pub height: u64
-    /// AVCDecoderConfigurationRecord or FFV1 without BITMAPINFOHEADER.
+    /// AVCDecoderConfigurationRecord, HEVCDecoderConfigurationRecord or FFV1 without BITMAPINFOHEADER.
     pub config: Vec<u8>
     pub packets: Vec<Vec<u8>>
     /// One presentation time per packet, in decode order.
@@ -56,6 +57,8 @@ priv struct Vint {
 
 priv struct Track {
     avc: bool
+    hevc: bool = false
+    rotation: u64 = 0
     number: u64
     width: u64
     height: u64
@@ -357,6 +360,8 @@ priv fn read_track(d: [u8], entry: Element) -> Track fails { Error } {
     let height = 0
     let frame_ns = 0
     let avc = false
+    let hevc = false
+    let rotation: Option<u64> = .None
     let native = false
     let vfw = false
     let private: Option<Element> = .None
@@ -374,6 +379,7 @@ priv fn read_track(d: [u8], entry: Element) -> Track fails { Error } {
             fail Error { at, reason: "unsupported video track timing" }
         } else if e.id == 0x86 {
             avc = text_is(d, e, b"V_MPEG4/ISO/AVC")
+            hevc = text_is(d, e, b"V_MPEGH/ISO/HEVC")
             native = text_is(d, e, b"V_FFV1")
             vfw = text_is(d, e, b"V_MS/VFW/FOURCC")
         } else if e.id == 0x63A2 {
@@ -386,6 +392,9 @@ priv fn read_track(d: [u8], entry: Element) -> Track fails { Error } {
                 let f = child(d, v, e.end)?
                 if f.id == 0x9A && uint(d, f)? != 2 {
                     fail Error { at: v, reason: "unsupported interlace setting" }
+                } else if f.id == 0x7670 {
+                    if rotation.is_some() { fail Error { at:v,reason:"duplicate video projection" } }
+                    rotation = .Some(projection_roll(d,f)?)
                 } else if f.id == 0xB0 {
                     width = uint(d, f)?
                 } else if f.id == 0xBA {
@@ -399,7 +408,7 @@ priv fn read_track(d: [u8], entry: Element) -> Track fails { Error } {
         at = e.end
     }
     if kind != 1 { fail Error { at: entry.at, reason: "track is not video" } }
-    if !native && !vfw && !avc { fail Error { at: entry.at, reason: "expected FFV1 or H.264" } }
+    if !native && !vfw && !avc && !hevc { fail Error { at: entry.at, reason: "expected FFV1, H.264 or HEVC" } }
     if number == 0 { fail Error { at: entry.at, reason: "no track number" } }
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
         fail Error { at: entry.at, reason: "bad video size" }
@@ -408,9 +417,10 @@ priv fn read_track(d: [u8], entry: Element) -> Track fails { Error } {
     let .Some(p) = private else { fail Error { at: entry.at, reason: "no codec configuration" } }
     let from = p.start
     let to = p.end
-    if avc {
-        if to - from < 7 || d[from] != 1 { fail Error { at: from, reason: "invalid AVC configuration" } }
-        return Track { avc, number, width, height, frame_ns, config: std.slice.to_vec(d[from..to]) }
+    if avc || hevc {
+        let minimum = if hevc { 23u64 } else { 7u64 }
+        if to - from < minimum || d[from] != 1 { fail Error { at: from, reason: "invalid video configuration" } }
+        return Track { rotation:rotation ?? 0, avc, hevc, number, width, height, frame_ns, config: std.slice.to_vec(d[from..to]) }
     }
     if vfw {
         // BITMAPINFOHEADER: size, width, height, planes and depth, FourCC, then 20 more bytes.
@@ -435,7 +445,7 @@ priv fn read_track(d: [u8], entry: Element) -> Track fails { Error } {
         _ => fail Error { at: from, reason: "invalid or unsupported FFV1 configuration" }
     }
     if !(decoder.format() is .Yuv420p) { fail Error { at: from, reason: "pixel format is not yuv420p" } }
-    Track { avc, number, width, height, frame_ns, config: std.slice.to_vec(d[from..to]) }
+    Track { rotation:rotation ?? 0, avc, number, width, height, frame_ns, config: std.slice.to_vec(d[from..to]) }
 }
 
 /// Reads the header of the SimpleBlock or Block `e` in a cluster that starts at `base`.
@@ -459,19 +469,23 @@ priv fn read_block(d: [u8], e: Element, base: Option<u64>, video: u64, sound: u6
 
 /// Appends an audio packet, of which the last `padding_ns` are not to be played.
 priv fn push_sound(d: [u8], at: u64, b: Block, padding_ns: u64, mut a: mp4read.Audio) -> () fails { Error } {
-    let n = a.packets.len()
+    note_sound(at, b, padding_ns, mut a)?
+    a.packets.push(std.slice.to_vec(d[b.start..b.end]))
+}
+
+priv fn note_sound(at: u64, b: Block, padding_ns: u64, mut a: mp4read.Audio) fails { Error } {
+    let n = a.times_ms.len()
     if n == 0 && b.time != 0 { fail Error { at, reason: "audio does not start at zero" } }
     if n > 0 && b.time < a.times_ms[n - 1] { fail Error { at, reason: "audio timestamps go backwards" } }
     if n >= MAX_SOUNDS { fail Error { at, reason: "too many audio packets" } }
     if a.padding_ns != 0 { fail Error { at, reason: "audio padding before the last packet" } }
     if padding_ns >= samples_ns(AAC_FRAME, a.rate) { fail Error { at, reason: "padding covers a whole audio packet" } }
-    a.packets.push(std.slice.to_vec(d[b.start..b.end]))
     a.times_ms.push(b.time)
     a.padding_ns = padding_ns
 }
 
 /// Reads a BlockGroup, which holds an audio packet that is cut short.
-priv fn read_group(d: [u8], group: Element, base: Option<u64>, video: u64, mut sound: Sound) -> () fails { Error } {
+priv fn group_block(d: [u8], group: Element, base: Option<u64>, video: u64, sound: Sound) -> (Block,u64) fails { Error } {
     let block: Option<Element> = .None
     let padding: Option<u64> = .None
     let at = group.start
@@ -496,7 +510,7 @@ priv fn read_group(d: [u8], group: Element, base: Option<u64>, video: u64, mut s
     let .Some(e) = block else { fail Error { at: group.at, reason: "no block in a group" } }
     let b = read_block(d, e, base, video, sound.number)?
     if b.track == video { fail Error { at: group.at, reason: "only SimpleBlock is supported" } }
-    push_sound(d, e.at, b, padding ?? 0, mut sound.audio)?
+    (b,padding ?? 0)
 }
 
 /// Appends a cluster's packets to `m` and `sound`, and returns where the cluster ends.
@@ -516,12 +530,13 @@ priv fn read_cluster(d: [u8], cluster: Element, number: u64, mut m: Movie, mut s
         } else if e.id == 0xAF || (e.id == 0xA0 && sound.number == 0) {
             fail Error { at, reason: "only SimpleBlock is supported" }
         } else if e.id == 0xA0 {
-            read_group(d, e, base, number, mut sound)?
+            let (blk,pad) = group_block(d, e, base, number, sound)?
+            push_sound(d,e.at,blk,pad,mut sound.audio)?
         } else if e.id == 0xA3 {
             let b = read_block(d, e, base, number, sound.number)?
             if b.track == number {
                 let n = m.times_ms.len()
-                if !m.avc && n > 0 && b.time < m.times_ms[n - 1] { fail Error { at, reason: "timestamps go backwards" } }
+                if !m.avc && !m.hevc && n > 0 && b.time < m.times_ms[n - 1] { fail Error { at, reason: "timestamps go backwards" } }
                 if n >= 100000 { fail Error { at, reason: "too many frames" } }
                 m.packets.push(std.slice.to_vec(d[b.start..b.end]))
                 m.times_ms.push(b.time)
@@ -537,7 +552,7 @@ priv fn read_cluster(d: [u8], cluster: Element, number: u64, mut m: Movie, mut s
 /// Refuses trimming that leaves nothing to play, by the same rule that mkvwrite has.
 priv fn check_trim(sound: Sound) -> () fails { Error } {
     let a = sound.audio
-    let n = a.packets.len()
+    let n = a.times_ms.len()
     if n == 0 { fail Error { at: sound.at, reason: "no audio packets" } }
     // Timestamps can lie closer together or further apart than the packets they belong to.
     let coded = (n * AAC_FRAME) / a.rate * NS_PER_S + ((n * AAC_FRAME) % a.rate * NS_PER_S + a.rate - 1) / a.rate
@@ -576,6 +591,7 @@ pub fn parse(data: [u8]) -> Movie fails { Error } {
             sound = s
             number = t.number
             m.avc = t.avc
+            m.hevc = t.hevc
             m.width = t.width
             m.height = t.height
             m.frame_ns = t.frame_ns
@@ -592,4 +608,36 @@ pub fn parse(data: [u8]) -> Movie fails { Error } {
         m.audio = .Some(sound.audio)
     }
     m
+}
+
+/// Rectangular projections only. Zero pitch and yaw, and a quarter-turn
+/// roll encoded as a signed 32- or 64-bit floating point angle.
+priv fn projection_roll(d: [u8],projection: Element) -> u64 fails { Error } {
+    let at = projection.start
+    let roll: Option<u64> = .None
+    while at < projection.end {
+        let e = child(d,at,projection.end)?
+        if e.id == 0x7675 {
+            if roll.is_some() { fail Error { at,reason:"duplicate video roll" } }
+            let bits = uint(d,e)?
+            let wide = e.end-e.start == 8
+            let sign = if wide { 0x8000000000000000u64 } else { 0x80000000u64 }
+            let value = bits & (sign-1)
+            if !wide && e.end-e.start != 4 { fail Error { at,reason:"invalid video roll" } }
+            let angle = if value == 0 { 0u64 }
+                else if value == (if wide { 90.0f64.to_bits() } else { 90.0f32.to_bits().to_u64() }) {
+                    if bits & sign == 0 { 90u64 } else { 270u64 }
+                } else if value == (if wide { 180.0f64.to_bits() } else { 180.0f32.to_bits().to_u64() }) { 180u64 }
+                else { fail Error { at,reason:"unsupported video roll" } }
+            roll = .Some(angle)
+        } else if e.id == 0x7671 && uint(d,e)? == 0 {
+            // Rectangular.
+        } else if (e.id == 0x7673 || e.id == 0x7674) && float_is(d,e,0)? {
+            // No yaw or pitch.
+        } else if e.id != VOID && e.id != 0xBF {
+            fail Error { at,reason:"unsupported video projection" }
+        }
+        at = e.end
+    }
+    roll ?? 0
 }

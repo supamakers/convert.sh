@@ -1,0 +1,45 @@
+namespace mp4write
+
+/// Each run references consecutive sample indices in one source track.
+@derive(Copy)
+pub struct Run { pub audio: bool, pub first: u64, pub count: u64 }
+pub struct MoviePlan { pub head: Vec<u8>, pub runs: Vec<Run> }
+
+/// Plan a fast-start MP4 from sample metadata alone. Reuse the normal
+/// timestamp, edit list and half-second chunk layout rules.
+pub fn movie_plan(m: mp4read.Movie,config: [u8],sizes: [u64],keys: [bool],sound: [mp4read.Span]) -> MoviePlan fails { Error } {
+    let n = sizes.len
+    let hevc = m.hevc_tag != ""
+    check(n > 0 && keys.len == n && keys[0], "expected an initial keyframe")?
+    let t = timed_cut(m.width,m.height,config,n,m.times_ms,m.frame_ns,0,hevc)?
+    for i in 0..n {
+        check(sizes[i] > 0 && sizes[i] <= MAX_32,"bad frame size")?
+        t.sizes.push(sizes[i])
+        if keys[i] { t.keys.push(i+1) } else { t.all_keys = false }
+    }
+    let tracks: Vec<Track> = []
+    tracks.push(move t)
+    if m.audio is .Some(a) {
+        let audio = sink_track(a,[s.size for s in sound],false)?
+        audio.id = 2
+        tracks.push(move audio)
+    }
+    let plan = lay_out(mut tracks)
+    check(plan.size <= MAX_32,"file is too large")?
+    let head = file_head(tracks,plan.size,MAX_32)
+    check(head.len()+plan.size <= MAX_32,"file is too large")?
+    if m.rotation != 0 {
+        let a = if m.rotation == 180 { 0xFFFF0000u64 } else { 0u64 }
+        let b = if m.rotation == 90 { 0xFFFF0000u64 } else if m.rotation == 270 { 65536u64 } else { 0u64 }
+        let c = if m.rotation == 270 { 0xFFFF0000u64 } else if m.rotation == 90 { 65536u64 } else { 0u64 }
+        let matrix: Vec<u8> = []
+        for v in [a,b,0,c,a,0,0,0,0x40000000] { put(mut matrix,v,4) }
+        put_matrix_tail(mut head,matrix.view_of())?
+    }
+    let runs: Vec<Run> = []
+    for k in 0..plan.chunks.len() {
+        let c = plan.chunks[k]
+        runs.push(Run { audio:plan.sources[k] == 1,first:c.first,count:c.count })
+    }
+    MoviePlan { head:move head,runs:move runs }
+}

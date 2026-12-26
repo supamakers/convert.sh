@@ -188,14 +188,15 @@ pub fn check_hevc_config(d: [u8], complete: bool, in_frame: u64) -> () fails { E
     }
 }
 
-/// Replaces the matrix, width and height of the first track header.
-priv fn put_matrix_tail(mut o: Vec<u8>, tail: [u8]) -> () fails { Error } {
+/// Replaces the matrix and optionally the dimensions of the first track header.
+pub fn put_matrix_tail(mut o: Vec<u8>, tail: [u8]) -> () fails { Error } {
     let .Some(moov) = find_box(o, 0, o.len(), "moov") else { fail Error { reason: "no movie box" } }
     let .Some(trak) = find_box(o, moov.start + 8, moov.end, "trak") else { fail Error { reason: "no track box" } }
     let .Some(tkhd) = find_box(o, trak.start + 8, trak.end, "tkhd") else { fail Error { reason: "no track header" } }
     check(tkhd.end - tkhd.start >= 52, "bad track header")?
     let at = tkhd.end - 44
-    for i in 0..44 { o[at + i] = tail[i] }
+    check(tail.len == 36 || tail.len == 44,"bad track matrix")?
+    for i in 0..tail.len { o[at + i] = tail[i] }
 }
 
 priv fn find_box(d: [u8], from: u64, to: u64, kind: str) -> Option<Located> {

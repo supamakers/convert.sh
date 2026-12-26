@@ -28,11 +28,14 @@ fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str) -> Vec<u8> ne
         "blood.opus" => opus_audio(b,src,dst)?,
         "blood.archive" => archive(b,src,dst)?,
         "blood.avc" => y4m_mp4(b,.None)?,
-        "blood.matroska" => mkv_mp4(b)?,
         "blood.mov" => {
             let m = mp4read.parse(b)?
-            if m.hevc_tag != "" { return copy_hevc(move m)? }
-            mp4write.mux(m.width,m.height,m.config.view_of(),m.packets.view_of(),m.times_ms.view_of(),m.frame_ns,m.audio)?
+            let turned = m.rotation != 0
+            let bytes = if m.hevc_tag != "" { copy_hevc(move m)? } else {
+                mp4write.mux(m.width,m.height,m.config.view_of(),m.packets.view_of(),m.times_ms.view_of(),m.frame_ns,m.audio)?
+            }
+            if turned { mp4write.put_matrix_tail(mut bytes,mp4read.display_matrix(b)?.view_of())? }
+            move bytes
         },
         "blood.mpeg" => mpeg_audio(b,src,dst)?,
         "blood.docx" => write_docx(file)?,
@@ -82,7 +85,7 @@ fn run(input: str, output: str, preview: bool, codec: str) -> u8
     }
     if engine.is_empty() { return report("unsupported", engine, output, 0, "Run convert.sh formats for supported routes.", 2)? }
     if std.sys.Fs.exists(output)? { return report("output_exists", engine, output, 0, "Choose a new path.", 4)? }
-    let streaming = (has(["blood.avc","blood.matroska"],engine) && dst == "y4m") ||
+    let streaming = engine == "blood.matroska" || (engine == "blood.avc" && dst == "y4m") ||
         has(["blood.annex","blood.audio","blood.remux","blood.ffv1"],engine) ||
         streaming_mp3(src,dst) || streams_aac(src,dst) || streams_aac_encode(src,dst)
     let media = has(["blood.av1","blood.vp9","blood.webmp4","blood.webcopy","blood.webm","blood.opus",

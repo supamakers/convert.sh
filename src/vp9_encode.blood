@@ -1,6 +1,6 @@
 namespace convertsh
 
-/// VP9 profile 0 keyframes. No reference pictures, segmentation or filtering.
+/// VP9 profile 0 with a single previous-frame predictor, no loop filter.
 /// The bottom of the arithmetic interval is held in the last eight bits.
 /// Carry into earlier bytes is possible until the next zero bit.
 struct VpWriter {
@@ -73,7 +73,7 @@ fn vp_lift(x: i32,y: i32,z: i32,t: i32) -> [i32;4] {
     [a-e+z,e-z,d+e-y,e-y]
 }
 
-fn vp_coeff(pixels: [u8],at: u64,stride: u64,x: u64,y: u64) -> [i32;16] {
+fn vp_coeff(pixels: [u8],prev: [u8],at: u64,stride: u64,x: u64,y: u64) -> [i32;16] {
     let sum = 0i32
     let n = 0i32
     if x > 0 {
@@ -88,8 +88,12 @@ fn vp_coeff(pixels: [u8],at: u64,stride: u64,x: u64,y: u64) -> [i32;16] {
     let c: [i32;16] = [0;16]
     for j in 0u64..4 {
         let r = at+j
-        let v = vp_lift(pixels[r].to_i32()-dc,pixels[r+stride].to_i32()-dc,
-            pixels[r+stride*2].to_i32()-dc,pixels[r+stride*3].to_i32()-dc)
+        let diff: [i32;4] = [0;4]
+        for k in 0u64..4 {
+            let pos = r+k*stride
+            diff[k] = pixels[pos].to_i32()-(if prev.len == 0 { dc } else { prev[pos].to_i32() })
+        }
+        let v = vp_lift(diff[0],diff[1],diff[2],diff[3])
         for k in 0u64..4 { c[k*4+j] = v[k] }
     }
     for j in 0u64..4 {
@@ -100,10 +104,10 @@ fn vp_coeff(pixels: [u8],at: u64,stride: u64,x: u64,y: u64) -> [i32;16] {
     c
 }
 
-fn VpWriter.tokens(mut w: VpWriter,c: [i32;16],plane: u64,near: u64) -> u8 {
+fn VpWriter.tokens(mut w: VpWriter,c: [i32;16],plane: u64,near: u64,inter: bool) -> u8 {
     let end = 16u64
     while end > 0 && c[VP_SCAN_4[(end-1)*3].to_u64()] == 0 { end -= 1 }
-    let base = if plane == 0 { 0u64 } else { 108u64 }
+    let base = (if plane == 0 { 0u64 } else { 216u64 })+(if inter { 108u64 } else { 0 })
     let cache: [u64;16] = [0;16]
     let may_end = true
     let ctx = near
@@ -127,12 +131,28 @@ fn VpWriter.tokens(mut w: VpWriter,c: [i32;16],plane: u64,near: u64) -> u8 {
     if end > 0 { 1 } else { 0 }
 }
 
-struct VpTile { av1: bool = false,av: AvWriter = AvWriter {},writer: VpWriter, above: Vec<u8>, left: Vec<u8>, width: u64, height: u64 }
+/// The skip context depends on the neighbours of an 8x8 block.
+struct VpTile { skip_top: Vec<u8>,skip_left: Vec<u8>,av1: bool = false,av: AvWriter = AvWriter {},writer: VpWriter, above: Vec<u8>, left: Vec<u8>, width: u64, height: u64 }
 
 /// Split each 64x64 superblock into 8x8 blocks in Morton order. Every
 /// completed neighbour has the same partition mark, independent of pixels.
-fn VpTile.square(mut t: VpTile,pixels: [u8],x: u64,y: u64,level: u64) {
+fn unchanged(pixels: [u8],prev: [u8],w: u64,h: u64,x: u64,y: u64) -> bool {
+    let start = 0u64
+    for plane in 0u64..3 {
+        let sub = if plane == 0 { 1u64 } else { 2 }
+        let stride = w/sub
+        for j in 0..8/sub {
+            let pos = start+(y/sub+j)*stride+x/sub
+            if !std.bytes.eq(pixels[pos..pos+8/sub],prev[pos..pos+8/sub]) { return false }
+        }
+        start += stride*(h/sub)
+    }
+    true
+}
+
+fn VpTile.square(mut t: VpTile,pixels: [u8],prev: [u8],x: u64,y: u64,level: u64) {
     if x >= t.width || y >= t.height { return }
+    let inter = prev.len > 0
     if level != 0 {
         let half = 4u64 << level
         let below = y+half < t.height
@@ -141,14 +161,28 @@ fn VpTile.square(mut t: VpTile,pixels: [u8],x: u64,y: u64,level: u64) {
         if t.av1 {
             t.av.partition(level,(at-level*12)/3,Neighbours { below,beside })
         } else {
-            if below && beside { t.writer.bit(VP_KF_PARTITION_PROBS[at].to_u64(),true) }
-            if beside { t.writer.bit(VP_KF_PARTITION_PROBS[at+1].to_u64(),true) }
-            if below { t.writer.bit(VP_KF_PARTITION_PROBS[at+2].to_u64(),true) }
+            let probs = if inter { VP_PART } else { VP_KF_PARTITION_PROBS }
+            if below && beside { t.writer.bit(probs[at].to_u64(),true) }
+            if beside { t.writer.bit(probs[at+1].to_u64(),true) }
+            if below { t.writer.bit(probs[at+2].to_u64(),true) }
         }
-        for i in 0u64..4 { t.square(pixels,x+half*(i%2),y+half*(i/2),level-1) }
+        for i in 0u64..4 { t.square(pixels,prev,x+half*(i%2),y+half*(i/2),level-1) }
         return
     }
-    if t.av1 {
+    let skip = inter && unchanged(pixels,prev,t.width,t.height,x,y)
+    let ctx = (t.skip_top[x/8]+t.skip_left[y/8]).to_u64()
+    t.skip_top[x/8] = if skip { 1 } else { 0 }
+    t.skip_left[y/8] = t.skip_top[x/8]
+    let neighbours = (if x > 0 { 1u64 } else { 0 })+(if y > 0 { 1u64 } else { 0 })
+    if inter && t.av1 {
+        t.av.inter_block(ctx,skip,neighbours)
+    } else if inter {
+        t.writer.bit(199,false) // 8x8
+        t.writer.bit([192u64,128,64][ctx],skip)
+        t.writer.bit(9,true)
+        t.writer.bit(if neighbours == 0 { 142 } else { 238 },false) // LAST
+        t.writer.bit(if neighbours == 2 { 2 } else { 7 },false) // ZEROMV
+    } else if t.av1 {
         t.av.symbol(CD_PART8,0,4,0)
         t.av.flag(CD_SKIP[0].to_u64(),false)
         t.av.symbol(CD_KF_Y,0,13,0)
@@ -169,9 +203,10 @@ fn VpTile.square(mut t: VpTile,pixels: [u8],x: u64,y: u64,level: u64) {
                 let cy = y/sub+4*j
                 let a = p*t.width/4+cx/4
                 let l = p*t.height/4+cy/4
-                let c = vp_coeff(pixels,start+cy*stride+cx,stride,cx,cy)
+                if skip { t.above[a] = 0; t.left[l] = 0; continue }
+                let c = vp_coeff(pixels,prev,start+cy*stride+cx,stride,cx,cy)
                 let mark = if t.av1 { t.av.tokens(c,p,t.above[a],t.left[l]) }
-                    else { t.writer.tokens(c,p,(t.above[a]+t.left[l]).to_u64()) }
+                    else { t.writer.tokens(c,p,(t.above[a]+t.left[l]).to_u64(),inter) }
                 t.above[a] = mark
                 t.left[l] = mark
             }
@@ -180,20 +215,28 @@ fn VpTile.square(mut t: VpTile,pixels: [u8],x: u64,y: u64,level: u64) {
     }
 }
 
-fn vp9_frame(pixels: [u8],w: u64,h: u64) -> Vec<u8> fails { std.Malformed } {
+fn vp9_frame(pixels: [u8],prev: [u8],w: u64,h: u64) -> Vec<u8> fails { std.Malformed } {
     if w%8 != 0 || h%8 != 0 || w > 4096 || pixels.len != w*h*3/2 { fail std.Malformed { at: 0 } }
-    let t = VpTile { writer: VpWriter {},above: Vec.zeroed_u8(w*3/4),left: Vec.zeroed_u8(h*3/4),width:w,height:h }
+    let t = VpTile { skip_top: Vec.zeroed_u8(w/8),skip_left: Vec.zeroed_u8(h/8),writer: VpWriter {},above: Vec.zeroed_u8(w*3/4),left: Vec.zeroed_u8(h*3/4),width:w,height:h }
     t.writer.bit(128,false)
     for row in 0..(h+63)/64 {
-        for col in 0..(w+63)/64 { t.square(pixels,col*64,row*64,3) }
+        for col in 0..(w+63)/64 { t.square(pixels,prev,col*64,row*64,3) }
     }
     for _ in 0u64..32 { t.writer.bit(128,false) }
     let header = BitSink { data: [],bits: 0 }
-    header.put(0x83498342,32) // profile 0, shown resilient keyframe, sync
-    header.put(0,4)
-    header.put(w-1,16)
-    header.put(h-1,16)
-    header.put(0,26) // render size, context, filter, lossless quantizer, segments, one tile row
+    if prev.len == 0 {
+        header.put(0x83498342,32) // profile 0, shown resilient keyframe, sync
+        header.put(0,4)
+        header.put(w-1,16)
+        header.put(h-1,16)
+        header.put(0,1)
+    } else {
+        header.put(0x87,8) // shown resilient inter frame
+        header.put(1,8) // refresh LAST
+        header.put(0x024,12) // reference slots 0, 1, 2
+        header.put(32,6) // inherit size, fixed interpolation
+    }
+    header.put(0,25) // render size, context, filter, lossless quantizer, segments, one tile row
     if w > 448 { header.put(0,1) }
     header.put(2,16)
     while header.bits%8 != 0 { header.put(0,1) }

@@ -1,9 +1,16 @@
 namespace convertsh
 
-/// Rewrap AVC and optional AAC in decode order. Presentation times may be out of
+/// Rewrap AVC or HEVC and optional AAC in decode order. Presentation times may be out of
 /// order for B-frames. The muxer interleaves the two tracks without re-encoding.
 fn mp4_to_mkv(input: std.os.Fd, output: std.os.Fd, length: u64) needs { std.sys.Fs } fails { std.sys.IoError, mp4read.Error, mp4write.Error, mkvwrite.TrackError, std.Malformed } {
     let idx = movie_index(input,length,true)?
+    // Matroska ProjectionPoseRoll is a signed angle in degrees.
+    let projection = std.bytes.Bytes.new()
+    if idx.movie.rotation != 0 {
+        let roll = if idx.movie.rotation == 270 { -90.0f64 } else { idx.movie.rotation.to_f64() }
+        projection.push_bytes([0x76,0x75,0x88])
+        projection.push_u64_be(roll.to_bits())
+    }
     let packets = move idx.video
     let sound = move idx.sound
     let movie = move idx.movie
@@ -13,7 +20,7 @@ fn mp4_to_mkv(input: std.os.Fd, output: std.os.Fd, length: u64) needs { std.sys.
     let prefix = if hevc { mp4write.hevc_prefix(config.view_of())? } else { (config[4] & 3).to_u64()+1 }
     let tracks: Vec<mkvwrite.TrackInfo> = []
     tracks.push(mkvwrite.TrackInfo {
-        kind: 1, codec: if hevc { "V_MPEGH/ISO/HEVC" } else { "V_MPEG4/ISO/AVC" }, private: move config, width,height,
+        kind: 1, codec: if hevc { "V_MPEGH/ISO/HEVC" } else { "V_MPEG4/ISO/AVC" }, private: move config, width,height,projection:projection.into_vec(),
         rate: 0,channels: 0,bit_depth: 0,default_ns: frame_ns,delay_ns: 0,preroll_ns: 0
     })
     let frames: Vec<mkvwrite.FrameInfo> = []

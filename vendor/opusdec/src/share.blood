@@ -5,6 +5,7 @@ const QUALITIES: u64 = 11
 
 /// How the bits of a frame are shared out, in 1/8 bit where nothing else is said.
 struct Shared {
+    kept_flag: bool = false
     pulses: [i64; 21]
     /// Whole bits for the energy of each band and channel.
     fine: [i64; 21]
@@ -151,7 +152,7 @@ fn share_bits(mut r: Range, p: Plan, most: [i64; 21], boosts: [i64; 21], trim: i
         let rest = std.num.max(left - all * per - lines_between(p.start, j), 0)
         let bits = s.pulses[j] + per * lines_between(j, s.coded) + rest
         if bits >= std.num.max(need.least[j], floor + 8) {
-            if r.bit(1) { break }
+            if r.bit(1) { s.kept_flag = true; break }
             sum += 8
             bits -= 8
         }

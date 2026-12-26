@@ -17,6 +17,7 @@ pub struct Error {
 
 pub struct Movie {
     pub hevc_tag: str = ""
+    pub rotation: u64 = 0
     pub width: u64
     pub height: u64
     /// The AVCDecoderConfigurationRecord: the avcC box without its header.
@@ -210,15 +211,28 @@ priv fn timescale(d: [u8], a: Atom) -> u64 fails { Error } {
     scale
 }
 
-/// The converter shows frames as they are coded, so a rotated or flipped track is refused.
-priv fn check_matrix(d: [u8], tkhd: Atom) -> () fails { Error } {
-    let from: u64 = if wide(d, tkhd)? { 52 } else { 40 }
-    for i in 0..9 {
-        let want: u64 = if i == 8 { 0x40000000 } else if i == 0 || i == 4 { 0x10000 } else { 0 }
-        if field(d, tkhd, from + i * 4, 4)? != want {
-            fail Error { at: tkhd.at, reason: "rotated or transformed video" }
-        }
+/// Counterclockwise quarter turns in 16.16 fixed point. Accept matrices
+/// centered at the origin or translated back into the positive quadrant.
+priv fn rotation_angle(d: [u8],tkhd: Atom,w: u64,h: u64) -> u64 fails { Error } {
+    let from: u64 = if wide(d,tkhd)? { 52 } else { 40 }
+    let m: Vec<u64> = []
+    for i in 0..9 { m.push(field(d,tkhd,from+i*4,4)?) }
+    let plus = 65536u64
+    let minus = 0xFFFF0000u64
+    let angle = match (m[0],m[1],m[3],m[4]) {
+        (65536,0,0,65536) => 0u64,
+        (0,0xFFFF0000,65536,0) => 90u64,
+        (0xFFFF0000,0,0,0xFFFF0000) => 180u64,
+        (0,65536,0xFFFF0000,0) => 270u64,
+        _ => fail Error { at:tkhd.at,reason:"unsupported video rotation, reflection or scale" },
     }
+    let tx = if m[0] == minus { w*plus } else if m[3] == minus { h*plus } else { 0u64 }
+    let ty = if m[1] == minus { w*plus } else if m[4] == minus { h*plus } else { 0u64 }
+    if m[2] != 0 || m[5] != 0 || m[8] != 0x40000000 ||
+        ((m[6] != 0 || m[7] != 0) && (m[6] != tx || m[7] != ty)) {
+        fail Error { at:tkhd.at,reason:"unsupported video transform" }
+    }
+    angle
 }
 
 /// Accepts no edit list, or one edit at normal speed that may follow one empty edit.
@@ -728,13 +742,13 @@ priv fn read_movie(data: [u8], keep_audio: bool, turned: bool) -> Movie fails { 
         let prefix = prefix_size(movie.config)
         for s in video { check_unit(data, s.at, s.at + s.size, prefix)? }
     }
-    let Movie { hevc_tag, width, height, config, times_ms, frame_ns, audio, .. } = move movie
+    let Movie { rotation, hevc_tag, width, height, config, times_ms, frame_ns, audio, .. } = move movie
     let filled: Option<Audio> = .None
     if move audio is .Some(track) {
         track.packets = copy_packets(data, sound)
         filled = .Some(move track)
     }
-    Movie { hevc_tag, width, height, config, packets: copy_packets(data, video), times_ms, frame_ns, audio: move filled }
+    Movie { rotation, hevc_tag, width, height, config, packets: copy_packets(data, video), times_ms, frame_ns, audio: move filled }
 }
 
 /// How many bytes the length of a NAL unit takes.
@@ -771,7 +785,6 @@ priv fn read_tracks(data: [u8], source: Source, keep_audio: bool, turned: bool, 
         }
     }
     let .Some(trak) = video else { fail Error { at: moov.at, reason: "no video track" } }
-    if !turned { check_matrix(data, need(data, trak, "tkhd")?)? }
     let mdia = need(data, trak, "mdia")?
     let scale = timescale(data, need(data, mdia, "mdhd")?)?
     let stbl = need(data, need(data, mdia, "minf")?, "stbl")?
@@ -781,6 +794,7 @@ priv fn read_tracks(data: [u8], source: Source, keep_audio: bool, turned: bool, 
     if hevc_tag == "" && entry.kind != tag("avc1") { fail Error { at: entry.at, reason: "expected avc1, hvc1 or hev1" } }
     let width = field(data, entry, 24, 2)?
     let height = field(data, entry, 26, 2)?
+    let rotation = if turned { 0u64 } else { rotation_angle(data,need(data,trak,"tkhd")?,width,height)? }
     if width == 0 || height == 0 { fail Error { at: entry.at, reason: "bad video size" } }
     if find(data, entry, 78, "clap")?.is_some() { fail Error { at: entry.at, reason: "cropped video" } }
     if find(data, entry, 78, "pasp")? is .Some(pasp) {
@@ -812,7 +826,7 @@ priv fn read_tracks(data: [u8], source: Source, keep_audio: bool, turned: bool, 
         audio = .Some(found)
         sounds = spans
     }
-    (Movie { hevc_tag, width, height, config, packets: [], times_ms, frame_ns, audio }, packets, sounds)
+    (Movie { rotation, hevc_tag, width, height, config, packets: [], times_ms, frame_ns, audio }, packets, sounds)
 }
 
 /// Up to 16 hexadecimal digits of the atom's payload.

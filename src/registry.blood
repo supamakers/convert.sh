@@ -1,6 +1,6 @@
 namespace convertsh
 
-pub const VERSION: str = "0.1.0-alpha.9"
+pub const VERSION: str = "0.1.0-alpha.10"
 
 fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm","ff","ico","tga"] }
 fn audio_formats() -> Vec<str> { ["wav","flac","aiff","au"] }
@@ -70,7 +70,7 @@ fn engine_for(src: str, dst: str) -> str {
     if (src == "txt" && dst == "epub") || (src == "epub" && has(["txt","md","json","jsonl","docx"],dst)) { return "blood.epub" }
     if (src == "webm" && dst == "mkv") || (src == "mkv" && dst == "webm") { return "blood.webcopy" }
     if (src == "webm" || src == "ivf") && dst == "mp4" { return "blood.webmp4" }
-    if (src == "mp4" || src == "mov") && dst == "hevc" { return "blood.annex" }
+    if has(["mp4","mov","mkv"],src) && dst == "hevc" { return "blood.annex" }
     if src == "hevc" && dst == "mp4" { return "blood.hevcmp4" }
     if (src == "hevc" && dst == "y4m") || (src == "y4m" && dst == "hevc") { return "blood.hevc" }
     if has(["webm","ivf","y4m"],src) && has(["webm","ivf","y4m"],dst) { return "blood.webm" }
@@ -128,15 +128,15 @@ fn explain(engine: str, src: str, dst: str) -> str {
     }
     if engine == "blood.webcopy" { return "Copy constant-rate VP8, VP9 or AV1 and optional synchronized Opus. Metadata omitted. 64 MiB input." }
     if engine == "blood.webmp4" { return "Lossy H.264 from constant-rate VP8, VP9 or AV1 (8-bit YUV420). Optional synchronized Opus becomes AAC-LC. 64 MiB per buffer." }
-    if engine == "blood.annex" { return "Extract HEVC to Annex B. Audio, timestamps and metadata omitted. Streaming up to 2 GiB." }
-    if engine == "blood.av1" { return "Lossless AV1 Main keyframes. Silent 8-bit YUV420. Multiples of eight up to 4096x2304. 64 MiB limit." }
-    if engine == "blood.vp9" { return "Lossless VP9 profile 0 keyframes. Silent 8-bit YUV420. Dimensions must be multiples of eight. 64 MiB limit." }
+    if engine == "blood.annex" { return "Extract HEVC to Annex B. Rotated tracks refused. Audio, timestamps and metadata omitted. Streaming up to 2 GiB." }
+    if engine == "blood.av1" { return "Lossless AV1 Main with inter prediction. Silent 8-bit YUV420. Multiples of eight up to 4096x2304. 64 MiB limit." }
+    if engine == "blood.vp9" { return "Lossless VP9 profile 0 with inter prediction. Silent 8-bit YUV420. Dimensions must be multiples of eight. 64 MiB limit." }
     if engine == "blood.webm" {
-        if src == "y4m" { return "Encode silent lossy VP8 keyframes. Constant-rate YUV420 only. Use --codec vp9 or --codec av1 for lossless keyframes." }
+        if src == "y4m" { return "Encode silent lossy VP8 keyframes. Constant-rate YUV420 only. Use --codec vp9 or --codec av1 for lossless inter prediction." }
         if dst == "y4m" { return "Decode silent constant-rate VP8, VP9 or AV1 to Y4M. 64 MiB raw video limit." }
         return "Copy one silent constant-rate video track. Metadata omitted."
     }
-    if engine == "blood.opusenc" { return "Experimental lossy Opus CELT. Requires 48 kHz mono PCM16. 64 MiB input. Tags omitted." }
+    if engine == "blood.opusenc" { return "Experimental lossy Opus CELT. Requires 48 kHz mono or stereo PCM16. 64 MiB input. Tags omitted." }
     if engine == "blood.opus" {
         if dst == "opus" { return "Extract Opus packets into Ogg. Video and metadata omitted." }
         let loss = if dst == "mp3" { " Experimental lossy MP3 at 320 kbps." } else if aac_target(dst) { " Lossy AAC-LC encoding." } else { "" }
@@ -163,10 +163,10 @@ fn explain(engine: str, src: str, dst: str) -> str {
     }
     match engine {
         "blood.archive" => "Regular files and directories only. Paths normalized. Permissions, timestamps and metadata discarded. 4096 entries, 64 MiB archive and unpacked limit.",
-        "blood.matroska" => if dst == "mp4" { "Copy H.264 or encode FFV1 as H.264. Preserve one optional AAC-LC track. Millisecond timing. Metadata omitted. 64 MiB input limit." } else { "Stream silent constant-rate FFV1 or H.264 to YUV420. Metadata omitted. 2 GiB input and raw video limit." },
-        "blood.mov" => "Copy H.264 or constant-rate HEVC and optional AAC-LC into MP4. Millisecond timing. Metadata omitted. 64 MiB input limit.",
-        "blood.avc" => "Silent constant-rate video. H.264 or HEVC MP4/MOV to Y4M up to 2 GiB. Y4M to lossy H.264 up to 64 MiB.",
-        "blood.remux" => "Copy one H.264 or HEVC video track and optional AAC-LC audio to MKV. Millisecond timing. Metadata omitted. Streaming up to 2 GiB input.",
+        "blood.matroska" => if dst == "mp4" { "Stream H.264 or HEVC unchanged, or encode FFV1 as H.264. Preserve quarter turns and one optional AAC-LC track. Millisecond timing. Metadata omitted. 2 GiB limit." } else { "Stream silent constant-rate FFV1, H.264 or HEVC to YUV with quarter turns applied. Other metadata omitted. 2 GiB input and raw video limit." },
+        "blood.mov" => "Copy H.264 or constant-rate HEVC and optional AAC-LC into MP4. Preserve quarter turns. Millisecond timing. Other metadata omitted. 64 MiB input limit.",
+        "blood.avc" => "Silent constant-rate video. H.264 or HEVC MP4/MOV to Y4M with quarter turns applied up to 2 GiB. Y4M to lossy H.264 up to 64 MiB.",
+        "blood.remux" => "Copy one H.264 or HEVC video track and optional AAC-LC audio to MKV. Preserve quarter turns. Millisecond timing. Metadata omitted. Streaming up to 2 GiB input.",
         "blood.ffv1" => "Streaming up to 2 GiB input. Single silent FFV1 v3 video track. Progressive constant-rate 8-bit YUV420 only. Metadata omitted.",
         "blood.audio" => "Streaming PCM or FLAC. Input and decoded samples each limited to 2 GiB. Lossless 16/24-bit mono or stereo. Sample rate preserved. Metadata discarded.",
         "blood.office" => "Body paragraphs in document or slide order. Layout, images, notes and formatting omitted. No OCR.",

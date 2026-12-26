@@ -11,7 +11,7 @@ fn raw_frames(data: [u8], m: Movie) -> (u64,u64) fails { ffv1.Error, std.Malform
     (stride,n)
 }
 
-/// Encode independent VP8 (quality 85) or lossless VP9/AV1 keyframes. IVF time units are whole frames.
+/// Encode independent VP8 (quality 85) or lossless VP9/AV1 video. IVF time units are whole frames.
 fn encode_ivf(b: [u8],codec: str) -> Vec<u8> fails { std.Malformed, ffv1.Error } {
     let m = y4m_header(b)?
     let (stride,n) = raw_frames(b,m)?
@@ -31,10 +31,19 @@ fn encode_ivf(b: [u8],codec: str) -> Vec<u8> fails { std.Malformed, ffv1.Error }
     for i in 0..n {
         let at = m.start+i*stride
         let pixels = b[at+6..at+stride]
+        // Each inter picture refers only to its immediate predecessor.
+        // Emit a fresh random access point at least once every 60 frames.
+        let prev = if i%60 == 0 { b[0..0] } else { b[at-stride+6..at] }
         let p = match codec {
-            "av1" => av1_frame(pixels,w,h)?,
-            "vp9" => vp9_frame(pixels,w,h)?,
+            "av1" => av1_frame(pixels,prev,w,h)?,
+            "vp9" => vp9_frame(pixels,prev,w,h)?,
             _ => vp8enc.encode(pixels,[],w,h,85,3),
+        }
+        // When prediction is expensive (a cut or heavy motion), compare
+        // with an independent frame instead of forcing a larger residual.
+        if codec != "vp8" && prev.len != 0 && p.len() > pixels.len/6 {
+            let key = if codec == "vp9" { vp9_frame(pixels,[],w,h)? } else { av1_frame(pixels,[],w,h)? }
+            if key.len() < p.len() { p = move key }
         }
         if out.len()+p.len()+12 > 67108864 { fail std.Malformed { at } }
         out.push_u32_le(p.len().to_u32())

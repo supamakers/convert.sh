@@ -23,7 +23,10 @@ fn stream_avc(input: std.os.Fd,output: std.os.Fd,idx: mp4read.PacketIndex)
     let rate = rate_for_duration(idx.movie.frame_ns)?
     let slots = display_slots(idx.movie,rate)?
     let stride = w*h*3/2+6
-    let line = "YUV4MPEG2 W$w H$h F${rate.num}:${rate.den} Ip A1:1 C420jpeg XYSCSS=420JPEG\n"
+    let swap = idx.movie.rotation%180 != 0
+    let width = if swap { h } else { w }
+    let height = if swap { w } else { h }
+    let line = "YUV4MPEG2 W$width H$height F${rate.num}:${rate.den} Ip A1:1 C420jpeg XYSCSS=420JPEG\n"
     if slots.len()*stride+line.len() > PCM_LIMIT { fail std.Malformed { at: 0 } }
     let decoder = avc.Decoder.new(idx.movie.config.view_of(),w,h)?
     let format = decoder.format()
@@ -33,7 +36,7 @@ fn stream_avc(input: std.os.Fd,output: std.os.Fd,idx: mp4read.PacketIndex)
         let s = idx.video[i]
         let data = std.sys.Fs.read_exact_at(input,s.at,s.size)?
         mp4read.check_video_packet(data.view_of(),idx.movie.config.view_of())?
-        let pixels = decoder.decode(data.view_of())?
+        let pixels = orient(decoder.decode(data.view_of())?,w,h,1,idx.movie.rotation)?
         if pixels.len()+6 != stride { fail std.Malformed { at: i } }
         let offset = line.len()+slots[i]*stride
         if std.sys.Fs.write_at(output,offset,b"FRAME\n")? != 6 ||
@@ -54,6 +57,9 @@ fn deliver_nal(output: std.os.Fd,mut decoder: hevcdec.Decoder,raw: bool,nal: [u8
 
 fn stream_hevc(input: std.os.Fd,output: std.os.Fd,idx: mp4read.PacketIndex,raw: bool)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, hevcdec.Error, mp4write.Error, std.Malformed } {
+    if raw && idx.movie.rotation != 0 {
+        fail mp4write.Error { reason:"Annex B cannot preserve track rotation" }
+    }
     let config = idx.movie.config.view_of()
     let prefix = mp4write.hevc_prefix(config)?
     let decoder = hevcdec.Decoder.new()
@@ -95,7 +101,12 @@ fn stream_hevc(input: std.os.Fd,output: std.os.Fd,idx: mp4read.PacketIndex,raw: 
             }
         }
         while decoder.take() is .Some(p) {
-            let line = p.y4m_header(rate.num,rate.den)
+            let angle = idx.movie.rotation
+            let line = if angle%180 == 0 { p.y4m_header(rate.num,rate.den) } else {
+                let display = hevcdec.Picture { width:p.height,height:p.width,bits:p.bits,
+                    full_range:p.full_range,sar_w:p.sar_h,sar_h:p.sar_w }
+                display.y4m_header(rate.num,rate.den)
+            }
             if frames == 0 {
                 header = line.clone()
                 if line.len()+(6+p.size())*n > PCM_LIMIT { fail std.Malformed { at: i } }
@@ -104,9 +115,11 @@ fn stream_hevc(input: std.os.Fd,output: std.os.Fd,idx: mp4read.PacketIndex,raw: 
             if p.tag >= n || slots[p.tag] != frames || p.width != idx.movie.width || p.height != idx.movie.height ||
                 line != header { fail std.Malformed { at: i } }
             let pixels: Vec<u8> = []
-            pixels.push_str("FRAME\n")
             p.write(mut pixels)
-            std.sys.Fs.write_all(output,pixels.view_of())?
+            let step = if p.bits == 8 { 1u64 } else { 2u64 }
+            let shown = orient(move pixels,p.width,p.height,step,angle)?
+            std.sys.Fs.write_all(output,b"FRAME\n")?
+            std.sys.Fs.write_all(output,shown.view_of())?
             decoder.reuse(move p)
             frames += 1
         }
@@ -147,4 +160,30 @@ fn copy_hevc(move m: mp4read.Movie) -> Vec<u8> fails { mp4write.Error, std.Malfo
         offsets,keys,wait: 0,from: 0,length: n*rate.den,matrix: []
     }
     mp4write.mux_hevc(video,m.audio)?
+}
+
+/// Rotate luma and both half-resolution chroma planes independently.
+/// Keep each little-endian 10-bit sample together.
+fn orient(move pixels: Vec<u8>,w: u64,h: u64,step: u64,angle: u64) -> Vec<u8> fails { std.Malformed } {
+    if angle == 0 { return move pixels }
+    if pixels.len() != w*h*3/2*step { fail std.Malformed { at:0 } }
+    let out = Vec.filled<u8>(pixels.len(),0)
+    let base = 0u64
+    for div in [1u64,2,2] {
+        let width = w/div
+        let height = h/div
+        for y in 0..height {
+            for x in 0..width {
+                let src = base+(y*width+x)*step
+                let at = if angle == 90 { (width-1-x)*height+y }
+                    else if angle == 180 { (height-1-y)*width+width-1-x }
+                    else { x*height+height-1-y }
+                let dst = base+at*step
+                out[dst] = pixels[src]
+                if step == 2 { out[dst+1] = pixels[src+1] }
+            }
+        }
+        base += width*height*step
+    }
+    move out
 }

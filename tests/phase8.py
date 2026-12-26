@@ -280,6 +280,11 @@ def large_media(call, decoded_hash):
     print("Large MP4 and MOV reverse decoding and partial-write cleanup OK")
     call("over.mp4", "over.mkv")
     assert digest("over.mkv") == digest("over.mp4")
+    assert Path("over.mkv").stat().st_size > 67108864
+    assert call("over.mkv", "restored.mp4")["bytes"] > 67108864
+    assert digest("restored.mp4") == digest("over.mp4")
+    call("over.mkv", "partial.mp4", code=3, limited=True)
+    assert not Path("partial.mp4").exists()
     call("over.mp4", "over.m4a")
     for stream in ["v", "a"]:
 
@@ -299,6 +304,7 @@ def large_media(call, decoded_hash):
             )
 
         assert packet_hash("over.mkv") == packet_hash("over.mp4")
+        assert packet_hash("restored.mp4") == packet_hash("over.mp4")
         if stream == "a":
             assert packet_hash("over.m4a") == packet_hash("over.mp4")
     call("over.mp4", "partial.mkv", code=3, limited=True)

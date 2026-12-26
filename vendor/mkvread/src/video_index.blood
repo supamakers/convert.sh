@@ -1,8 +1,8 @@
 namespace mkvread
 
-/// Descriptor-independent Matroska index for silent video. A step needs
+/// Descriptor-independent Matroska index for video with optional AAC. A step needs
 /// at most 12 bytes of EBML header and 11 bytes of SimpleBlock fields,
-/// except for the three metadata records that are parsed in full.
+/// except for the metadata and trimmed audio groups that are parsed in full.
 pub struct VideoScan {
     pub at: u64 = 0
     pub want: u64 = 24
@@ -13,10 +13,19 @@ pub struct VideoScan {
     track: Option<Track> = .None
     times: Vec<u64> = []
     packets: Vec<mp4read.Span> = []
+    sound: Sound
+    sounds: Vec<mp4read.Span> = []
     steps: u64 = 0
 }
 
-pub fn VideoScan.new() -> VideoScan { VideoScan {} }
+pub fn VideoScan.new() -> VideoScan { VideoScan { sound:no_sound() } }
+
+priv fn VideoScan.add_audio(mut s: VideoScan,at: u64,b: Block,pad: u64) fails { Error } {
+    let size = b.end-b.start
+    if size > 1048576 { fail Error { at,reason: "audio packet limit" } }
+    note_sound(at,b,pad,mut s.sound.audio)?
+    s.sounds.push(mp4read.Span { at:at+b.start,size })
+}
 
 pub fn VideoScan.step(mut s: VideoScan,b: [u8],length: u64) fails { Error } {
     let at = s.at
@@ -35,8 +44,8 @@ pub fn VideoScan.step(mut s: VideoScan,b: [u8],length: u64) fails { Error } {
     if e.unknown && (!s.segment || in_cluster || e.id != CLUSTER) {
         fail Error { at,reason: "expected a finite element" }
     }
-    if at == 0 || (s.segment && !in_cluster && (e.id == INFO || e.id == TRACKS)) {
-        if e.end > 67108864 { fail Error { at,reason: "oversized Matroska metadata" } }
+    if at == 0 || (in_cluster && e.id == 0xA0) || (s.segment && !in_cluster && (e.id == INFO || e.id == TRACKS)) {
+        if e.end > 67108864 || (in_cluster && e.end > 1049600) { fail Error { at,reason: "oversized Matroska metadata" } }
         if e.end > b.len() { s.want = e.end; return }
     }
     s.want = 24
@@ -55,11 +64,16 @@ pub fn VideoScan.step(mut s: VideoScan,b: [u8],length: u64) fails { Error } {
             let time = uint(b,e)?
             if time > MAX_CLUSTER_MS { fail Error { at,reason: "cluster timestamp too large" } }
             s.base = .Some(time)
+        } else if e.id == 0xA0 && s.sound.number != 0 {
+            let .Some(track) = s.track else { fail Error { at,reason: "no track" } }
+            let (blk,pad) = group_block(b,e,s.base,track.number,s.sound)?
+            s.add_audio(at,blk,pad)?
         } else if e.id == 0xAF || e.id == 0xA0 {
             fail Error { at,reason: "expected a video SimpleBlock" }
         } else if e.id == 0xA3 {
             let .Some(track) = s.track else { fail Error { at,reason: "no track" } }
-            let block = read_block(b,e,s.base,track.number,0)?
+            let block = read_block(b,e,s.base,track.number,s.sound.number)?
+            if block.track != track.number { s.add_audio(at,block,0)?; return }
             let size = e.end-block.start
             if size > 67108864 || s.times.len() >= 1000000 { fail Error { at,reason: "video packet limit" } }
             s.times.push(block.time)
@@ -70,7 +84,7 @@ pub fn VideoScan.step(mut s: VideoScan,b: [u8],length: u64) fails { Error } {
     } else if e.id == TRACKS {
         if s.track.is_some() { fail Error { at,reason: "duplicate tracks" } }
         let (track,sound) = read_tracks(b,e)?
-        if sound.number != 0 { fail Error { at,reason: "Y4M cannot preserve audio. Choose MP4." } }
+        s.sound = move sound
         s.track = .Some(move track)
     } else if e.id == CLUSTER {
         if s.track.is_none() { fail Error { at,reason: "cluster before tracks" } }
@@ -84,7 +98,12 @@ pub fn VideoScan.step(mut s: VideoScan,b: [u8],length: u64) fails { Error } {
 pub fn finish_video(move s: VideoScan) -> (bool,mp4read.PacketIndex) fails { Error } {
     let .Some(t) = move s.track else { fail Error { at: 0,reason: "no video track" } }
     if s.times.is_empty() { fail Error { at: 0,reason: "no video frames" } }
-    let m = mp4read.Movie { width:t.width,height:t.height,config:move t.config,frame_ns:t.frame_ns,
-        times_ms:move s.times,packets:[],audio:.None }
-    (t.avc,mp4read.PacketIndex { movie:move m,video:move s.packets,sound:[] })
+    let audio: Option<mp4read.Audio> = .None
+    if s.sound.number != 0 {
+        check_trim(s.sound)?
+        audio = .Some(move s.sound.audio)
+    }
+    let m = mp4read.Movie { rotation:t.rotation,hevc_tag:if t.hevc { "hev1" } else { "" }, width:t.width,height:t.height,config:move t.config,frame_ns:t.frame_ns,
+        times_ms:move s.times,packets:[],audio:move audio }
+    (t.avc,mp4read.PacketIndex { movie:move m,video:move s.packets,sound:move s.sounds })
 }

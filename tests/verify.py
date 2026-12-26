@@ -445,6 +445,9 @@ with tempfile.TemporaryDirectory() as d:
 
     phase9.modern(exercise, convert, ff)
     phase9.encoders(exe, exercise, convert, ff)
+    import phase10
+
+    phase10.media(exe, exercise, convert, ff)
     agent_flow()
     catalog = json.loads(subprocess.check_output([exe, "formats"]))
     declared = {

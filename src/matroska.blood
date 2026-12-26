@@ -1,42 +1,7 @@
 namespace convertsh
 
-/// Keep packet timestamps and AAC edits when rewrapping H.264. For FFV1,
-/// decode and encode one frame at a time, so the whole raw movie never has
-/// to fit in memory. Both paths retain the original audio packets.
-fn mkv_mp4(data: [u8]) -> Vec<u8>
-    fails { mkvread.Error, mp4write.Error, ffv1.Error, avcenc.Error, std.Malformed } {
-    let m = mkvread.parse(data)?
-    let n = m.packets.len()
-    if m.avc {
-        let prefix = (m.config[4]&3).to_u64()+1
-        if !mp4write.is_key(m.packets[0].view_of(),prefix)? { fail std.Malformed { at: 0 } }
-        return mp4write.mux(m.width,m.height,m.config.view_of(),m.packets.view_of(),m.times_ms.view_of(),m.frame_ns,m.audio)?
-    }
-    if n > 10000 { fail std.Malformed { at: 0 } }
-    let rate = rate_for_duration(m.frame_ns)?
-    let size = ffv1.Size { width: m.width, height: m.height }
-    let encoder = avcenc.Encoder.new(m.width,m.height)?
-    let decoder = ffv1.Decoder.new(size,m.config.view_of())?
-    let config = encoder.configuration()
-    let packets: Vec<Vec<u8>> = []
-    let bytes = 0u64
-    for i in 0..n {
-        let ms = m.times_ms[i]
-        let expected = m.times_ms[0]+rate.time(i,1000)
-        if ms+1 < expected || ms > expected+1 { fail std.Malformed { at: i } }
-        let raw = decoder.decode(m.packets[i].view_of())?
-        let packet = encoder.encode(raw.view_of())?
-        bytes += packet.len()
-        if bytes > 67108864 { fail std.Malformed { at: i } }
-        packets.push(move packet)
-    }
-    let output = mp4write.mux(m.width,m.height,config.view_of(),packets.view_of(),m.times_ms.view_of(),m.frame_ns,m.audio)?
-    if output.len() > 67108864 { fail std.Malformed { at: output.len() } }
-    move output
-}
-
-fn stream_mkv(input: std.os.Fd,output: std.os.Fd,length: u64)
-    needs { std.sys.Fs } fails { std.sys.IoError,mkvread.Error,mp4read.Error,avc.Error,ffv1.Error,std.Malformed } {
+fn stream_mkv(input: std.os.Fd,output: std.os.Fd,length: u64,dst: str)
+    needs { std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,hevcdec.Error,avcenc.Error,mp4write.Error,mkvread.Error,mp4read.Error,avc.Error,ffv1.Error,std.Malformed } {
     let scan = mkvread.VideoScan.new()
     let buf = std.bytes.Bytes.new()
     while scan.at < length {
@@ -44,25 +9,110 @@ fn stream_mkv(input: std.os.Fd,output: std.os.Fd,length: u64)
         scan.step(buf.view_of(),length)?
     }
     let (h264,idx) = mkvread.finish_video(move scan)?
+    if dst == "mp4" { return stream_mkv_mp4(input,output,idx,h264)? }
+    if dst == "hevc" && idx.movie.hevc_tag == "" { fail std.Malformed { at: 0 } }
+    if dst == "y4m" && idx.movie.audio.is_some() {
+        fail mkvread.Error { at:0,reason:"Y4M cannot preserve audio. Choose MP4." }
+    }
     let w = idx.movie.width
     let h = idx.movie.height
+    if dst == "y4m" && (w < 16 || h < 16 || w > 4096 || h > 4096 || (w|h)%2 != 0) && (h264 || idx.movie.hevc_tag != "") {
+        fail std.Malformed { at: 0 }
+    }
+    if idx.movie.hevc_tag != "" { return stream_hevc(input,output,idx,dst == "hevc")? }
     if h264 {
-        if w < 16 || h < 16 || w > 4096 || h > 4096 || (w|h)%2 != 0 { fail std.Malformed { at: 0 } }
         return stream_avc(input,output,idx)?
     }
     let rate = rate_for_duration(idx.movie.frame_ns)?
     let size = ffv1.Size { width:w,height:h }
     let decoder = ffv1.Decoder.new(size,idx.movie.config.view_of())?
     let n = idx.video.len()
-    let line = "YUV4MPEG2 W$w H$h F${rate.num}:${rate.den} Ip A1:1 C420jpeg XYSCSS=420JPEG\n"
+    let swap = idx.movie.rotation%180 != 0
+    let width = if swap { h } else { w }
+    let height = if swap { w } else { h }
+    let line = "YUV4MPEG2 W$width H$height F${rate.num}:${rate.den} Ip A1:1 C420jpeg XYSCSS=420JPEG\n"
     if (decoder.frame_bytes()+6)*n+line.len() > PCM_LIMIT { fail std.Malformed { at: 0 } }
     std.sys.Fs.write_all(output,std.bytes.of_str(line))?
     for i in 0..n {
         if idx.movie.times_ms[i] != rate.time(i,1000) { fail std.Malformed { at:i } }
         let s = idx.video[i]
         read_block(input,s.at,s.size,mut buf)?
-        let raw = decoder.decode(buf.view_of())?
+        let raw = orient(decoder.decode(buf.view_of())?,w,h,1,idx.movie.rotation)?
         std.sys.Fs.write_all(output,b"FRAME\n")?
         std.sys.Fs.write_all(output,raw.view_of())?
+    }
+}
+
+/// Prepare a fast-start movie without retaining packet payloads. FFV1
+/// needs a sizing encode before the final pass through the same frames.
+fn stream_mkv_mp4(input: std.os.Fd,output: std.os.Fd,idx: mp4read.PacketIndex,h264: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError,mp4write.Error,ffv1.Error,avcenc.Error,std.Malformed } {
+    let m = idx.movie
+    let hevc = m.hevc_tag != ""
+    let sizes: Vec<u64> = []
+    let keys: Vec<bool> = []
+    let buf = std.bytes.Bytes.new()
+    let size = ffv1.Size { width:m.width,height:m.height }
+    let config = m.config.clone()
+    let n = idx.video.len()
+    if h264 || hevc {
+        let prefix = if hevc { mp4write.hevc_prefix(config.view_of())? } else { (config[4]&3).to_u64()+1 }
+        for i in 0..n {
+            let s = idx.video[i]
+            read_block(input,s.at,s.size,mut buf)?
+            if hevc {
+                let kinds = mp4write.hevc_kinds(buf.view_of(),prefix)?
+                if i == 0 { mp4write.check_hevc_config(config.view_of(),false,kinds)? }
+                keys.push((kinds & 0x3F0000) != 0)
+            } else { keys.push(mp4write.is_key(buf.view_of(),prefix)?) }
+            sizes.push(s.size)
+        }
+    } else {
+        let rate = rate_for_duration(m.frame_ns)?
+        let decoder = ffv1.Decoder.new(size,m.config.view_of())?
+        let encoder = avcenc.Encoder.new(m.width,m.height)?
+        config = encoder.configuration()
+        let prefix = (config[4]&3).to_u64()+1
+        let bytes = 0u64
+        for i in 0..n {
+            let expected = m.times_ms[0]+rate.time(i,1000)
+            let ms = m.times_ms[i]
+            if ms+1 < expected || ms > expected+1 { fail std.Malformed { at:i } }
+            let s = idx.video[i]
+            read_block(input,s.at,s.size,mut buf)?
+            let raw = decoder.decode(buf.view_of())?
+            let packet = encoder.encode(raw.view_of())?
+            bytes += packet.len()
+            if bytes > PCM_LIMIT { fail std.Malformed { at:i } }
+            keys.push(mp4write.is_key(packet.view_of(),prefix)?)
+            sizes.push(packet.len())
+        }
+    }
+    let plan = mp4write.movie_plan(m,config.view_of(),sizes.view_of(),keys.view_of(),idx.sound.view_of())?
+    std.sys.Fs.write_all(output,plan.head.view_of())?
+    if h264 || hevc {
+        for run in plan.runs {
+            for i in run.first..run.first+run.count {
+                let s = if run.audio { idx.sound[i] } else { idx.video[i] }
+                read_block(input,s.at,s.size,mut buf)?
+                std.sys.Fs.write_all(output,buf.view_of())?
+            }
+        }
+        return
+    }
+    let decoder = ffv1.Decoder.new(size,m.config.view_of())?
+    let encoder = avcenc.Encoder.new(m.width,m.height)?
+    for run in plan.runs {
+        for i in run.first..run.first+run.count {
+            let s = if run.audio { idx.sound[i] } else { idx.video[i] }
+            read_block(input,s.at,s.size,mut buf)?
+            if run.audio { std.sys.Fs.write_all(output,buf.view_of())? }
+            else {
+                let raw = decoder.decode(buf.view_of())?
+                let packet = encoder.encode(raw.view_of())?
+                if packet.len() != sizes[i] { fail std.Malformed { at:i } }
+                std.sys.Fs.write_all(output,packet.view_of())?
+            }
+        }
     }
 }

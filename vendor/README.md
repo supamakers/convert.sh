@@ -21,6 +21,12 @@ The alpha.9 additions use the same pin and license.
 - `mp4write/src/hevc.blood` exposes the upstream HEVC prefix, packet and configuration validators. The local MP4 reader distinguishes avc1, hvc1 and hev1. The Matroska reader now has a descriptor-independent video index. The WebM writer can emit Matroska and preserve an Opus track.
 - The local VP9 and AV1 writers use selected probability tables, scans, prediction and transform logic adapted from `vp9dec/src` and `av1dec/src`. The arithmetic writers and coefficient encoding run in Blood. The mono Opus encoder in `opusdec/src/encode.blood` shares the upstream CELT allocation, energy and pulse models with the decoder. The local Opus package wraps its packets in Ogg.
 
+The alpha.10 changes use the same Bloodmpeg sources and MIT notice.
+
+- The VP9 and AV1 writers use additional decoder probability tables for previous-frame prediction. The CELT writer uses the decoder allocation routine to select dual stereo and emits the silence flag for zero input.
+- The Matroska video index includes HEVC and AAC packet locations, delay and final padding. The new MP4 movie planner reuses track timing, sample tables and layout code without accumulating packet payloads.
+- The MP4 reader validates quarter-turn matrices. Container copies translate those rotations to and from Matroska projection roll. The CLI rotates decoded YUV planes for display.
+
 The build also fetches the pinned AVC encoder and decoder, AAC, Layer II and Layer III decoders, VP8 encoder and decoder, VP9 and AV1 decoders, HEVC decoder and writer and shared helpers directly from that commit. The VP9, AV1 and HEVC implementations use the Blood task pool. No C adapters are built.
 
 The incremental FLAC signature verifier in `src/flac_checksum.blood` comes from `flac/md5.blood` in the locked Blood package. Only the namespace, header comment and visibility were adapted. See the [Blood license](../notices/Blood-MIT.txt).

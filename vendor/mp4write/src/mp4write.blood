@@ -339,7 +339,7 @@ priv fn video_track(width: u64, height: u64, config: [u8], packets: [Vec<u8>], t
 priv fn cut_track(width: u64, height: u64, config: [u8], packets: [Vec<u8>], times_ms: [u64], frame_ns: u64, lead_ms: u64) -> Track
     fails { Error }
 {
-    let t = timed_cut(width, height, config, packets.len(), times_ms, frame_ns, lead_ms)?
+    let t = timed_cut(width, height, config, packets.len(), times_ms, frame_ns, lead_ms, false)?
     let prefix = (config[4] & 3).to_u64() + 1
     for p in packets { add_frame(mut t, p, prefix)? }
     t
@@ -357,17 +357,17 @@ priv fn add_frame(mut t: Track, packet: [u8], prefix: u64) -> () fails { Error }
 priv fn timed_video(width: u64, height: u64, config: [u8], n: u64, times_ms: [u64], frame_ns: u64) -> Track
     fails { Error }
 {
-    timed_cut(width, height, config, n, times_ms, frame_ns, 0)?
+    timed_cut(width, height, config, n, times_ms, frame_ns, 0, false)?
 }
 
 /// `timed_video` for frames that show before `lead_ms`, which the edit list hides. The movie starts
 /// at the first frame that shows from then on.
-priv fn timed_cut(width: u64, height: u64, config: [u8], n: u64, times_ms: [u64], frame_ns: u64, lead_ms: u64) -> Track
+priv fn timed_cut(width: u64, height: u64, config: [u8], n: u64, times_ms: [u64], frame_ns: u64, lead_ms: u64, hevc: bool) -> Track
     fails { Error }
 {
     check(lead_ms <= MAX_32, "video is too long")?
     check(width > 0 && width <= 65535 && height > 0 && height <= 65535, "bad video size")?
-    check_video_config(config)?
+    if !hevc { check_video_config(config)? }
     check(n > 0, "no frames")?
     check(times_ms.len() == n, "need one time for each frame")?
     check(n <= MAX_32, "too many frames")?
@@ -428,7 +428,7 @@ priv fn timed_cut(width: u64, height: u64, config: [u8], n: u64, times_ms: [u64]
         all_keys: true,
         width,
         height,
-        entry: video_entry(width, height, config),
+        entry: if hevc { visual_entry("hev1", "hvcC", width, height, config, []) } else { video_entry(width, height, config) },
         chunks: plan_chunks(decode, wait, skip, scale),
     }
 }

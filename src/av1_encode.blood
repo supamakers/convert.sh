@@ -1,6 +1,6 @@
 namespace convertsh
 
-/// AV1 Main profile, one tile, lossless independent frames. Fixed CDFs.
+/// AV1 Main profile, one tile, lossless frames. Fixed CDFs.
 /// AV1 uses a 15-bit arithmetic coding window with reversed cumulative
 /// probabilities. Normalize after every symbol, retaining the partial byte.
 struct AvWriter { range: u64 = 32768,low: u64 = 0,bits: u64 = 0,bytes: Vec<u8> = [] }
@@ -149,7 +149,19 @@ fn av_obu(mut out: Vec<u8>,kind: u8,data: [u8],tile: [u8]) {
     for b in tile { out.push(b) }
 }
 
-fn av1_frame(pixels: [u8],w: u64,h: u64) -> Vec<u8> fails { std.Malformed } {
+/// All inter blocks reference LAST with the identity global motion model.
+/// Neighbours therefore agree on both the reference and the zero vector.
+fn AvWriter.inter_block(mut w: AvWriter,ctx: u64,skip: bool,neighbours: u64) {
+    w.symbol(CD_PART8,0,4,0)
+    w.flag(CD_SKIP[ctx*2].to_u64(),skip)
+    w.flag(CD_IS_INTER[0].to_u64(),true)
+    let at = if neighbours == 0 { 12u64 } else { 24 }
+    for k in [0u64,4,6] { w.flag(CD_SINGLE[at+k].to_u64(),false) }
+    w.flag(CD_NEWMV[[0u64,6,10][neighbours]].to_u64(),true)
+    w.flag(CD_ZEROMV[0].to_u64(),false)
+}
+
+fn av1_frame(pixels: [u8],prev: [u8],w: u64,h: u64) -> Vec<u8> fails { std.Malformed } {
     if w%8 != 0 || h%8 != 0 || w > 4096 || h > 2304 || pixels.len != w*h*3/2 { fail std.Malformed { at: 0 } }
     let out: Vec<u8> = [18,0]
     let seq = BitSink { data: [],bits: 0 }
@@ -161,15 +173,22 @@ fn av1_frame(pixels: [u8],w: u64,h: u64) -> Vec<u8> fails { std.Malformed } {
     seq.put(h-1,12)
     seq.put(0,22) // no optional tools, 8-bit 4:2:0
     seq.put(1,1)
-    av_obu(mut out,1,seq.data.view_of(),[])
+    if prev.len == 0 { av_obu(mut out,1,seq.data.view_of(),[]) }
     let header = BitSink { data: [],bits: 0 }
-    header.put(0x19,8) // shown key frame, fixed probabilities, uniform tiles
+    if prev.len == 0 { header.put(0x19,8) }
+    else {
+        header.put(0x1e,7) // shown resilient inter frame, static CDFs
+        header.put(1,8) // refresh LAST
+        for i in 0u64..7 { header.put(i,3) }
+        header.put(1,7) // fixed render size and motion, uniform tiles
+    }
     if w > 64 { header.put(0,1) }
     if h > 64 { header.put(0,1) }
     header.put(0,14) // Q=0, no deltas, matrices, segmentation or reduced transforms
-    let t = VpTile { writer: VpWriter {},av1: true,above: Vec.zeroed_u8(w*3/4),left: Vec.zeroed_u8(h*3/4),width:w,height:h }
+    if prev.len != 0 { header.put(0,8) } // single reference, identity transforms
+    let t = VpTile { skip_top: Vec.zeroed_u8(w/8),skip_left: Vec.zeroed_u8(h/8),writer: VpWriter {},av1: true,above: Vec.zeroed_u8(w*3/4),left: Vec.zeroed_u8(h*3/4),width:w,height:h }
     for row in 0..(h+63)/64 {
-        for col in 0..(w+63)/64 { t.square(pixels,col*64,row*64,3) }
+        for col in 0..(w+63)/64 { t.square(pixels,prev,col*64,row*64,3) }
     }
     // The midpoint grid has one terminating bit inside every normalized interval.
     let tail = t.av.low%32768
