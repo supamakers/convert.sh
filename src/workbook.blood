@@ -1,0 +1,198 @@
+namespace convertsh
+
+@derive(Copy)
+enum SheetError { Multiple, Uncached, Limit }
+
+fn decimal(value: str) -> u64 fails { std.Malformed } {
+    if value.is_empty() || value.len() > 10 { fail std.Malformed { at: 0 } }
+    let n = 0u64
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < '0' || c > '9' { fail std.Malformed { at: i } }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+/// Cell references are one based. Validate the row as well as the column.
+fn column(address: str, row: u64) -> u64 fails { std.Malformed } {
+    let pos = 0u64
+    let col = 0u64
+    while pos < address.len() {
+        let c = address.byte(pos)
+        if c < 'A' || c > 'Z' { break }
+        col = col * 26 + (c - 'A').to_u64() + 1
+        if col > 16384 { fail std.Malformed { at: pos } }
+        pos += 1
+    }
+    if col == 0 || decimal(address[pos..address.len()])? != row { fail std.Malformed { at: pos } }
+    col
+}
+
+fn shared_strings(book: zip.Archive) -> Vec<str> fails { xml.Error, zip.Error, std.Malformed, SheetError } {
+    let result: Vec<str> = []
+    if book.find("xl/sharedStrings.xml").is_none() { return move result }
+    let p = part(book,"xl/sharedStrings.xml","sst")?
+    let value = std.bytes.Bytes.new()
+    let capture = false
+    let phonetic = false
+    while p.read()? is .Some(t) {
+        let b = p.scan.buffer()
+        if t.kind is .StartTag {
+            if t.named(b,"rPh") { phonetic = true }
+            if t.named(b,"t") && !phonetic { capture = true }
+        } else if t.kind is .EndTag || t.kind is .EmptyTag {
+            if t.named(b,"rPh") { phonetic = false }
+            if t.named(b,"t") { capture = false }
+            if t.named(b,"si") {
+                if result.len() >= 500000 { fail SheetError.Limit }
+                result.push(value.to_str()?)
+                value.clear()
+            }
+        } else if capture { text_token(t,b,mut value) }
+    }
+    result
+}
+
+fn cell_value(mut p: Part, kind: str, shared: Vec<str>) -> str fails { xml.Error, std.Malformed, SheetError } {
+    let raw = std.bytes.Bytes.new()
+    let formula = false
+    let capture = false
+    let phonetic = false
+    while p.read()? is .Some(t) {
+        let b = p.scan.buffer()
+        if t.kind is .StartTag || t.kind is .EmptyTag {
+            if t.named(b,"f") { formula = true }
+            if t.named(b,"c") || t.named(b,"row") { fail std.Malformed { at: t.start } }
+            if t.kind is .StartTag {
+                if t.named(b,"rPh") { phonetic = true }
+                if t.named(b,"v") || (kind == "inlineStr" && !phonetic && t.named(b,"t")) { capture = true }
+            }
+        } else if t.kind is .EndTag {
+            if t.named(b,"t") || t.named(b,"v") { capture = false }
+            if t.named(b,"rPh") { phonetic = false }
+            if t.named(b,"c") { break }
+        } else if capture { text_token(t,b,mut raw) }
+    }
+    let v = raw.to_str()?
+    if formula && v.is_empty() { fail SheetError.Uncached }
+    if kind == "s" {
+        let idx = decimal(v.trim())?
+        if idx >= shared.len() { fail std.Malformed { at: idx } }
+        return shared[idx].clone()
+    }
+    if kind == "b" {
+        if v == "1" || v == "true" { return "TRUE" }
+        if v == "0" || v == "false" { return "FALSE" }
+        fail std.Malformed { at: 0 }
+    }
+    if !has(["","n","inlineStr","str","e","d"],kind) { fail std.Malformed { at: 0 } }
+    v
+}
+
+struct Grid { rows: Vec<Vec<str>>, width: u64 }
+
+fn sheet_grid(mut p: Part, shared: Vec<str>) -> Grid fails { xml.Error, std.Malformed, SheetError } {
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let line = 0u64
+    let width = 0u64
+    let bytes = 0u64
+    let active = false
+    let in_data = false
+    let seen_data = false
+    while p.read()? is .Some(t) {
+        let b = p.scan.buffer()
+        if t.named(b,"sheetData") {
+            if !(t.kind is .EndTag) {
+                if seen_data { fail std.Malformed { at: t.start } }
+                seen_data = true
+            }
+            in_data = t.kind is .StartTag
+        }
+        if !in_data { continue }
+        if t.kind is .EndTag {
+            if t.named(b,"row") {
+                if !active { fail std.Malformed { at: t.start } }
+                rows.push(move row)
+                row = []
+                active = false
+            }
+            continue
+        }
+        if !(t.kind is .StartTag || t.kind is .EmptyTag) { continue }
+        let reference = attr(t,b,"r")
+        if t.named(b,"row") {
+            if active { fail std.Malformed { at: t.start } }
+            line = if reference.is_empty() { rows.len()+1 } else { decimal(reference)? }
+            if line <= rows.len() { fail std.Malformed { at: t.start } }
+            if line > 100000 || width * line > 500000 { fail SheetError.Limit }
+            while rows.len()+1 < line { rows.push([]) }
+            if t.kind is .EmptyTag { rows.push([]) } else { active = true }
+        } else if t.named(b,"c") {
+            if !active { fail std.Malformed { at: t.start } }
+            let col = if reference.is_empty() { row.len()+1 } else { column(reference,line)? }
+            if col <= row.len() { fail std.Malformed { at: t.start } }
+            if col > 16384 || col * line > 500000 { fail SheetError.Limit }
+            if col > width { width = col }
+            while row.len()+1 < col { row.push("") }
+            let kind = attr(t,b,"t")
+            let value = if t.kind is .EmptyTag { "" } else { cell_value(mut p,kind,shared)? }
+            bytes += value.len()
+            if bytes > 16777216 { fail SheetError.Limit }
+            row.push(move value)
+        }
+    }
+    if !seen_data { fail std.Malformed { at: 0 } }
+    Grid { rows: move rows, width }
+}
+
+fn grid_output(grid: Grid, dst: str, mut out: std.bytes.Bytes) fails { SheetError } {
+    let opts = dialect(dst)
+    for i in 0..grid.rows.len() {
+        let row = grid.rows[i]
+        if dst == "json" {
+            if i > 0 { out.push_str(",") }
+            out.push_str("[")
+        }
+        for j in 0..grid.width {
+            let value = if j < row.len() { row[j].clone() } else { "" }
+            if j > 0 { out.push_byte(opts.delimiter) }
+            if dst == "json" { out.push_str(std.json.encode(value)) }
+            else if grid.width == 1 && value.is_empty() { out.push_str("\"\"") }
+            else { csv.write_field(mut out,value,opts) }
+            if out.len() > 67108864 { fail SheetError.Limit }
+        }
+        if dst == "json" { out.push_str("]") } else { out.push_str("\n") }
+    }
+}
+
+fn read_xlsx(data: [u8], dst: str) -> Vec<u8> fails { zip.Error, xml.Error, csv.Error, std.Malformed, SheetError } {
+    let book = zip.Archive.from_bytes_with(data,office_limits())?
+    let sheets = members(book,false)?
+    if dst != "json" && sheets.len() > 1 { fail SheetError.Multiple }
+    let shared = shared_strings(book)?
+    let out = std.bytes.Bytes.new()
+    if dst == "json" { out.push_str("{\"sheets\":[") }
+    for i in 0..sheets.len() {
+        let p = part(book,sheets[i].path,"worksheet")?
+        let grid = sheet_grid(mut p,shared)?
+        if dst == "json" {
+            if i > 0 { out.push_str(",") }
+            out.push_str("{\"name\":")
+            out.push_str(std.json.encode(sheets[i].name))
+            out.push_str(",\"rows\":[")
+        } else if grid.width == 0 { fail std.Malformed { at: 0 } }
+        grid_output(grid,dst,mut out)?
+        if dst == "json" { out.push_str("]}") }
+    }
+    if dst == "json" { out.push_str("]}\n") }
+    if dst == "jsonl" { return table(out.view_of(),"csv","jsonl")? }
+    out.into_vec()
+}
+
+test "spreadsheet cell addresses" {
+    assert column("AA98",98)? == 27
+    assert column("XFD1048576",1048576)? == 16384
+    assert (column("B4",3) ?? 0) == 0
+}

@@ -1,0 +1,36 @@
+namespace convertsh
+
+/// Decode a single bounded byte stream. No archive members or filesystem paths.
+fn unpack(file: std.bytes.Bytes, src: str) -> Vec<u8>
+    fails { std.Malformed, std.compress.gzip.Error, std.compress.deflate.Error, std.compress.zstd.Error } {
+    let data = file.view_of()
+    match src {
+        "base64" => std.enc.base64_decode_vec(file.to_str()?.trim(), .Standard)?,
+        "hex" => std.enc.hex_decode_vec(file.to_str()?.trim())?,
+        "gz" => std.compress.gzip.decompress(data, 67108864)?,
+        "zst" => std.compress.zstd.decompress(data, 67108864)?,
+        "zlib" => std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: 67108864 })?,
+        "deflate" => std.compress.deflate.inflate_raw(data, 67108864)?,
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+fn pack(data: [u8], dst: str) -> Vec<u8> fails { std.Malformed } {
+    match dst {
+        "base64" => std.bytes.of_str(std.enc.base64_str(data, .Standard)),
+        "hex" => std.bytes.of_str(std.enc.hex_str(data)),
+        "gz" => std.compress.gzip.compress(data),
+        "zst" => std.compress.zstd.compress(data),
+        "zlib" => std.compress.deflate.deflate_zlib(data),
+        "deflate" => std.compress.deflate.deflate(data),
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+fn recode(file: std.bytes.Bytes, src: str, dst: str) -> Vec<u8>
+    fails { std.Malformed, std.compress.gzip.Error, std.compress.deflate.Error, std.compress.zstd.Error } {
+    if src == "bin" { return pack(file.view_of(), dst)? }
+    let decoded = unpack(file, src)?
+    if dst == "bin" { return move decoded }
+    pack(decoded.view_of(), dst)?
+}

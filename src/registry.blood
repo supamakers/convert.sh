@@ -1,0 +1,120 @@
+namespace convertsh
+
+pub const VERSION: str = "0.1.0-alpha.2"
+
+fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm"] }
+fn binary() -> Vec<str> { ["bin","base64","hex","gz","zlib","deflate","zst"] }
+
+fn formats() -> Vec<str> {
+    let all = images()
+    for name in binary() { all.push(name.clone()) }
+    for name in ["wav","flac","pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","pgm","pbm","ff","docx","pptx","xlsx"] {
+        all.push(name.clone())
+    }
+    all
+}
+
+fn canonical(name: str) -> str {
+    match std.text.ascii_lower_str(name) {
+        "jpg" => "jpeg",
+        "b64" => "base64",
+        "markdown" => "md",
+        "htm" => "html",
+        "ndjson" => "jsonl",
+        "gzip" => "gz",
+        "zstd" => "zst",
+        "webvtt" => "vtt",
+        "farbfeld" => "ff",
+        other => other,
+    }
+}
+
+fn extension(path: str) -> str {
+    canonical(std.path.extension(path) ?? "")
+}
+
+fn has(names: Vec<str>, name: str) -> bool {
+    for item in names { if item == name { return true } }
+    false
+}
+
+fn engine_for(src: str, dst: str) -> str {
+    if src == dst { return "" }
+    if has(images(),src) && (has(images(),dst) || dst == "pgm" || dst == "pbm" || dst == "ff") { return "blood.image" }
+    if src == "wav" && dst == "flac" { return "blood.flac" }
+    if src == "flac" && dst == "wav" { return "blood.wav" }
+    if (src == "docx" || src == "pptx") && (dst == "txt" || dst == "md") { return "blood.office" }
+    if src == "txt" && dst == "docx" { return "blood.docx" }
+    if (src == "csv" || src == "tsv") && dst == "xlsx" { return "blood.xlsx" }
+    if src == "xlsx" && has(["csv","tsv","json","jsonl"],dst) { return "blood.workbook" }
+    if src == "pdf" && has(["txt","md","json","jsonl"],dst) { return "blood.pdf" }
+    if src == "md" && dst == "html" { return "blood.markdown" }
+    if src == "toml" && dst == "json" { return "blood.toml" }
+    if (src == "jsonl" && dst == "json") || (src == "json" && dst == "jsonl") { return "blood.json" }
+    if (src == "csv" || src == "tsv") && (dst == "csv" || dst == "tsv" || dst == "json" || dst == "jsonl") { return "blood.table" }
+    if (src == "srt" && dst == "vtt") || (src == "vtt" && dst == "srt") { return "blood.captions" }
+    if has(binary(),src) && has(binary(),dst) { return "blood.bytes" }
+    ""
+}
+
+fn explain(engine: str, dst: str) -> str {
+    if engine == "blood.image" {
+        let common = "First frame, 8-bit channels. Orientation, profiles and metadata omitted."
+        let extra = match dst {
+            "jpeg" => " Lossy quality 90. Requires opaque pixels.",
+            "gif" => " Requires up to 256 exact colors and binary alpha.",
+            "ppm" => " Requires opaque pixels.",
+            "pgm" => " Grayscale. Requires opaque pixels.",
+            "pbm" => " Black and white threshold. Requires opaque pixels.",
+            _ => "",
+        }
+        return "${common}${extra}"
+    }
+    match engine {
+        "blood.flac" => "Simple PCM16 WAV only, mono or stereo. Metadata discarded.",
+        "blood.wav" => "PCM16 FLAC only, mono or stereo. Metadata discarded.",
+        "blood.office" => "Body paragraphs in document or slide order. Layout, images, notes and formatting omitted. No OCR.",
+        "blood.docx" => "Plain UTF-8 text to Word. One paragraph per line.",
+        "blood.xlsx" => "One worksheet with literal text cells. All rows must have equal width.",
+        "blood.workbook" => if dst == "json" { "All worksheets including hidden sheets as named arrays of string rows. Raw values and cached formulas only. Dates may be serial numbers." } else { "One worksheet only. Raw values and cached formulas. Dates may be serial numbers. JSONL requires unique nonempty headers. CSV and TSV preserve formula-like text." },
+        "blood.pdf" => "Raw text in page order. JSON and JSONL include page numbers. No OCR or full font mapping. Review extracted text.",
+        "blood.markdown" => "HTML fragment with raw HTML escaped.",
+        "blood.json" => "JSON must be an array. Blank JSONL lines are skipped.",
+        "blood.table" => if dst == "json" || dst == "jsonl" { "First row supplies unique nonempty keys. All values are strings." } else { "Quoted fields with LF record endings." },
+        "blood.toml" => "Date/time values and nonfinite floats become strings. Comments discarded.",
+        "blood.captions" => "Simple text cues with full timestamps only. Cues are renumbered.",
+        "blood.bytes" => "One byte stream. The bin suffix denotes raw bytes.",
+        _ => "",
+    }
+}
+
+@derive(std.Json)
+struct Capabilities { version: str, native: bool, routes: Vec<Family>, pairs: u64 }
+@derive(std.Json)
+struct Family { source: str, targets: Vec<str> }
+
+fn catalog(filter: str) -> Capabilities {
+    let rows: Vec<Family> = Vec.new()
+    let count = 0u64
+    let names = formats()
+    for source in names {
+        if !filter.is_empty() && filter != source { continue }
+        let targets: Vec<str> = Vec.new()
+        for target in names {
+            if !engine_for(source, target).is_empty() {
+                targets.push(target.clone())
+                count = count + 1
+            }
+        }
+        rows.push(Family { source: source.clone(), targets: move targets })
+    }
+    Capabilities { version: VERSION, native: true, routes: move rows, pairs: count }
+}
+
+test "aliases are canonical and unsupported pairs are absent" {
+    assert extension("/tmp/MY PHOTO.JPG") == "jpeg"
+    assert engine_for("flac","wav") == "blood.wav"
+    assert engine_for("wav","mp3").is_empty()
+    assert engine_for("png","png").is_empty()
+    assert catalog("wav").pairs == 1
+}

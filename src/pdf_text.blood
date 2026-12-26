@@ -1,0 +1,47 @@
+namespace convertsh
+
+@derive(std.Json)
+struct PageText { page: u64, text: str }
+
+/// The upstream reader emits one form feed per page, including empty pages.
+/// Check every boundary against the page tree before assigning citations.
+fn extract_pdf(data: [u8], dst: str) -> Vec<u8> fails { pdf.Error, std.Malformed } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages(data, mut doc)?
+    let text = std.bytes.Bytes.new()
+    if dst == "txt" {
+        pdf.extract_all_text(data,mut doc,pages.view_of(),mut text)?
+        let raw_text = text.view_of()
+        for i in 0..raw_text.len {
+            if raw_text[i] > 32 { return text.into_vec() }
+        }
+        return []
+    }
+    pdf.extract_all_text_with_limits(data, mut doc, pages.view_of(), mut text, 67108864, 16777216)?
+    let out = std.bytes.Bytes.new()
+    let count = 0u64
+    let usable = false
+    let start = 0u64
+    let raw = text.view_of()
+    if dst == "json" { out.push_str("[") }
+    for i in 0..raw.len {
+        if raw[i] != 12 { continue }
+        let value = std.text.from_utf8_slice(raw[start..i])?
+        start = i+1
+        count += 1
+        if !value.trim().is_empty() { usable = true }
+        if dst == "md" {
+            out.push_str("## Page $count\n\n")
+            paragraph(mut out,value.trim(),true,0)
+        } else if dst == "json" || dst == "jsonl" {
+            if dst == "json" && count > 1 { out.push_byte(',') }
+            out.push_str(std.json.encode(PageText { page: count, text: value.clone() }))
+            if dst == "jsonl" { out.push_byte('\n') }
+        }
+        if out.len() > 67108864 { fail std.Malformed { at: i } }
+    }
+    if count != pages.len() || start != raw.len { fail std.Malformed { at: start } }
+    if !usable { return [] }
+    if dst == "json" { out.push_str("]\n") }
+    out.into_vec()
+}

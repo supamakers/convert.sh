@@ -1,0 +1,108 @@
+namespace convertsh
+
+const REL_NS: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+const OFFICE_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const SHEET_NS: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+fn package_xml(mut book: zip.Archive, path: str, body: str) fails { zip.Error } {
+    book.put(path,body,.Deflated)?
+}
+
+fn office_package(word: bool) -> zip.Archive fails { zip.Error } {
+    let book = zip.Archive.new()
+    let main = if word { "word/document.xml" } else { "xl/workbook.xml" }
+    let mime = if word { "wordprocessingml.document" } else { "spreadsheetml.sheet" }
+    let sheet = if word { "" } else { "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>" }
+    package_xml(mut book,"[Content_Types].xml","<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/$main\" ContentType=\"application/vnd.openxmlformats-officedocument.$mime.main+xml\"/>$sheet</Types>")?
+    package_xml(mut book,"_rels/.rels","<Relationships xmlns=\"$REL_NS\"><Relationship Id=\"rId1\" Type=\"$OFFICE_REL/officeDocument\" Target=\"$main\"/></Relationships>")?
+    book
+}
+
+/// Check input before calling escape_text, which would otherwise skip invalid controls.
+fn literal(mut out: std.bytes.Bytes, text: str, cell: bool) fails { std.Malformed, SheetError } {
+    let units = 0u64
+    for c in text.chars() {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 65534 || c == 65535 {
+            fail std.Malformed { at: units }
+        }
+        units += if c > 65535 { 2u64 } else { 1u64 }
+    }
+    if cell && units > 32767 { fail SheetError.Limit }
+    xml.escape_text(mut out,text)
+}
+
+fn write_docx(file: std.bytes.Bytes) -> Vec<u8> fails { zip.Error, std.Malformed, SheetError } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>")
+    let text = file.to_str()?.replace("\r\n","\n").replace("\r","\n")
+    let start = 0u64
+    for i in 0..=text.len() {
+        if i < text.len() && text.byte(i) != '\n' && text.byte(i) != '\t' { continue }
+        if i == text.len() && i > 0 && text.byte(i-1) == '\n' { break }
+        if start == 0 || text.byte(start-1) == '\n' { body.push_str("<w:p><w:r>") }
+        body.push_str("<w:t xml:space=\"preserve\">")
+        literal(mut body,text[start..i],false)?
+        body.push_str("</w:t>")
+        if i < text.len() && text.byte(i) == '\t' { body.push_str("<w:tab/>") }
+        else { body.push_str("</w:r></w:p>") }
+        if body.len() > 16777000 { fail SheetError.Limit }
+        start = i+1
+    }
+    body.push_str("</w:body></w:document>")
+    let book = office_package(true)?
+    book.put("word/document.xml",body.view_of(),.Deflated)?
+    book.to_bytes()
+}
+
+fn col_name(index: u64) -> str {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let n = index
+    let label = ""
+    while n > 0 {
+        let pos = (n-1)%26
+        label = "${letters[pos..pos+1]}$label"
+        n = (n-1)/26
+    }
+    label
+}
+
+/// A single named sheet with literal inline strings. Never infer formulas or numbers.
+fn write_xlsx(data: [u8], src: str) -> Vec<u8> fails { zip.Error, csv.Error, std.Malformed, SheetError } {
+    let opts = dialect(src)
+    let cursor = csv.Cursor.new(csv.bom_len(data),1)
+    let record = csv.OwnedRecord.new()
+    let sheet = std.bytes.Bytes.new()
+    sheet.push_str("<worksheet xmlns=\"$SHEET_NS\"><sheetData>")
+    let number = 0u64
+    let width = 0u64
+    while cursor.next_record(data,opts,mut record)? is .Some(row) {
+        number += 1
+        if number == 1 { width = row.fields }
+        if row.fields != width { fail std.Malformed { at: row.line } }
+        if number > 100000 || width > 16384 || number * width > 500000 { fail SheetError.Limit }
+        sheet.push_str("<row r=\"$number\">")
+        for i in 0..width {
+            let label = col_name(i+1)
+            sheet.push_str("<c r=\"$label$number\" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+            let text = std.text.from_utf8_slice(record.field(i))?
+            literal(mut sheet,text,true)?
+            sheet.push_str("</t></is></c>")
+            if sheet.len() > 16777000 { fail SheetError.Limit }
+        }
+        sheet.push_str("</row>")
+    }
+    if number == 0 || width == 0 { fail std.Malformed { at: 0 } }
+    sheet.push_str("</sheetData></worksheet>")
+    let book = office_package(false)?
+    package_xml(mut book,"xl/workbook.xml","<workbook xmlns=\"$SHEET_NS\" xmlns:r=\"$OFFICE_REL\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")?
+    package_xml(mut book,"xl/_rels/workbook.xml.rels","<Relationships xmlns=\"$REL_NS\"><Relationship Id=\"rId1\" Type=\"$OFFICE_REL/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>")?
+    book.put("xl/worksheets/sheet1.xml",sheet.view_of(),.Deflated)?
+    book.to_bytes()
+}
+
+test "Excel column labels round trip" {
+    for n in [1u64,26u64,27u64,702u64,703u64,16384u64] {
+        let label = col_name(n)
+        assert column("${label}9",9)? == n
+    }
+}

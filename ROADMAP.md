@@ -1,0 +1,16 @@
+# convert.sh roadmap
+
+The project prioritizes trusted local files, a consistent JSON interface and native Blood code. Each conversion must be usable by a shell-capable agent without a server. No external media engine is bundled.
+
+## Milestones
+
+1. **Native core · alpha.1** — 30 canonical labels, 120 tested directions. Expand samples beyond synthetic fixtures, including damaged files, wide tables, gradients and mixed scripts. Verify Linux x86-64 and ARM64 builds before distributing them.
+2. **Agent document workflows · alpha.2** — 33 canonical labels, 134 tested directions. Native Word, Excel and PowerPoint support and page-based PDF exports landed. Next, add explicit sheet selection, more real-world document fixtures, better font mapping and reading order checks. Cross-platform testing remains open.
+3. **Audio and video** — evaluate Blood codecs and containers separately. Require independent checks for frame count, time base, sample layout, duration and A/V synchronization. Keep any optional C or OS codec bridges outside the native-only executable.
+4. **Rendering and specialist formats** — add vector graphics, Office layout, additional image encodings, ebooks and 3D formats as validated readers and writers become available.
+
+## How to count support
+
+Use the source and destination label, preserve meaningful codec presets and normalize aliases. A new CLI command or alias is not a new format. Test each direction with representative inputs. Count declared pairs, passing samples, partial fidelity and unsupported cases separately. A successful example is not full format coverage.
+
+For each addition, update the registry and conversion implementation together. Add a positive file, a negative case and a check using a different reader where available. Document dropped properties and failure conditions. Keep test-only dependencies outside the executable. Review upstream licensing before adopting new packages.

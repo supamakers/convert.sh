@@ -1,0 +1,7 @@
+/dist/
+/.blood/
+/build/
+/skills/convert-sh/bin/
+__pycache__/
+.DS_Store
+.env

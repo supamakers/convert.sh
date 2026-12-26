@@ -1,0 +1,73 @@
+namespace convertsh
+
+/// Only simple PCM16 WAV, 1 or 2 channels. Skip RIFF metadata chunks and padding.
+fn wav_to_flac(file: std.bytes.Bytes) -> Vec<u8> fails { flac.Error } {
+    let b = file.view_of()
+    if b.len() < 12 || std.bytes.load_u32_le(b, 0) != 0x46464952 ||
+        std.bytes.load_u32_le(b, 8) != 0x45564157 ||
+        std.bytes.load_u32_le(b, 4).to_u64() + 8 != b.len() { fail .InvalidInput }
+    let at = 12u64
+    let channels = 0u16
+    let hz = 0u32
+    let start = 0u64
+    let size = 0u64
+    while at + 8 <= b.len() {
+        let tag = std.bytes.load_u32_le(b, at)
+        let n = std.bytes.load_u32_le(b, at+4).to_u64()
+        at = at + 8
+        if n > b.len() - at { fail .InvalidInput }
+        if tag == 0x20746d66 {
+            if channels != 0 || n < 16 || std.bytes.load_u16_le(b, at) != 1 ||
+                std.bytes.load_u16_le(b, at+14) != 16 { fail .InvalidInput }
+            channels = std.bytes.load_u16_le(b, at+2)
+            hz = std.bytes.load_u32_le(b, at+4)
+            if channels < 1 || channels > 2 || hz == 0 || hz > 384000 ||
+                std.bytes.load_u16_le(b, at+12) != channels*2 ||
+                std.bytes.load_u32_le(b, at+8) != hz*channels.to_u32()*2 { fail .InvalidInput }
+        } else if tag == 0x61746164 {
+            if start != 0 || n == 0 { fail .InvalidInput }
+            start = at
+            size = n
+        }
+        at = at + n + n % 2
+    }
+    if at != b.len() || channels == 0 || size == 0 { fail .InvalidInput }
+    let fmt = flac.Format { sample_rate: hz, channels: channels.to_u8(), bits_per_sample: 16 }
+    flac.encode(fmt, file.view_range(start, start+size))?
+}
+
+fn wav(pcm: [u8], hz: u32, ch: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(36 + pcm.len().to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(ch)
+    b.push_u32_le(hz)
+    b.push_u32_le(hz * ch.to_u32() * 2)
+    b.push_u16_le(ch * 2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(pcm.len().to_u32())
+    b.push_bytes(pcm)
+    b.into_vec()
+}
+
+fn flac_to_wav(data: [u8]) -> Vec<u8> fails { flac.Error } {
+    let decoded = flac.decode(data, 67108864)?
+    let f = decoded.format
+    if f.channels > 2 || f.bits_per_sample != 16 || f.sample_rate > 384000 ||
+        decoded.pcm_le.len() == 0 { fail .InvalidInput }
+    wav(decoded.pcm_le.view_of(), f.sample_rate, f.channels.to_u16())
+}
+
+test "audio preserves signed PCM frames" {
+    let samples: Vec<u8> = [0u8,128,255,127,7,0,0,0]
+    let input = wav(samples.view_of(), 44100, 2)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(input.view_of())
+    let encoded = wav_to_flac(buf)?
+    let back = flac_to_wav(encoded.view_of())?
+    assert back == input
+}

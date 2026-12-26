@@ -1,0 +1,4 @@
+interface:
+  display_name: "convert.sh"
+  short_description: "Convert local files with the native Blood CLI"
+  default_prompt: "Use $convert-sh to convert my files locally and check the results."

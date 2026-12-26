@@ -1,0 +1,185 @@
+namespace convertsh
+
+/// Office parts are read directly from the archive. Never resolve a URL or filesystem path.
+fn office_limits() -> zip.Options {
+    zip.Options { max_entries: 4096, max_archive_bytes: 8388608, max_entry_bytes: 16777216,
+        max_inflated_bytes: 67108864, max_inflate_bytes: 16777216 }
+}
+
+struct Part {
+    scan: xml.Scanner, stack: Vec<str>, root: str, started: bool,
+}
+
+fn part(book: zip.Archive, path: str, root: str) -> Part fails { zip.Error, xml.Error } {
+    let data = book.bytes(path, office_limits())?
+    let scan = xml.Scanner.new()
+    let b = data.view_of()
+    let skip = if b.len >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191 { 3u64 } else { 0u64 }
+    scan.try_push(b[skip..b.len])?
+    scan.finish()
+    Part { scan: move scan, stack: [], root: root.clone(), started: false }
+}
+
+/// The XML tokenizer checks individual tokens. Also require balanced qualified tags and one root.
+fn Part.read(mut p: Part) -> Option<xml.Token> fails { xml.Error, std.Malformed } {
+    loop {
+        match p.scan.next()? {
+            .Token { token } => {
+                let b = p.scan.buffer()
+                if token.kind is .Declaration { fail std.Malformed { at: token.start } }
+                if token.kind is .Pi || token.kind is .Comment { continue }
+                if token.kind is .EndTag {
+                    let key = p.stack.pop() ?? ""
+                    if !std.bytes.eq(token.qualified(b), key) { fail std.Malformed { at: token.start } }
+                } else if token.kind is .StartTag || token.kind is .EmptyTag {
+                    if p.stack.is_empty() {
+                        if p.started || !token.named(b, p.root) { fail std.Malformed { at: token.start } }
+                        p.started = true
+                    }
+                    if token.kind is .StartTag {
+                        if p.stack.len() >= 128 { fail std.Malformed { at: token.start } }
+                        p.stack.push(std.text.from_utf8_slice(token.qualified(b))?)
+                    }
+                } else if p.stack.is_empty() {
+                    if !std.text.from_utf8_slice(token.content(b))?.trim().is_empty() { fail std.Malformed { at: token.start } }
+                    continue
+                }
+                return .Some(token)
+            },
+            .NeedMore | .Eof => {
+                if !p.started || !p.stack.is_empty() { fail std.Malformed { at: 0 } }
+                return .None
+            },
+        }
+    }
+}
+
+fn attr(t: xml.Token, b: [u8], key: str) -> str {
+    if t.attr(b,key) is .Some(a) { return a.value(b) }
+    ""
+}
+
+fn text_token(t: xml.Token, b: [u8], mut out: std.bytes.Bytes) {
+    if t.kind is .Text { xml.decode_into(t.content(b),mut out) }
+    if t.kind is .Cdata { out.push_bytes(t.content(b)) }
+}
+
+struct Member { name: str, path: str }
+
+/// Read relationships first, then walk the manifest in presentation/workbook order.
+fn members(book: zip.Archive, slides: bool) -> Vec<Member> fails { zip.Error, xml.Error, std.Malformed } {
+    let dir = if slides { "ppt" } else { "xl" }
+    let root = if slides { "presentation" } else { "workbook" }
+    let kind = if slides { "slide" } else { "worksheet" }
+    let tag = if slides { "sldId" } else { "sheet" }
+    let links: Map<str,str> = Map.new()
+    let rel = part(book,"$dir/_rels/$root.xml.rels","Relationships")?
+    while rel.read()? is .Some(t) {
+        let b = rel.scan.buffer()
+        if !(t.kind is .StartTag || t.kind is .EmptyTag) || !t.named(b,"Relationship") { continue }
+        if !attr(t,b,"Type").ends_with("/$kind") { continue }
+        let id = attr(t,b,"Id")
+        let target = attr(t,b,"Target")
+        let mode = attr(t,b,"TargetMode")
+        if id.is_empty() || links.contains(id) || (!mode.is_empty() && mode != "Internal") ||
+            target.contains("..") || target.contains(":") || target.contains("\\") { fail std.Malformed { at: t.start } }
+        let path = if target.starts_with("/") { target[1..target.len()].clone() } else { "$dir/$target" }
+        if !path.starts_with("$dir/") || !path.ends_with(".xml") { fail std.Malformed { at: t.start } }
+        links.insert(id.clone(), path.clone())
+    }
+    let manifest = part(book,"$dir/$root.xml",root)?
+    let result: Vec<Member> = []
+    let seen: Set<str> = Set.new()
+    while manifest.read()? is .Some(t) {
+        let b = manifest.scan.buffer()
+        if !(t.kind is .StartTag || t.kind is .EmptyTag) || !t.named(b,tag) { continue }
+        let attrs = t.attrs(b)
+        let id = ""
+        while attrs.next(b) is .Some(a) {
+            if a.named(b,"id") && a.prefix(b).len > 0 { id = a.value(b) }
+        }
+        let .Some(path) = links.lookup(id) else { fail std.Malformed { at: t.start } }
+        let name = attr(t,b,"name")
+        if (!slides && name.is_empty()) || !seen.insert(path.clone()) { fail std.Malformed { at: t.start } }
+        result.push(Member { name: name.clone(), path: path.clone() })
+    }
+    if result.is_empty() { fail std.Malformed { at: 0 } }
+    result
+}
+
+/// Escape source punctuation so a document cannot inject Markdown links, HTML or headings.
+fn paragraph(mut out: std.bytes.Bytes, value: str, markdown: bool, level: u64) {
+    if value.trim().is_empty() { return }
+    if markdown {
+        for i in 0..level { out.push_byte('#') }
+        if level > 0 { out.push_byte(' ') }
+        for i in 0..value.len() {
+            let c = value.byte(i)
+            if (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) {
+                out.push_byte('\\')
+            }
+            if c == '\n' { out.push_str("  ") }
+            out.push_byte(c)
+        }
+        out.push_str("\n\n")
+    } else {
+        out.push_str(value)
+        out.push_str("\n")
+    }
+}
+
+fn body_text(mut p: Part, markdown: bool, mut out: std.bytes.Bytes) -> u64 fails { xml.Error, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    let inside = false
+    let count = 0u64
+    let heading = 0u64
+    let deleted = 0u64
+    while p.read()? is .Some(t) {
+        let b = p.scan.buffer()
+        if t.kind is .EndTag {
+            if t.named(b,"del") && deleted > 0 { deleted -= 1 }
+            if t.named(b,"t") { inside = false }
+            if t.named(b,"p") {
+                let value = line.to_str()?
+                if !value.trim().is_empty() { count += 1 }
+                paragraph(mut out,value,markdown,heading)
+                line.clear()
+                heading = 0
+            }
+        } else if t.kind is .StartTag || t.kind is .EmptyTag {
+            if t.named(b,"del") && t.kind is .StartTag { deleted += 1 }
+            if deleted > 0 { continue }
+            if t.named(b,"t") && t.kind is .StartTag { inside = true }
+            if t.named(b,"tab") { line.push_byte('\t') }
+            if t.named(b,"br") || t.named(b,"cr") { line.push_byte('\n') }
+            if t.named(b,"pStyle") {
+                let style = attr(t,b,"val")
+                for n in 1u64..7u64 { if style == "Heading$n" { heading = n } }
+                if style == "Title" { heading = 1 }
+            }
+        } else if inside { text_token(t,b,mut line) }
+        if out.len() > 67108864 { fail std.Malformed { at: t.start } }
+    }
+    count
+}
+
+fn office_document(data: [u8], src: str, dst: str) -> Vec<u8> fails { zip.Error, xml.Error, std.Malformed } {
+    let book = zip.Archive.from_bytes_with(data,office_limits())?
+    let out = std.bytes.Bytes.new()
+    let markdown = dst == "md"
+    let count = 0u64
+    if src == "pptx" {
+        let slides = members(book,true)?
+        for i in 0..slides.len() {
+            let p = part(book,slides[i].path,"sld")?
+            if markdown { out.push_str("## Slide ${i+1}\n\n") } else { out.push_str("Slide ${i+1}\n") }
+            count += body_text(mut p,markdown,mut out)?
+            if !markdown { out.push_str("\n") }
+        }
+    } else {
+        let p = part(book,"word/document.xml","document")?
+        count = body_text(mut p,markdown,mut out)?
+    }
+    if count == 0 { return [] }
+    out.into_vec()
+}

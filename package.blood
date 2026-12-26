@@ -1,0 +1,16 @@
+Package {
+    name: "convertsh"
+    version: "0.1.0-alpha.2"
+    toolchain: "0.0.23"
+    entry: "convertsh.main"
+    deps: [
+        Dep { name: "toml", source: .Blood, caps: [] }
+        Dep { name: "csv", source: .Blood, caps: [] }
+        Dep { name: "md", source: .Blood, caps: [] }
+        Dep { name: "flac", source: .Blood, caps: [] }
+        Dep { name: "image", source: .Blood, caps: [] }
+        Dep { name: "pdf", source: .Blood, caps: [] }
+        Dep { name: "zip", source: .Blood, caps: [] }
+        Dep { name: "xml", source: .Blood, caps: [] }
+    ]
+}

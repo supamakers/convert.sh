@@ -1,0 +1,86 @@
+namespace convertsh
+
+/// JSONL to JSON preserves the spelling of numbers by retaining each validated line.
+fn records(file: std.bytes.Bytes, dst: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    if dst == "json" {
+        let text = file.to_str()?
+        out.push_str("[")
+        for raw in text.lines() {
+            let line = raw.trim()
+            if line.is_empty() { continue }
+            let _ = std.json.Doc.parse_with(line, std.json.ParseOptions { surrogates: .Reject })?
+            if out.len() > 1 { out.push_str(",") }
+            out.push_str(line)
+        }
+        out.push_str("]\n")
+    } else {
+        let doc = std.json.Doc.parse_bytes_with(file.view_of(), std.json.ParseOptions { surrogates: .Reject })?
+        let root = doc.root()
+        if !root.is_array() { fail std.Malformed { at: 0 } }
+        let it = root.elems()
+        while it.next(root) is .Some(value) {
+            value.encode_into(mut out)
+            out.push_str("\n")
+        }
+    }
+    out.into_vec()
+}
+
+fn dialect(ext: str) -> csv.Options {
+    csv.Options { delimiter: if ext == "tsv" { '\t' } else { ',' }, strict_quotes: true }
+}
+
+/// Keep text fields as strings. Reject duplicate column names and ragged tables.
+fn table(data: [u8], src: str, dst: str) -> Vec<u8> fails { csv.Error, std.Malformed } {
+    let input = dialect(src)
+    let output = dialect(dst)
+    let cursor = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    let out = std.bytes.Bytes.new()
+    let keys: Vec<str> = Vec.new()
+    let objects = dst == "json" || dst == "jsonl"
+    if dst == "json" { out.push_str("[") }
+    while cursor.next_record(data, input, mut rec)? is .Some(row) {
+        if !objects {
+            csv.write_record(mut out, rec, output)
+        } else if keys.is_empty() {
+            let seen: Set<str> = Set.new()
+            for i in 0..row.fields {
+                let name = std.text.from_utf8_slice(rec.field(i))?
+                if name.trim().is_empty() || !seen.insert(name.clone()) { fail std.Malformed { at: i } }
+                keys.push(std.json.encode(name))
+            }
+        } else {
+            if row.fields != keys.len() { fail std.Malformed { at: row.line } }
+            if dst == "json" && out.len() > 1 { out.push_str(",") }
+            out.push_str("{")
+            for i in 0..row.fields {
+                if i > 0 { out.push_str(",") }
+                out.push_str(keys[i])
+                out.push_str(":")
+                let s = std.text.from_utf8_slice(rec.field(i))?
+                out.push_str(std.json.encode(s))
+            }
+            out.push_str("}")
+            if dst == "jsonl" { out.push_str("\n") }
+        }
+        if out.len() > 67108864 { fail std.Malformed { at: row.line } }
+    }
+    if objects && keys.is_empty() { fail std.Malformed { at: 0 } }
+    if dst == "json" { out.push_str("]\n") }
+    out.into_vec()
+}
+
+test "preserve exact decimal strings in JSON Lines" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("1.2300\n\nfalse\n")
+    let result = records(buf, "json")?
+    assert std.text.from_utf8_slice(result.view_of())? == "[1.2300,false]\n"
+}
+
+test "keep zero padded identifiers and commas" {
+    let data = std.bytes.of_str("id,value\n001,\"a,b\"\n")
+    let result = table(data.view_of(),"csv","jsonl")?
+    assert std.text.from_utf8_slice(result.view_of())? == "{\"id\":\"001\",\"value\":\"a,b\"}\n"
+}

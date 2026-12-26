@@ -1,0 +1,53 @@
+namespace convertsh
+
+/// Write binary Netpbm with per-row padding for PBM, or straight RGBA16 farbfeld.
+fn raster(img: image.Image, dst: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if dst == "ff" {
+        out.push_str("farbfeld")
+        out.push_u32_be(img.w)
+        out.push_u32_be(img.h)
+        for v in img.pixels { out.push_u16_be(v.to_u16()*257) }
+        return out.into_vec()
+    }
+    if dst == "pgm" { out.push_str("P5\n$w $h\n255\n") }
+    else { out.push_str("P4\n$w $h\n") }
+    for y in 0..h {
+        let bits = 0u8
+        for x in 0..w {
+            let p = (y*w+x)*4
+            let gray = (299*img.pixels[p].to_u32() + 587*img.pixels[p+1].to_u32()
+                + 114*img.pixels[p+2].to_u32() + 500) / 1000
+            if dst == "pgm" { out.push_byte(gray.to_u8()) }
+            else {
+                if gray < 128 { bits = bits | (128u8 >> (x % 8).to_u8()) }
+                if x % 8 == 7 || x+1 == w {
+                    out.push_byte(bits)
+                    bits = 0
+                }
+            }
+        }
+    }
+    out.into_vec()
+}
+
+fn picture(data: [u8], dst: str) -> Vec<u8> fails { image.Error } {
+    let img = image.decode(data, image.Caps { max_pixels: 16777216 })?
+    if dst == "jpeg" || dst == "ppm" || dst == "pbm" || dst == "pgm" {
+        for i in 0..(img.pixels.len()/4) {
+            if img.pixels[i*4 + 3] != 255 { fail image.Error.Unsupported }
+        }
+    }
+    match dst {
+        "jpeg" => image.jpeg_encode(img, 90)?,
+        "png" => image.png_encode(img)?,
+        "bmp" => image.bmp_encode(img)?,
+        "qoi" => image.qoi_encode(img)?,
+        "gif" => image.gif_encode(img)?,
+        "ppm" => image.ppm_encode(img)?,
+        "webp" => image.webp_encode(img)?,
+        _ => raster(img, dst),
+    }
+}

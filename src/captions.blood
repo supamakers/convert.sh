@@ -1,0 +1,65 @@
+namespace convertsh
+
+/// Strict HH:MM:SS.mmm or HH:MM:SS,mmm with no layout settings.
+fn timestamp(s: str, src: str) -> u64 fails { std.Malformed } {
+    if s.len() != 12 { fail std.Malformed { at: 0 } }
+    let ms = 0u64
+    for i in 0..12u64 {
+        let c = s.byte(i)
+        if i == 2 || i == 5 {
+            if c != ':' { fail std.Malformed { at: i } }
+        } else if i == 8 {
+            if (src == "srt" && c != ',') || (src == "vtt" && c != '.') { fail std.Malformed { at: i } }
+        } else {
+            if c < '0' || c > '9' || ((i == 3 || i == 6) && c > '5') { fail std.Malformed { at: i } }
+            ms = ms * 10 + (c - '0').to_u64()
+        }
+    }
+    ms
+}
+
+fn captions(input: str, src: str) -> Vec<u8> fails { std.Malformed } {
+    let doc = input.replace("\r\n","\n").trim()
+    let parts = doc.split("\n\n")
+    let out = std.bytes.Bytes.new()
+    if src == "vtt" {
+        if parts.is_empty() || parts[0] != "WEBVTT" { fail std.Malformed { at: 0 } }
+    } else { out.push_str("WEBVTT\n\n") }
+    let count = 0u64
+    for i in 0..parts.len() {
+        if src == "vtt" && i == 0 { continue }
+        let lines = parts[i].trim().lines()
+        if lines.is_empty() { continue }
+        let at = if lines[0].contains("-->") { 0u64 } else { 1u64 }
+        if lines.len() < at + 2 { fail std.Malformed { at: i } }
+        if at == 1 {
+            if lines[0].is_empty() { fail std.Malformed { at: i } }
+            for c in lines[0].chars() {
+                if c < 48 || c > 57 { fail std.Malformed { at: i } }
+            }
+        }
+        let times = lines[at].split(" --> ")
+        if times.len() != 2 { fail std.Malformed { at: i } }
+        let start = timestamp(times[0],src)?
+        let stop = timestamp(times[1],src)?
+        if stop <= start { fail std.Malformed { at: i } }
+        count = count + 1
+        if src == "vtt" {
+            out.push_str("$count\n")
+            out.push_str(lines[at].replace(".",","))
+        } else { out.push_str(lines[at].replace(",",".")) }
+        for j in (at+1)..lines.len() {
+            if lines[j].contains("-->") { fail std.Malformed { at: i } }
+            out.push_str("\n")
+            out.push_str(lines[j])
+        }
+        out.push_str("\n\n")
+    }
+    if count == 0 { fail std.Malformed { at: 0 } }
+    out.into_vec()
+}
+
+test "convert timing punctuation only" {
+    let b = captions("1\r\n00:00:01,003 --> 00:00:02,999\r\nHi, team!", "srt")?
+    assert std.text.from_utf8_slice(b.view_of())? == "WEBVTT\n\n00:00:01.003 --> 00:00:02.999\nHi, team!\n\n"
+}
