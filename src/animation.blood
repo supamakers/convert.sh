@@ -86,3 +86,34 @@ fn tiff_archive(data: [u8]) -> Vec<u8> fails { image.Error,zip.Error,std.Malform
     }
     archive.finish(std.json.encode(PageManifest { pages:move pages }))?
 }
+
+/// GIF counts repetitions after the initial play. APNG and WebP
+/// count total plays. An absent GIF extension means a single play.
+fn gif_plays(reader: image.GifReader) -> u32 {
+    if reader.loop_count() is .Some(n) { if n == 0 { 0u32 } else { n+1 } } else { 1u32 }
+}
+
+/// Compare composited RGBA canvases, including pixels cleared by disposal.
+fn changed_bounds(frame: view image.Image,prev: [u8]) -> (u64,u64,u64,u64) {
+    let w = frame.w.to_u64()
+    let h = frame.h.to_u64()
+    if prev.len == 0 { return (0,0,w,h) }
+    let left = w
+    let top = h
+    let right = 0u64
+    let bottom = 0u64
+    let b = frame.pixels.view_of()
+    for y in 0..h {
+        for x in 0..w {
+            let pos = (y*w+x)*4
+            if std.bytes.load_u32_le(b,pos) == std.bytes.load_u32_le(prev,pos) { continue }
+            left = std.num.min(left,x)
+            right = std.num.max(right,x+1)
+            top = std.num.min(top,y)
+            bottom = y+1
+        }
+    }
+    // An identical frame still has a duration. Encode one unchanged pixel.
+    if right == 0 { left = 0; top = 0; right = 1; bottom = 1 }
+    (left,top,right,bottom)
+}

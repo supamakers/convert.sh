@@ -1,0 +1,93 @@
+namespace convertsh
+
+@derive(Copy, Eq)
+enum PdfEncoding { Unknown, WinAnsi, MacRoman }
+
+/// Charge dictionary scans across the entire document, including shared resources.
+fn pdf_entries(doc: pdf.Doc,id: pdf.ObjId,mut budget: u64) -> (u64,u64) fails { std.Malformed } {
+    let .Dict { start,len } = pdf.arena_get(doc.arena,id) else { fail std.Malformed { at: 0 } }
+    let n = len.to_u64()
+    if n >= budget { fail std.Malformed { at: n } }
+    budget -= n+1
+    (start.to_u64(),n)
+}
+
+/// The extractor exposes byte runs without font identifiers. Only transcode
+/// when all declared fonts agree, including any inherited page resources.
+/// Graphics-state font overrides or custom differences prevent that inference.
+fn pdf_encoding(data: [u8],mut doc: pdf.Doc,page: pdf.PageInfo,mut budget: u64)
+    -> PdfEncoding fails { pdf.Error, std.Malformed } {
+    let .Some(r) = page.inh_resources else { return .Unknown }
+    let resources = pdf.resolve_obj(data,mut doc,r)?
+    let _ = pdf_entries(doc,resources,mut budget)?
+    if pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),resources,"ExtGState") is .Some(ext) {
+        let opts = pdf.resolve_obj(data,mut doc,ext)?
+        let (start,n) = pdf_entries(doc,opts,mut budget)?
+        for i in start..start+n {
+            let entry = doc.arena.entries()[i].val
+            let state = pdf.resolve_obj(data,mut doc,entry)?
+            let _ = pdf_entries(doc,state,mut budget)?
+            if pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),state,"Font") is .Some(_) { return .Unknown }
+        }
+    }
+    let .Some(table) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),resources,"Font") else { return .Unknown }
+    let fonts = pdf.resolve_obj(data,mut doc,table)?
+    let (start,n) = pdf_entries(doc,fonts,mut budget)?
+    let encoding = PdfEncoding.Unknown
+    for i in start..start+n {
+        let entry = doc.arena.entries()[i].val
+        let font = pdf.resolve_obj(data,mut doc,entry)?
+        let _ = pdf_entries(doc,font,mut budget)?
+        let .Some(id) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),font,"Encoding") else { return .Unknown }
+        let code = pdf.resolve_obj(data,mut doc,id)?
+        let current = if pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),code,"WinAnsiEncoding") {
+            PdfEncoding.WinAnsi
+        } else if pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),code,"MacRomanEncoding") {
+            PdfEncoding.MacRoman
+        } else { return .Unknown }
+        if i > start && current != encoding { return .Unknown }
+        encoding = current
+    }
+    encoding
+}
+
+/// ISO 32000-1, Annex D. WinAnsi unused high codes map to a bullet.
+/// PDF MacRoman retains the currency symbol at DB instead of the euro.
+const WIN_ANSI: [u32;33] = [
+    0x2022,0x20ac,0x2022,0x201a,0x0192,0x201e,0x2026,0x2020,0x2021,
+    0x02c6,0x2030,0x0160,0x2039,0x0152,0x2022,0x017d,0x2022,
+    0x2022,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,
+    0x02dc,0x2122,0x0161,0x203a,0x0153,0x2022,0x017e,0x0178,
+]
+const MAC_ROMAN: [u32;128] = [
+    0x00c4,0x00c5,0x00c7,0x00c9,0x00d1,0x00d6,0x00dc,0x00e1,
+    0x00e0,0x00e2,0x00e4,0x00e3,0x00e5,0x00e7,0x00e9,0x00e8,
+    0x00ea,0x00eb,0x00ed,0x00ec,0x00ee,0x00ef,0x00f1,0x00f3,
+    0x00f2,0x00f4,0x00f6,0x00f5,0x00fa,0x00f9,0x00fb,0x00fc,
+    0x2020,0x00b0,0x00a2,0x00a3,0x00a7,0x2022,0x00b6,0x00df,
+    0x00ae,0x00a9,0x2122,0x00b4,0x00a8,0x2260,0x00c6,0x00d8,
+    0x221e,0x00b1,0x2264,0x2265,0x00a5,0x00b5,0x2202,0x2211,
+    0x220f,0x03c0,0x222b,0x00aa,0x00ba,0x03a9,0x00e6,0x00f8,
+    0x00bf,0x00a1,0x00ac,0x221a,0x0192,0x2248,0x2206,0x00ab,
+    0x00bb,0x2026,0x00a0,0x00c0,0x00c3,0x00d5,0x0152,0x0153,
+    0x2013,0x2014,0x201c,0x201d,0x2018,0x2019,0x00f7,0x25ca,
+    0x00ff,0x0178,0x2044,0x00a4,0x2039,0x203a,0xfb01,0xfb02,
+    0x2021,0x00b7,0x201a,0x201e,0x2030,0x00c2,0x00ca,0x00c1,
+    0x00cb,0x00c8,0x00cd,0x00ce,0x00cf,0x00cc,0x00d3,0x00d4,
+    0xf8ff,0x00d2,0x00da,0x00db,0x00d9,0x0131,0x02c6,0x02dc,
+    0x00af,0x02d8,0x02d9,0x02da,0x00b8,0x02dd,0x02db,0x02c7,
+]
+
+fn pdf_utf8(raw: [u8],encoding: PdfEncoding,remaining: u64) -> str fails { std.Malformed } {
+    if encoding == PdfEncoding.Unknown { return std.text.from_utf8_slice(raw)? }
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len {
+        let c = raw[i]
+        let cp = c.to_u32()
+        if encoding == PdfEncoding.WinAnsi && c >= 127 && c < 160 { cp = WIN_ANSI[c.to_u64()-127] }
+        if encoding == PdfEncoding.MacRoman && c >= 128 { cp = MAC_ROMAN[c.to_u64()-128] }
+        let _ = out.push_scalar(cp)
+        if out.len() > remaining { fail std.Malformed { at: i } }
+    }
+    out.to_str()?
+}

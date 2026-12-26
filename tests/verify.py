@@ -202,16 +202,16 @@ def all_images():
         '<svg width="97" height="65" xmlns="http://www.w3.org/2000/svg"><rect width="97" height="65" fill="black"/><rect width="48" height="65" fill="white"/></svg>'
     )
     ff("-i", "grid.ppm", "-compression_algo", "lzw", "grid.tiff")
-    for ext in ["pgm", "pbm"]:
+    for ext in ["pgm", "pbm", "pam"]:
         convert("grid.ppm", "grid." + ext)
-    for src in group + ["svg", "tiff", "pgm", "pbm"]:
+    for src in group + ["svg", "tiff", "pgm", "pbm", "pam"]:
         if src == "svg":
             expected = (bytes([255]) * 4 * 48 + bytes([0, 0, 0, 255]) * 49) * 65
         elif src == "ff":
             expected = pixels("grid.ppm")
         else:
             expected = pixels("grid." + src)
-        for dst in group + ["pbm", "pgm", "tiff"]:
+        for dst in group + ["pbm", "pgm", "pam", "tiff"]:
             if src == dst:
                 continue
             output = "grid-" + src + "." + dst
@@ -253,7 +253,7 @@ def all_images():
         convert("bad." + ext, "reject.png", 5)
         assert not Path("reject.png").exists()
     for doc in [
-        "<svg><text>Hello</text></svg>",
+        "<svg><text><tspan>Hello</tspan></text></svg>",
         "<svg><g></svg>",
         '<svg><image href="https://example.org/x"/></svg>',
         '<svg width="8192" height="8192"/>',
@@ -269,7 +269,7 @@ def all_images():
     Path("wide.svg").write_text('<svg width="257" height="1"/>')
     convert("wide.svg", "wide.ico", 5)
     print(
-        "169 still image routes, gradients, transparency, dimensions and unsupported SVG elements OK"
+        "196 still image routes, gradients, transparency, dimensions and unsupported SVG elements OK"
     )
 
 
@@ -460,6 +460,13 @@ with tempfile.TemporaryDirectory() as d:
     import phase13
 
     phase13.check(exe, exercise, convert, ff)
+    import anim14, office14, graphics14, phase14, pdf14
+
+    anim14.check(exe, exercise, convert, ff)
+    office14.run(exe)
+    pdf14.check(exercise, convert)
+    graphics14.check(exe, exercise)
+    phase14.check(exercise, convert, ff)
     agent_flow()
     catalog = json.loads(subprocess.check_output([exe, "formats"]))
     declared = {

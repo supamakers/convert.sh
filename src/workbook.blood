@@ -167,18 +167,23 @@ fn grid_output(grid: Grid, dst: str, mut out: std.bytes.Bytes) fails { SheetErro
     }
 }
 
-fn read_xlsx(data: [u8], dst: str) -> Vec<u8> fails { zip.Error, xml.Error, csv.Error, std.Malformed, SheetError } {
+fn read_xlsx(data: [u8], dst: str, sheet: u64) -> Vec<u8> fails { zip.Error, xml.Error, csv.Error, std.Malformed, SheetError, SelectionError } {
     let book = zip.Archive.from_bytes_with(data,office_limits())?
     let sheets = members(book,false)?
-    if dst != "json" && sheets.len() > 1 { fail SheetError.Multiple }
+    if sheet > sheets.len() { fail SelectionError { available: sheets.len() } }
+    if sheet == 0 && dst != "json" && sheets.len() > 1 { fail SheetError.Multiple }
+    // Select in workbook order, including hidden worksheets. Skip unrelated cells
+    // so a formula with no cached value elsewhere does not block this export.
+    let first = if sheet == 0 { 0u64 } else { sheet-1 }
+    let end = if sheet == 0 { sheets.len() } else { sheet }
     let shared = shared_strings(book)?
     let out = std.bytes.Bytes.new()
     if dst == "json" { out.push_str("{\"sheets\":[") }
-    for i in 0..sheets.len() {
+    for i in first..end {
         let p = part(book,sheets[i].path,"worksheet")?
         let grid = sheet_grid(mut p,shared)?
         if dst == "json" {
-            if i > 0 { out.push_str(",") }
+            if i > first { out.push_str(",") }
             out.push_str("{\"name\":")
             out.push_str(std.json.encode(sheets[i].name))
             out.push_str(",\"rows\":[")

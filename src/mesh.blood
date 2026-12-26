@@ -1,0 +1,246 @@
+namespace convertsh
+
+@derive(Copy)
+struct MeshPoint { x: f64, y: f64, z: f64 }
+@derive(Copy)
+struct MeshFace { a: u64, b: u64, c: u64 }
+struct SurfaceMesh { points: Vec<MeshPoint>, faces: Vec<MeshFace> }
+
+fn mesh_number(s: str) -> f64 fails { std.Malformed } {
+    if s.len() > 64 { fail std.Malformed { at: 0 } }
+    let x = std.num.parse_f64(s) ?? fail std.Malformed { at: 0 }
+    if !std.f32.is_finite(x.to_f32()) || (x != 0.0 && x.to_f32() == 0.0) { fail std.Malformed { at: 0 } }
+    x
+}
+
+fn mesh_point(words: Vec<str>, start: u64) -> MeshPoint fails { std.Malformed } {
+    if words.len() != start+3 { fail std.Malformed { at: 0 } }
+    MeshPoint { x: mesh_number(words[start])?, y: mesh_number(words[start+1])?, z: mesh_number(words[start+2])? }
+}
+
+/// Read one logical row, bounding allocation even for an input with no newlines.
+@derive(Copy)
+struct MeshLines { pos: u64 }
+fn MeshLines.row(mut r: MeshLines, b: [u8]) -> Vec<str> fails { std.Malformed } {
+    let words: Vec<str> = []
+    while r.pos < b.len {
+        let c = b[r.pos]
+        if c == '#' {
+            while r.pos < b.len && b[r.pos] != '\n' && b[r.pos] != '\r' { r.pos += 1 }
+        } else if c == '\n' || c == '\r' {
+            r.pos += 1
+            if !words.is_empty() { break }
+        } else if c == ' ' || c == '\t' {
+            r.pos += 1
+        } else {
+            let start = r.pos
+            while r.pos < b.len && b[r.pos] > 32 && b[r.pos] != '#' { r.pos += 1 }
+            if start == r.pos || r.pos-start > 1024 || words.len() >= 256 { fail std.Malformed { at: start } }
+            words.push(std.text.from_utf8_slice(b[start..r.pos])?)
+        }
+    }
+    move words
+}
+
+fn mesh_index(s: str, n: u64) -> u64 fails { std.Malformed } {
+    if s.starts_with("-") {
+        let distance = decimal(s[1..s.len()])?
+        if distance == 0 || distance > n { fail std.Malformed { at: 0 } }
+        return n-distance
+    }
+    let i = decimal(s)?
+    if i == 0 || i > n { fail std.Malformed { at: 0 } }
+    i-1
+}
+
+fn obj_index(s: str, nv: u64, nt: u64, nn: u64) -> u64 fails { std.Malformed } {
+    let cols = s.split("/")
+    if cols.len() > 3 || cols.is_empty() { fail std.Malformed { at: 0 } }
+    if cols.len() == 2 || (cols.len() == 3 && !cols[1].is_empty()) { let _ = mesh_index(cols[1],nt)? }
+    if cols.len() == 3 { let _ = mesh_index(cols[2],nn)? }
+    mesh_index(cols[0],nv)?
+}
+
+fn MeshPoint.minus(a: MeshPoint, b: MeshPoint) -> MeshPoint {
+    MeshPoint { x: a.x-b.x, y: a.y-b.y, z: a.z-b.z }
+}
+fn MeshPoint.cross(a: MeshPoint, b: MeshPoint) -> MeshPoint {
+    MeshPoint { x: a.y*b.z-a.z*b.y, y: a.z*b.x-a.x*b.z, z: a.x*b.y-a.y*b.x }
+}
+fn MeshPoint.dot(a: MeshPoint, b: MeshPoint) -> f64 {
+    a.x*b.x+a.y*b.y+a.z*b.z
+}
+
+fn SurfaceMesh.add(mut mesh: SurfaceMesh, indices: Vec<u64>) fails { std.Malformed } {
+    if indices.len() != 3 && indices.len() != 4 { fail std.Malformed { at: 0 } }
+    for i in indices { if i >= mesh.points.len() { fail std.Malformed { at: i } } }
+    let a = indices[0]
+    let b = indices[1]
+    let c = indices[2]
+    if indices.len() == 4 {
+        // Split only planar convex quads. Never silently fan a concave polygon.
+        let p = mesh.points[a]
+        let normal = mesh.points[b].minus(p).cross(mesh.points[c].minus(p))
+        let delta = mesh.points[indices[3]].minus(p)
+        if std.f64.abs(normal.dot(delta)) > 0.000001*std.f64.sqrt(normal.dot(normal)*delta.dot(delta)) {
+            fail std.Malformed { at: 0 }
+        }
+        for j in 0u64..4 {
+            let x = mesh.points[indices[j]]
+            let e = mesh.points[indices[(j+1)%4]].minus(x)
+            let f = mesh.points[indices[(j+2)%4]].minus(x)
+            if e.cross(f).dot(normal) <= 0.0 { fail std.Malformed { at: 0 } }
+        }
+        mesh.faces.push(MeshFace { a,b,c })
+        mesh.faces.push(MeshFace { a,b: c,c: indices[3] })
+    } else {
+        mesh.faces.push(MeshFace { a,b,c })
+    }
+    if mesh.faces.len() > 200000 { fail std.Malformed { at: 0 } }
+}
+
+fn read_obj(b: [u8], mut m: SurfaceMesh) fails { std.Malformed } {
+    let r = MeshLines { pos: 0 }
+    let nt = 0u64
+    let nn = 0u64
+    loop {
+        let w = r.row(b)?
+        if w.is_empty() { break }
+        match w[0] {
+            "v" => {
+                if m.points.len() >= 600000 { fail std.Malformed { at: r.pos } }
+                m.points.push(mesh_point(w,1)?)
+            },
+            "vn" => { let _ = mesh_point(w,1)?; nn += 1 },
+            "vt" => {
+                if w.len() < 2 || w.len() > 4 { fail std.Malformed { at: r.pos } }
+                for i in 1..w.len() { let _ = mesh_number(w[i])? }
+                nt += 1
+            },
+            "f" => {
+                let indices: Vec<u64> = []
+                for i in 1..w.len() { indices.push(obj_index(w[i],m.points.len(),nt,nn)?) }
+                m.add(indices)?
+            },
+            "o" | "g" | "s" | "mtllib" | "usemtl" => {},
+            _ => fail std.Malformed { at: r.pos },
+        }
+    }
+}
+
+fn read_off(b: [u8], mut m: SurfaceMesh) fails { std.Malformed } {
+    let r = MeshLines { pos: 0 }
+    let header = r.row(b)?
+    if header.is_empty() || header[0] != "OFF" { fail std.Malformed { at: 0 } }
+    let separate = header.len() == 1
+    let counts = if separate { r.row(b)? } else { move header }
+    let i = if separate { 0u64 } else { 1u64 }
+    if counts.len() != i+3 { fail std.Malformed { at: r.pos } }
+    let nv = decimal(counts[i])?
+    let nf = decimal(counts[i+1])?
+    let _ = decimal(counts[i+2])?
+    if nv > 600000 || nf > 200000 { fail std.Malformed { at: r.pos } }
+    for _ in 0..nv { m.points.push(mesh_point(r.row(b)?,0)?) }
+    for _ in 0..nf {
+        let w = r.row(b)?
+        if w.is_empty() || decimal(w[0])?+1 != w.len() { fail std.Malformed { at: r.pos } }
+        let indices: Vec<u64> = []
+        for j in 1..w.len() { indices.push(decimal(w[j])?) }
+        m.add(indices)?
+    }
+    if !r.row(b)?.is_empty() { fail std.Malformed { at: r.pos } }
+}
+
+fn stl_float(b: [u8], pos: u64) -> f64 fails { std.Malformed } {
+    let v = std.f32.from_bits(std.bytes.load_u32_le(b,pos))
+    if !std.f32.is_finite(v) { fail std.Malformed { at: pos } }
+    v.to_f64()
+}
+
+fn read_stl(b: [u8], mut m: SurfaceMesh) fails { std.Malformed } {
+    if b.len >= 84 && b.len == 84+50*std.bytes.load_u32_le(b,80).to_u64() {
+        let count = (b.len-84)/50
+        if count > 200000 { fail std.Malformed { at: 80 } }
+        for i in 0..count {
+            let base = 84+50*i
+            for k in 0u64..3 { let _ = stl_float(b,base+k*4)? }
+            for k in 0u64..3 {
+                let at = base+12+12*k
+                m.points.push(MeshPoint { x: stl_float(b,at)?, y: stl_float(b,at+4)?, z: stl_float(b,at+8)? })
+            }
+            m.faces.push(MeshFace { a: 3*i, b: 3*i+1, c: 3*i+2 })
+        }
+        return
+    }
+    let r = MeshLines { pos: 0 }
+    let header = r.row(b)?
+    if header.is_empty() || header[0] != "solid" { fail std.Malformed { at: 0 } }
+    loop {
+        let w = r.row(b)?
+        if !w.is_empty() && w[0] == "endsolid" { break }
+        if w.len() != 5 || w[0] != "facet" || w[1] != "normal" || m.faces.len() >= 200000 { fail std.Malformed { at: r.pos } }
+        let _ = mesh_point(w,2)?
+        let outer = r.row(b)?
+        if outer.len() != 2 || outer[0] != "outer" || outer[1] != "loop" { fail std.Malformed { at: r.pos } }
+        let a = m.points.len()
+        for _ in 0..3 {
+            let row = r.row(b)?
+            if row.is_empty() || row[0] != "vertex" { fail std.Malformed { at: r.pos } }
+            m.points.push(mesh_point(row,1)?)
+        }
+        for name in ["endloop","endfacet"] {
+            let end = r.row(b)?
+            if end.len() != 1 || end[0] != name { fail std.Malformed { at: r.pos } }
+        }
+        m.faces.push(MeshFace { a,b: a+1,c: a+2 })
+    }
+    if !r.row(b)?.is_empty() { fail std.Malformed { at: r.pos } }
+}
+
+fn MeshPoint.single(p: MeshPoint) -> MeshPoint {
+    MeshPoint { x: p.x.to_f32().to_f64(), y: p.y.to_f32().to_f64(), z: p.z.to_f32().to_f64() }
+}
+
+fn mesh_convert(b: [u8], src: str, dst: str) -> Vec<u8> fails { std.Malformed } {
+    let m = SurfaceMesh { points: [], faces: [] }
+    match src {
+        "obj" => read_obj(b,mut m)?,
+        "off" => read_off(b,mut m)?,
+        "stl" => read_stl(b,mut m)?,
+        _ => fail std.Malformed { at: 0 },
+    }
+    if m.faces.is_empty() { fail std.Malformed { at: 0 } }
+    let out = std.bytes.Bytes.new()
+    if dst == "stl" {
+        for _ in 0..80 { out.push_byte(0) }
+        out.push_u32_le(m.faces.len().to_u32())
+    } else {
+        if dst == "off" { out.push_str("OFF\n${m.points.len()} ${m.faces.len()} 0\n") }
+        for p in m.points {
+            if dst == "obj" { out.push_str("v ") }
+            out.push_str("${p.x} ${p.y} ${p.z}\n")
+            if out.len() > 67108864 { fail std.Malformed { at: 0 } }
+        }
+    }
+    for face in m.faces {
+        let a = m.points[face.a].single()
+        let v = m.points[face.b].single()
+        let w = m.points[face.c].single()
+        let n = v.minus(a).cross(w.minus(a))
+        let length = std.f64.sqrt(n.dot(n))
+        if length == 0.0 { fail std.Malformed { at: 0 } }
+        if dst == "stl" {
+            let normal = MeshPoint { x: n.x/length, y: n.y/length, z: n.z/length }
+            for p in [normal,a,v,w] {
+                for x in [p.x,p.y,p.z] { out.push_u32_le(std.f32.to_bits(x.to_f32())) }
+            }
+            out.push_u16_le(0)
+        } else if dst == "off" {
+            out.push_str("3 ${face.a} ${face.b} ${face.c}\n")
+        } else {
+            out.push_str("f ${face.a+1} ${face.b+1} ${face.c+1}\n")
+        }
+    }
+    if out.len() > 67108864 { fail std.Malformed { at: 0 } }
+    out.into_vec()
+}

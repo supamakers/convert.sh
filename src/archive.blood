@@ -11,13 +11,23 @@ fn zip_to_tar(b: [u8]) -> Vec<u8> fails { zip.Error, tar.Error, std.Malformed } 
     let writer = tar.Writer.with_options(tar.Options.extract())
     let out: Vec<u8> = []
     let entries = book.entries()
+    let root_seen = false
     for i in 0..entries.len {
         let e = entries[i]
         let kind = (e.external_attrs >> 28)&15
-        let dir = e.path.ends_with("/")
+        // Some ZIP writers mark directories only in POSIX mode or DOS
+        // attributes. A conflicting file type or a nonempty body is invalid.
+        let dir = e.path.ends_with("/") || kind == 4 || e.external_attrs&0x10 != 0
         if (kind != 0 && kind != (if dir { 4u32 } else { 8u32 })) || (dir && e.uncompressed_size != 0) ||
             e.uncompressed_size > ARCHIVE_CAP-out.len() { fail std.Malformed { at: i } }
         let data = book.bytes_at(i,opts)?
+        // Like tar.Options.extract(), tolerate one explicit root directory.
+        // Decode it first so its CRC and compressed stream are checked too.
+        if dir && (e.path == "./" || e.path == ".") {
+            if root_seen { fail std.Malformed { at:i } }
+            root_seen = true
+            continue
+        }
         let h = if dir { tar.Header.dir(e.path) } else { tar.Header.file(e.path,data.len()) }
         writer.write_entry(h,data.view_of(),mut out)?
         if out.len() > ARCHIVE_CAP { fail std.Malformed { at: i } }

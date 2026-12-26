@@ -10,6 +10,7 @@ struct WebpCursor {
     loops: Option<u32> = .None
     number: u64 = 0
     chunks: u64 = 0
+    clear_at: u64 = 0
 }
 
 fn webp24(data: [u8],pos: u64) -> u64 {
@@ -106,23 +107,23 @@ fn WebpCursor.draw(mut r: WebpCursor,patch: image.Image,x: u64,y: u64,replace: b
     }
 }
 
-/// Advance to the requested frame, or collect PNGs for the entire stream
-/// when target is zero. Treat a static WebP as one untimed frame.
-fn webp_frames(data: [u8],target: u64,mut archive: PngBook) -> (image.Image,AnimationManifest)
-    fails { SelectionError,image.Error,zip.Error,std.Malformed } {
-    let r = WebpCursor.open(data)?
-    let width = r.canvas.w
+/// Clear a disposed rectangle only after the consumer has read its canvas.
+/// The saved offset refers to the preceding validated frame header.
+fn WebpCursor.next(mut r: WebpCursor,data: [u8]) -> Option<u32> fails { image.Error,std.Malformed } {
+    let stride = r.canvas.w.to_u64()
     let height = r.canvas.h
-    let manifest = AnimationManifest { width,height,loop_count:.None,frames:[] }
-    if r.pos == 0 {
-        if target > 1 { fail SelectionError { available:1 } }
-        if target == 0 {
-            let file = archive.add(r.canvas,"frame",1)?
-            manifest.frames.push(FrameEntry { file:move file,delay_ms:0 })
+    if r.clear_at != 0 {
+        let at = r.clear_at
+        let x = webp24(data,at)*2
+        let y = webp24(data,at+3)*2
+        let w = webp24(data,at+6)+1
+        let h = webp24(data,at+9)+1
+        for j in y..y+h {
+            let lo = (j*stride+x)*4
+            for i in lo..lo+4*w { r.canvas.pixels[i] = 0 }
         }
-        return (move r.canvas,move manifest)
+        r.clear_at = 0
     }
-    let stride = width.to_u64()
     while r.pos < r.end {
         let at = r.pos
         if r.end-at < 8 || r.chunks >= 65536 { fail std.Malformed { at } }
@@ -148,21 +149,38 @@ fn webp_frames(data: [u8],target: u64,mut archive: PngBook) -> (image.Image,Anim
                 r.number > 4095 || r.number*stride*height.to_u64() > 268435456 { fail std.Malformed { at } }
             let patch = webp_patch(data[start+16..start+n],w,h)?
             r.draw(patch,x,y,flags&2 != 0)
-            if target == r.number { return (move r.canvas,move manifest) }
-            if target == 0 {
-                let file = archive.add(r.canvas,"frame",r.number)?
-                manifest.frames.push(FrameEntry { file:move file,delay_ms })
-            }
-            if flags&1 != 0 {
-                for j in y..y+h {
-                    let lo = (j*stride+x)*4
-                    for i in lo..lo+4*w { r.canvas.pixels[i] = 0 }
-                }
-            }
+            if flags&1 != 0 { r.clear_at = start }
+            return .Some(delay_ms)
         } else if std.bytes.eq(kind,"VP8X") || std.bytes.eq(kind,"ALPH") ||
             std.bytes.eq(kind,"VP8 ") || std.bytes.eq(kind,"VP8L") { fail std.Malformed { at } }
     }
     if r.number == 0 { fail std.Malformed { at:r.pos } }
+    .None
+}
+
+/// Advance to the requested frame, or collect PNGs for the entire stream
+/// when target is zero. Treat a static WebP as one untimed frame.
+fn webp_frames(data: [u8],target: u64,mut archive: PngBook) -> (image.Image,AnimationManifest)
+    fails { SelectionError,image.Error,zip.Error,std.Malformed } {
+    let r = WebpCursor.open(data)?
+    let width = r.canvas.w
+    let height = r.canvas.h
+    let manifest = AnimationManifest { width,height,loop_count:.None,frames:[] }
+    if r.pos == 0 {
+        if target > 1 { fail SelectionError { available:1 } }
+        if target == 0 {
+            let file = archive.add(r.canvas,"frame",1)?
+            manifest.frames.push(FrameEntry { file:move file,delay_ms:0 })
+        }
+        return (move r.canvas,move manifest)
+    }
+    while r.next(data)? is .Some(delay_ms) {
+        if target == r.number { return (move r.canvas,move manifest) }
+        if target == 0 {
+            let file = archive.add(r.canvas,"frame",r.number)?
+            manifest.frames.push(FrameEntry { file:move file,delay_ms })
+        }
+    }
     if target > 0 { fail SelectionError { available:r.number } }
     manifest.loop_count = r.loops
     (move r.canvas,move manifest)

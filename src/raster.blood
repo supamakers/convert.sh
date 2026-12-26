@@ -37,6 +37,8 @@ fn raster(img: image.Image, dst: str) -> Vec<u8> {
 struct SelectionError { available: u64 }
 
 fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { SelectionError, std.compress.deflate.Error, zip.Error, image.Error, xml.Error, svg.Error, std.Malformed } {
+    if dst == "apng" { return to_apng(data,src,frame)? }
+    if src == "apng" && dst == "webp" && frame == 0 { return apng_webp(data)? }
     if src == "gif" && dst == "webp" && frame == 0 { return gif_webp(data)? }
     if src == "gif" && dst == "zip" { return gif_archive(data)? }
     if src == "tiff" && dst == "zip" { return tiff_archive(data)? }
@@ -61,6 +63,7 @@ fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { Selecti
             let (canvas,_) = webp_frames(data,std.num.max(frame,1),mut webp)?
             move canvas
         },
+        "pam" => read_pam(data)?,
         "pgm" | "pbm" => read_netpbm(data,src == "pbm")?,
         "jpeg" => jpeg_upright(data)?,
         "gif" => gif_still(data,std.num.max(1,frame))?,
@@ -77,6 +80,7 @@ fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { Selecti
         }
     }
     match dst {
+        "pam" => write_pam(img)?,
         "tiff" => write_tiff(img)?,
         "ico" => write_icon(img)?,
         "tga" => write_tga(img)?,

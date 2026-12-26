@@ -1,0 +1,127 @@
+namespace convertsh
+
+/// Word outline levels are zero based. Deeper outlines fall back to body text.
+fn outline_level(value: str) -> u64 {
+    let n = decimal(value) ?? 9u64
+    if n < 6 { n+1 } else { 0 }
+}
+
+struct WordStyles { levels: Map<str,u64>, bases: Map<str,str> }
+
+fn word_styles(book: zip.Archive, enabled: bool) -> WordStyles fails { zip.Error, xml.Error, std.Malformed } {
+    let styles = WordStyles { levels: Map.new(), bases: Map.new() }
+    if !enabled || book.find("word/styles.xml").is_none() { return move styles }
+    let p = part(book,"word/styles.xml","styles")?
+    let id = ""
+    while p.read()? is .Some(t) {
+        let b = p.scan.buffer()
+        if t.named(b,"style") {
+            id = ""
+            if t.kind is .StartTag && attr(t,b,"type") == "paragraph" {
+                id = attr(t,b,"styleId")
+                if id.len() > 1024 { fail std.Malformed { at: t.start } }
+            }
+        } else if !id.is_empty() && (t.kind is .StartTag || t.kind is .EmptyTag) {
+            if t.named(b,"outlineLvl") { styles.levels.insert(id.clone(),outline_level(attr(t,b,"val"))) }
+            if t.named(b,"basedOn") {
+                let base = attr(t,b,"val")
+                if base.len() > 1024 { fail std.Malformed { at: t.start } }
+                styles.bases.insert(id.clone(),base.clone())
+            }
+        }
+    }
+    styles
+}
+
+/// Bound inheritance walks even for circular style definitions.
+fn WordStyles.heading(styles: WordStyles, name: str) -> u64 {
+    let id = name.clone()
+    for _ in 0..16 {
+        if styles.levels.lookup(id) is .Some(n) { return n }
+        if id == "Title" { return 1 }
+        for n in 1u64..7u64 { if id == "Heading$n" { return n } }
+        let .Some(base) = styles.bases.lookup(id) else { break }
+        id = base.clone()
+    }
+    0
+}
+
+/// Word stores legacy w:sym glyph codes in a font-specific private-use block.
+/// Keep common marks and show an explicit replacement for unmapped glyphs.
+fn word_symbol(font: str, code: str) -> str {
+    let glyph = std.text.ascii_lower_str(code)
+    if glyph.len() == 4 && (glyph.starts_with("f0") || glyph.starts_with("00")) {
+        glyph = glyph[2..4].clone()
+    }
+    match std.text.ascii_lower_str(font) {
+        "wingdings" => match glyph {
+            "9f" => "•", "fb" => "✘", "fc" => "✔", "fd" => "☒", "fe" => "☑", _ => "�",
+        },
+        "symbol" => match glyph {
+            "61" => "α", "62" => "β", "67" => "γ", "6d" => "μ", "70" => "π", "73" => "σ", "77" => "ω",
+            "a3" => "≤", "a5" => "∞", "ae" => "→", "b0" => "°", "b1" => "±", "b3" => "≥",
+            "b4" => "×", "b7" => "•", "b8" => "÷", "b9" => "≠", "d6" => "√", _ => "�",
+        },
+        _ => "�",
+    }
+}
+
+/// Stream rows as tab-separated text or Markdown pipe tables. Nested tables
+/// contribute paragraphs to the enclosing cell. Word horizontal spans occupy
+/// the original number of columns even though the XML only has one cell.
+struct OfficeTable {
+    depth: u64, rows: u64, cols: u64, cell: bool, span: u64, has_text: bool,
+}
+
+fn OfficeTable.tag(mut table: OfficeTable,t: xml.Token,b: [u8],markdown: bool,mut out: std.bytes.Bytes) fails { std.Malformed } {
+    if t.named(b,"tbl") {
+        if t.kind is .StartTag {
+            if table.depth == 0 { table.rows = 0 }
+            table.depth += 1
+        } else if t.kind is .EndTag {
+            table.depth -= 1
+            if table.depth == 0 && markdown { out.push_byte('\n') }
+        }
+        return
+    }
+    if table.depth != 1 { return }
+    if t.named(b,"tr") {
+        if t.kind is .StartTag { table.cols = 0 }
+        if t.kind is .EndTag && table.cols > 0 {
+            if markdown {
+                out.push_str(" |\n")
+                if table.rows == 0 {
+                    for _ in 0..table.cols { out.push_str("| --- ") }
+                    out.push_str("|\n")
+                }
+            } else { out.push_byte('\n') }
+            table.rows += 1
+        }
+    } else if t.named(b,"tc") {
+        if !(t.kind is .EndTag) {
+            if markdown { out.push_str(if table.cols == 0 { "| " } else { " | " }) }
+            else if table.cols > 0 { out.push_byte('\t') }
+            table.cell = true
+            table.span = 1
+            table.has_text = false
+        }
+        if !(t.kind is .StartTag) {
+            table.cols += table.span
+            if table.cols > 16384 { fail std.Malformed { at: t.start } }
+            for _ in 1..table.span { out.push_str(if markdown { " | " } else { "\t" }) }
+            table.cell = false
+        }
+    } else if table.cell && t.named(b,"gridSpan") && !(t.kind is .EndTag) {
+        table.span = decimal(attr(t,b,"val"))?
+        if table.span == 0 { fail std.Malformed { at: t.start } }
+    }
+}
+
+fn OfficeTable.text(mut table: OfficeTable, value: str, markdown: bool, mut out: std.bytes.Bytes) {
+    if value.trim().is_empty() { return }
+    if table.has_text { out.push_str(if markdown { "<br>" } else { " " }) }
+    table.has_text = true
+    let flat = value.replace("\t"," ").replace("\r"," ")
+    if markdown { markdown_text(mut out,flat,true) }
+    else { out.push_str(flat.replace("\n"," ")) }
+}

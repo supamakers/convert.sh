@@ -8,7 +8,10 @@ fn render_svg(data: [u8]) -> image.Image fails { svg.Error, xml.Error, std.Malfo
     scan.finish()
     let p = Part { scan: move scan, stack: [], root: "svg", started: false }
     let supported: Vec<str> = ["svg","g","defs","title","desc","symbol","a","use","path","rect","circle","ellipse",
-        "line","polygon","polyline","linearGradient","stop"]
+        "line","polygon","polyline","linearGradient","stop","style","text"]
+    let rules: Vec<SvgRule> = []
+    let items: Vec<SvgElement> = []
+    let rewrite = false
     while p.read()? is .Some(t) {
         if !(t.kind is .StartTag || t.kind is .EmptyTag) { continue }
         let b = p.scan.buffer()
@@ -20,10 +23,29 @@ fn render_svg(data: [u8]) -> image.Image fails { svg.Error, xml.Error, std.Malfo
                 fail std.Malformed { at: t.start }
             }
         }
+        let depth = if t.kind is .StartTag { p.stack.len()-1 } else { p.stack.len() }
+        let label = ""
+        let end = t.end
+        if t.named(b,"text") || t.named(b,"style") {
+            rewrite = true
+            let content = std.bytes.Bytes.new()
+            if t.kind is .StartTag {
+                while p.read()? is .Some(child) {
+                    if child.kind is .EndTag { end = child.end; break }
+                    if !(child.kind is .Text || child.kind is .Cdata) { fail std.Malformed { at: child.start } }
+                    text_token(child,p.scan.buffer(),mut content)
+                }
+            }
+            label = content.to_str()?
+            if t.named(doc,"style") { svg_rules(label,mut rules)? }
+        }
+        if items.len() >= 100000 { fail std.Malformed { at: t.start } }
+        items.push(SvgElement { tag: t, depth, end, label: move label })
     }
     let vp = svg.probe_svg_viewport(doc,0,0)?
     if vp.width == 0 || vp.height == 0 || vp.width > 16777216/vp.height { fail std.Malformed { at: 0 } }
-    let surf = svg.render(doc,vp.width,vp.height)?
+    let expanded = if rewrite { expand_svg(doc,items,rules)? } else { [] }
+    let surf = if rewrite { svg.render(expanded.view_of(),vp.width,vp.height)? } else { svg.render(doc,vp.width,vp.height)? }
     image.Image { w: surf.width.to_u32(), h: surf.height.to_u32(), pixels: move surf.pixels }
 }
 

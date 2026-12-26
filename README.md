@@ -8,11 +8,11 @@ convert.sh plan "sales.csv" --to jsonl
 convert.sh "sales.csv" --to jsonl
 ```
 
-One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.13 supports **57 canonical formats and 385 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64.
+One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.14 supports **61 canonical formats and 422 directed pairs**, including output-only formats and byte encodings. Every listed pair has a passing example on macOS arm64 and in an Ubuntu 24.04 ARM64 container.
 
 ## Try the alpha
 
-The local macOS arm64 distribution contains a compiled binary named `convert.sh`. Run it directly. The installer and build scripts are shell scripts.
+Each platform distribution contains a compiled binary named `convert.sh`. Run it directly. The installer and build scripts are shell scripts.
 
 ```sh
 ./dist/convert.sh doctor
@@ -44,14 +44,15 @@ Run an installer only once. It refuses existing paths. For a custom location set
 | 2 | Invalid usage, format or conversion pair |
 | 3 | Filesystem error, non-regular input or size limit |
 | 4 | Destination already exists |
-| 5 | Unsupported contents, malformed input, codec limits or a frame/page outside the file |
-| 6 | No usable text in PDF, DOCX or PPTX |
+| 5 | Unsupported contents, malformed input, codec limits or a frame, page or sheet outside the file |
+| 6 | No usable text in PDF, EPUB, DOCX or PPTX |
 
 ## Native coverage
 
 | Area | Directions | What to expect |
 |---|---:|---|
-| Images | 187 | PNG, JPEG, WebP, BMP, QOI, GIF, PPM, PGM, PBM, TGA, ICO, TIFF and farbfeld (.ff) to each other. SVG and APNG to all 13 outputs. GIF, WebP, PNG, APNG and TIFF to ZIP |
+| Images | 217 | PNG, JPEG, WebP, BMP, QOI, GIF, PPM, PGM, PBM, PAM, TGA, ICO, TIFF and farbfeld (.ff) to each other. SVG and APNG to all 14 outputs. GIF and WebP to APNG. GIF, WebP, PNG, APNG and TIFF to ZIP |
+| 3D meshes | 6 | OBJ, STL and OFF to one another |
 | Archives | 16 | ZIP, TAR, TGZ and TZST to one another, plus TXZ input |
 | Raw bytes | 42 | BIN, Base64, hex, gzip, zlib, raw DEFLATE and Zstandard to one another |
 | Tables | 6 | CSV ↔ TSV, plus either to JSON arrays and JSONL objects |
@@ -62,7 +63,7 @@ Run an installer only once. It refuses existing paths. For a custom location set
 | Video container | 3 | MP4 or MOV → MKV, MOV → MP4 with H.264 or HEVC and optional AAC-LC |
 | WebM, IVF and Opus | 29 | WebM, IVF and Y4M interchange, WebM ↔ MKV, WebM or IVF → MP4, Opus extraction, encoding and audio conversion |
 | HEVC | 6 | Raw H.265 Annex B ↔ Y4M or MP4, MOV or MKV → raw HEVC |
-| Ebooks | 6 | TXT → EPUB, EPUB → TXT, Markdown, JSON, JSONL or DOCX |
+| Ebooks | 7 | TXT or Markdown → EPUB, EPUB → TXT, Markdown, JSON, JSONL or DOCX |
 | Captions | 2 | Simple SRT ↔ WebVTT |
 | Word and PowerPoint | 5 | DOCX and PPTX → TXT or Markdown, TXT → DOCX |
 | Workbooks | 6 | XLSX → CSV, TSV, JSON or JSONL, CSV and TSV → XLSX |
@@ -91,17 +92,28 @@ convert.sh "motion.png" "fourth.png" --frame 4
 convert.sh "motion.apng" --to zip
 convert.sh "depth.pgm" --to png
 convert.sh "mask.pbm" --to tiff
+convert.sh "rgba.pam" --to png
+convert.sh "animation.gif" --to apng
+convert.sh "loop.webp" --to apng
+convert.sh "motion.apng" --to webp
+convert.sh "panel.obj" --to stl
 ```
 
-Archive conversions rebuild regular files and directories in memory. No member is extracted to disk. Use ZIP (stored or deflated), TAR, TGZ (.tar.gz) or TZST (.tar.zst). TXZ (.tar.xz) is input only. Use plain .gz and .zst for single byte streams. The converter normalizes paths, drops timestamps, permissions and other attributes, and rejects links, conflicting entries and unsafe paths. Keep the original for backups and executable files. Limits are 4,096 entries and 64 MiB for the input, expanded contents, rebuilt archive and output separately. TAR headers and padding count toward the TAR limit.
+**3D meshes.** Convert OBJ, ASCII OFF and single-solid ASCII or binary STL. Triangles and planar convex quads are supported. The writer triangulates quads and regenerates normals for binary STL. Meshes preserve geometry and winding within the target precision. Materials, texture coordinates, colors and scene information are lost. No linked files are opened. Check units and scale before printing. Limits are 8 MiB input, 64 MiB output, 600,000 vertices and 200,000 triangles.
 
-SVG input uses intrinsic dimensions or the viewBox. Paths, shapes, groups, transforms, inline styling and linear gradients are supported. Text, embedded images, stylesheet elements, scripts, masks, filters and external references are outside this subset. Unsupported styling and very complex drawings can render incompletely. Inspect the result. ICO uses one embedded PNG up to 256 × 256. TGA reads uncompressed 24-bit RGB and 32-bit RGBA and writes 32-bit RGBA. Farbfeld input rounds 16-bit samples to 8 bits.
+Archive conversions rebuild regular files and directories in memory. No member is extracted to disk. ZIP input accepts a single empty root directory and DOS or POSIX directory markers without a trailing slash. Use ZIP (stored or deflated), TAR, TGZ (.tar.gz) or TZST (.tar.zst). TXZ (.tar.xz) is input only. Use plain .gz and .zst for single byte streams. The converter normalizes paths, drops timestamps, permissions and other attributes, and rejects links, conflicting entries and unsafe paths. Keep the original for backups and executable files. Limits are 4,096 entries and 64 MiB for the input, expanded contents, rebuilt archive and output separately. TAR headers and padding count toward the TAR limit.
+
+SVG input uses intrinsic dimensions or the viewBox. Paths, shapes, groups, transforms, inline styling and linear gradients are supported. Embedded CSS accepts simple tag, class and ID selectors, up to 128 rules. Plain ASCII text uses a built-in 5×7 display font with numeric or px size, positioning and anchor support. Limit text to 4,096 bytes per element and 16,384 in total. Custom fonts, tspan, shaping, embedded images, scripts, masks, filters and external references are unsupported. Unsupported styling and very complex drawings can render incompletely. Inspect the result. ICO uses one embedded PNG up to 256 × 256. TGA reads uncompressed 24-bit RGB and 32-bit RGBA and writes 32-bit RGBA. Farbfeld input rounds 16-bit samples to 8 bits.
 
 **Netpbm.** Read one grayscale PGM (P2 or P5) or monochrome PBM (P1 or P4) per file. Plain formats accept whitespace and comments. Packed PBM reads the most significant bit first and ignores padding at the end of each row. PGM accepts maximum sample values from 1 through 65,535. Binary samples above 8 bits use big-endian byte order. All gray levels are scaled to 8 bits. Keep the original for higher-precision measurements. The writers emit binary P4 and P5.
 
+**PAM.** Read a single P7 image with monochrome, gray or RGB tuples and optional alpha. If TUPLTYPE is absent, depths 1 through 4 imply gray, gray with alpha, RGB and RGBA respectively. The header limit is 64 KiB. Samples with maxima up to 65,535 are rounded to 8 bits. PAM output always uses straight RGBA8 and is limited to 64 MiB.
+
 **Animated WebP output.** GIF → WebP preserves multiple frames by default. Each frame uses lossless VP8L. The encoder writes changed rectangles, retaining transparency, delays and total playback count. GIF counts repeats after the first play, while [WebP counts plays](https://developers.google.com/speed/webp/docs/riff_container). Two GIF repeats therefore become three WebP plays. No GIF loop extension means one play and zero means infinite. The encoder refuses 65,535 finite repeats because the total would exceed the WebP field. A single frame produces a still. Use `--frame N` to export just one frame. Limit the output to 64 MiB.
 
-**Animated PNG.** Use .apng for explicit animation input, or .png for either animated or still files. Select a frame from a .png into a different .png path with `--frame N`. When the default PNG is a separate fallback image, frame 1 starts at the first animation frame. The [APNG timing fields](https://www.w3.org/TR/png-3/#acTL-chunk) are exported in the ZIP manifest as `delay_num` and `delay_den` in seconds, with a zero denominator normalized to 100. `delay_ms` is rounded to the nearest millisecond. Still outputs use 8-bit channels. APNG writing is unsupported.
+**Animated PNG.** Use .apng for explicit animation input, or .png for either animated or still files. Select a frame from a .png into a different .png path with `--frame N`. When the default PNG is a separate fallback image, frame 1 starts at the first animation frame. The [APNG timing fields](https://www.w3.org/TR/png-3/#acTL-chunk) are exported in the ZIP manifest as `delay_num` and `delay_den` in seconds, with a zero denominator normalized to 100. `delay_ms` is rounded to the nearest millisecond. Still outputs use 8-bit channels. GIF → APNG and WebP → APNG preserve animation by default. Durations must fit a reduced 16-bit fraction of a second. With `--frame N` the output is a single-frame APNG played once.
+
+Use the .apng suffix to preserve animation on conversion to WebP. The .png → WebP route still extracts one frame. APNG → WebP rounds cumulative frame boundaries to milliseconds so fractional delays do not accumulate whole milliseconds of drift per frame. Inputs over 65,535 plays or 16,777,215 ms per frame are refused. These animation writers use up to 4,095 frames and 64 MiB of output. GIF output remains a still.
 
 **Frame extraction.** Select a still with `--frame N` after the output or `--to EXT`. Counting starts at 1 and defaults to the first frame. The decoder applies preceding frames, transparency and disposal before exporting the full canvas. GIF, WebP, PNG or APNG → ZIP exports every composited frame as `frame-0001.png`, etc. The ordered `frames` array in `manifest.json` contains the file names and `delay_ms` values. The manifest also records canvas dimensions and the source loop count (zero means forever, null means unspecified). Export is limited to 4,095 frames, 268,435,456 cumulative canvas pixels and 64 MiB for the PNGs and final ZIP separately. The WebP decoder starts with a transparent canvas and clears disposed rectangles to transparent black. Static PNG and WebP yield one untimed frame. Still conversions omit timing and animation.
 
@@ -218,11 +230,14 @@ Y4M carries silent video. The writer encodes lossless FFV1 v3 keyframes with sli
 
 ```sh
 convert.sh "notes.txt" --to epub
+convert.sh "guide.md" --to epub
 convert.sh "book.epub" --to jsonl
 convert.sh "book.epub" --to docx
 ```
 
 TXT → EPUB creates one reflowable EPUB 3 chapter with one paragraph per line, a navigation document, the title “Converted text”, unspecified language, a content-derived identifier and a fixed build date for reproducible output.
+
+Markdown → EPUB uses each line beginning with `# ` outside backtick or tilde fences as a chapter title. The first such title names the book. Leading text becomes an introduction. The table of contents follows the same order as the spine. Headings through level six survive. Other lines become literal paragraphs, including inline Markdown, HTML and fence markers. No links or images are fetched. Limit the book to 512 chapters with chapter titles up to 4,096 bytes.
 
 The reader follows the first package in META-INF/container.xml and reads linear XHTML spine items in order. JSON and JSONL give one record per spine item with a one-based `chapter`, the internal `path` and `text`. Markdown retains basic headings. DOCX contains plain paragraphs. Images, styles, scripts and navigation are omitted. Whitespace and layout may change. The reader requires UTF-8 XML and plain relative paths. It rejects encrypted books, external chapter targets, parent traversal and repeated spine paths. EPUB uses the Office ZIP limits below.
 
@@ -230,6 +245,7 @@ The reader follows the first package in META-INF/container.xml and reads linear 
 
 ```sh
 convert.sh "accounts.xlsx" --to json
+convert.sh "accounts.xlsx" "second.csv" --sheet 2
 convert.sh "orders.csv" --to xlsx
 convert.sh "brief.docx" --to md
 convert.sh "deck.pptx" --to txt
@@ -238,26 +254,26 @@ convert.sh "paper.pdf" --to jsonl
 
 **Excel.** Use JSON for a full workbook. A result looks like `{"sheets":[{"name":"Orders","rows":[["id","qty"],["007","3"]]}]}`. All worksheets, including hidden sheets, are included in workbook order. Each sheet has rectangular rows of strings with missing cells padded to its widest row. Check for sensitive hidden values before sharing. Dates can be serial numbers. Formulas use saved results, which can be stale. A missing or empty formula result returns `uncached_formula`. There is no formula evaluation, number formatting or style reconstruction.
 
-CSV, TSV and JSONL require one worksheet. Multiple sheets return `multiple_sheets`. JSONL uses the first row as unique, nonempty keys. Opening a CSV or TSV in another program can cause formula-like text to be interpreted. When converting a rectangular CSV or TSV to XLSX, the writer stores every field as literal text on Sheet1.
+Use `--sheet N` with CSV, TSV, JSON or JSONL to read one worksheet. Numbering starts at 1 in workbook order and includes hidden sheets. A selected JSON export retains the same object shape with one entry in `sheets`. Without a selection, multiple worksheets return `multiple_sheets` for CSV, TSV and JSONL. JSONL uses the first row as unique, nonempty keys. Opening a CSV or TSV in another program can cause formula-like text to be interpreted. When converting a rectangular CSV or TSV to XLSX, the writer stores every field as literal text on Sheet1.
 
-**Word and PowerPoint.** Extract nonempty paragraphs in XML order, including text in table cells. Markdown preserves common Word heading levels and adds slide headings in presentation order. The extractor skips speaker notes, images and document headers and footers. It flattens tables, lists and formatting. Complex shapes, revision markup and alternate content may affect reading order or yield duplicate text. TXT → DOCX creates a plain document with one paragraph per line.
+**Word and PowerPoint.** Extract nonempty paragraphs in XML order, including text in table cells. Markdown preserves common Word heading levels and adds slide headings in presentation order. The extractor skips speaker notes, images and document headers and footers. TXT separates table cells with tabs. Markdown uses pipe tables with the first row as a header. Nested tables flatten into their enclosing cells. Word headings may inherit an outline level through up to 16 style links. Common Wingdings and Symbol marks are mapped, and an unknown symbol becomes �. Lists and styling are flattened. Complex shapes, revision markup and alternate content may affect reading order or yield duplicate text. TXT → DOCX creates a plain document with one paragraph per line.
 
-**PDF.** JSON is an array of records like `{"page":1,"text":"Introduction"}`. JSONL writes one record per page. Markdown adds page headings. Page numbering starts at 1 and includes empty pages. When no page has usable text the command exits with code 6 and writes nothing. The new structured and Markdown exports allow up to 64 MiB of decoded streams and 16 MiB of raw text. Check the source visually before relying on extracted text.
+**PDF.** The reader decodes named WinAnsi and MacRoman fonts when page resources agree on the encoding. It follows content stream order, which may differ from visual reading order in columns. Mixed encodings, embedded font mappings and custom ToUnicode maps can yield errors or incorrect text. No OCR. JSON is an array of records like `{"page":1,"text":"Introduction"}`. JSONL writes one record per page. Markdown adds page headings. Page numbering starts at 1 and includes empty pages. When no page has usable text the command exits with code 6 and writes nothing. The new structured and Markdown exports allow up to 64 MiB of decoded streams and 16 MiB of raw text. Check the source visually before relying on extracted text.
 
 **Office package limits.** The reader supports common ZIP-based OOXML files with conventional part locations, UTF-8 XML and internal relationships. It never follows external links. Encrypted documents, legacy binary files and full layout rendering are unsupported. The reader limits input to 8 MiB, 4,096 parts, 16 MiB per part and 64 MiB total expanded data. Worksheet limits are 100,000 rows, 16,384 columns and 500,000 cells after padding, with up to 16 MiB of cell values per sheet. The writer accepts up to 32,767 UTF-16 units per cell and limits generated document or worksheet XML to about 16 MiB.
 
 ## Limits worth checking
 
-- This development build was tested on Apple Silicon. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB on the 69 streaming routes above, 64 MiB on other audio, video, image, archive and PDF routes, and 8 MiB otherwise. Decoded audio on non-streaming MPEG routes and expanded byte streams are capped at 64 MiB. Peak RAM can exceed these limits.
+- This development build was tested on Apple Silicon and in Linux containers. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB on the 69 streaming routes above, 64 MiB on other audio, video, image, archive and PDF routes, and 8 MiB otherwise. Decoded audio on non-streaming MPEG routes and expanded byte streams are capped at 64 MiB. Peak RAM can exceed these limits.
 - The CLI creates outputs exclusively with private permissions and refuses final-component input symlinks. Parent directories must already exist. Interruption or disk failure during a write may leave an incomplete new file. Verify contents before deleting any originals.
-- Raster conversion uses 8-bit channels and at most 16,777,216 pixels. Still outputs default to the first frame. Color profiles and metadata are dropped. TIFF and JPEG readers apply image orientation. JPEG is lossy at quality 90. JPEG and Netpbm require opaque input. GIF output is exact and limited to a representable palette of at most 256 colors. PBM thresholds luminance at 128. PGM writes grayscale. Farbfeld expands each channel to 16 bits.
+- Raster conversion uses 8-bit channels and at most 16,777,216 pixels. Still outputs default to the first frame. Color profiles and metadata are dropped. TIFF and JPEG readers apply image orientation. JPEG is lossy at quality 90. JPEG, PBM, PGM and PPM require opaque input. GIF output is exact and limited to a representable palette of at most 256 colors. PBM thresholds luminance at 128. PGM writes grayscale. Farbfeld expands each channel to 16 bits.
 - PDF extraction is limited to compatible text streams without OCR or complete font mapping. Review the text.
 - CSV and TSV to JSON or JSONL require unique nonempty headers and uniform row widths. All cell values are strings. JSONL skips blank lines. TOML dates, times and nonfinite floats become strings. Captions require full hour timestamps, numeric or absent identifiers, and simple text. Layout settings are unsupported.
 - No Office layout, 3D, general archive extraction or external media engine is included in this build. Track progress with [ROADMAP.md](ROADMAP.md).
 
 ## Build from source
 
-The build uses [Blood v0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), a locked package graph and Clang. The first package fetch requires network access. On the development Mac, Apple Clang 16 failed to link. Homebrew LLVM 20 worked.
+The build uses [Blood v0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), a locked package graph and Clang. The first package fetch requires network access. On Ubuntu 24.04 ARM64, use the Linux Blood release and system Clang 18. Skip the Homebrew exports below. On the development Mac, Apple Clang 16 failed to link. Homebrew LLVM 20 worked.
 
 ```sh
 export PATH="/opt/homebrew/opt/llvm@20/bin:$PATH"

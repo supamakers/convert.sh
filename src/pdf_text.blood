@@ -11,13 +11,12 @@ fn extract_pdf(data: [u8], dst: str) -> Vec<u8> fails { pdf.Error, std.Malformed
     let text = std.bytes.Bytes.new()
     if dst == "txt" {
         pdf.extract_all_text(data,mut doc,pages.view_of(),mut text)?
-        let raw_text = text.view_of()
-        for i in 0..raw_text.len {
-            if raw_text[i] > 32 { return text.into_vec() }
-        }
-        return []
+    } else {
+        pdf.extract_all_text_with_limits(data, mut doc, pages.view_of(), mut text, 67108864, 16777216)?
     }
-    pdf.extract_all_text_with_limits(data, mut doc, pages.view_of(), mut text, 67108864, 16777216)?
+    let font_budget = 1048576u64
+    let limit = if dst == "txt" { pdf.MAX_DOC_TEXT_OUTPUT } else { 67108864u64 }
+    let high = false
     let out = std.bytes.Bytes.new()
     let count = 0u64
     let usable = false
@@ -25,12 +24,19 @@ fn extract_pdf(data: [u8], dst: str) -> Vec<u8> fails { pdf.Error, std.Malformed
     let raw = text.view_of()
     if dst == "json" { out.push_str("[") }
     for i in 0..raw.len {
+        if raw[i] >= 127 { high = true }
         if raw[i] != 12 { continue }
-        let value = std.text.from_utf8_slice(raw[start..i])?
+        if count >= pages.len() { fail std.Malformed { at: i } }
+        let encoding = if high { pdf_encoding(data,mut doc,pages[count],mut font_budget)? } else { PdfEncoding.Unknown }
+        let value = pdf_utf8(raw[start..i],encoding,limit-out.len())?
+        high = false
         start = i+1
         count += 1
         if !value.trim().is_empty() { usable = true }
-        if dst == "md" {
+        if dst == "txt" {
+            out.push_str(value)
+            out.push_byte(12)
+        } else if dst == "md" {
             out.push_str("## Page $count\n\n")
             paragraph(mut out,value.trim(),true,0)
         } else if dst == "json" || dst == "jsonl" {
@@ -38,7 +44,7 @@ fn extract_pdf(data: [u8], dst: str) -> Vec<u8> fails { pdf.Error, std.Malformed
             out.push_str(std.json.encode(PageText { page: count, text: value.clone() }))
             if dst == "jsonl" { out.push_byte('\n') }
         }
-        if out.len() > 67108864 { fail std.Malformed { at: i } }
+        if out.len() > limit { fail std.Malformed { at: i } }
     }
     if count != pages.len() || start != raw.len { fail std.Malformed { at: start } }
     if !usable { return [] }

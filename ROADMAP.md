@@ -4,8 +4,8 @@ The project prioritizes trusted local files, a consistent JSON interface and nat
 
 ## Milestones
 
-1. **Native core · alpha.1** — 30 canonical labels, 120 tested directions. Expand samples beyond synthetic fixtures, including damaged files, wide tables, gradients and mixed scripts. Verify Linux x86-64 and ARM64 builds before distributing them.
-2. **Agent document workflows · alpha.2** — 33 canonical labels, 134 tested directions. Native Word, Excel and PowerPoint support and page-based PDF exports landed. Next, add explicit sheet selection, more real-world document fixtures, better font mapping and reading order checks. Cross-platform testing remains open.
+1. **Native core · alpha.1** — 30 canonical labels, 120 tested directions. Fixtures now include damaged files, wide tables, gradients, mixed scripts and archives from independent tools. Verify each platform before distributing it.
+2. **Agent document workflows · alpha.2** — 33 canonical labels, 134 tested directions. Native Word, Excel and PowerPoint support and page-based PDF exports landed. See alpha.14 for worksheet selection, font handling and reading order checks.
 3. **Audio and video · alpha.3** — 37 canonical labels, 146 tested directions. WAV, AIFF, AU and FLAC interchange preserves 16-bit and 24-bit samples. Y4M and single-track FFV1 v3 Matroska interchange passes independent frame, timestamp and duration checks. Keep any optional C or OS codec bridges outside the native-only executable.
    - **Streaming PCM · alpha.4** — nine routes now accept WAV, AIFF and AU inputs up to 2 GiB, including frame-by-frame FLAC encoding. Coverage remains 37 labels and 146 directions.
    - **Compressed media · alpha.5** — 41 labels, 177 tested directions. MP3 decoding, AAC-LC decoding and encoding, MP4 audio extraction and H.264/AAC MP4 → MKV packet copying. The remux tests compare both tracks against the source, including presentation times.
@@ -17,8 +17,14 @@ The project prioritizes trusted local files, a consistent JSON interface and nat
    - **Streaming audio and camera files, GIF and TIFF · alpha.11** — 56 labels, 332 tested directions. 69 routes accept 2 GiB inputs. MKV audio extraction, streaming MOV → MP4, streaming AAC-LC → MP3, 44.1 kHz Opus input, GIF frame selection and ZIP export, and classic TIFF reading.
    - **Image sequences, orientation and FLAC · alpha.12** — 56 labels, 346 tested directions. 69 routes accept 2 GiB inputs. Native TIFF encoding, page selection and ZIP export, animated WebP frame selection and ZIP export, JPEG EXIF correction and FLAC → Opus.
    - **Netpbm, animation and PCM · alpha.13** — 57 labels, 385 tested directions. 69 routes accept 2 GiB inputs. PGM and PBM reading, APNG selection and ZIP export, animated GIF → lossless WebP and 24-bit WAV, AIFF and AU → Opus.
-   - **Next** — preserve animation in GIF → APNG, WebP → APNG and APNG → WebP. Add PAM image input and PAM image output.
-4. **Rendering and specialist formats** — expand SVG styling and text rendering, add Office layout, richer ebook structure and 3D formats, and test interoperability on real-world archives.
+   - **Animation and PAM · alpha.14** — 61 labels, 422 tested directions. 69 routes accept 2 GiB inputs. GIF and WebP write APNG, APNG writes animated WebP, and PAM supports input and output. GIF writing still produces one frame.
+4. **Rendering and specialist formats · alpha.14** — Simple CSS selectors and built-in ASCII labels in SVG, OBJ/STL/OFF mesh interchange, Markdown chapters and navigation in EPUB, XLSX sheet selection, Word and PowerPoint tables, inherited Word headings, PDF WinAnsi and MacRoman decoding. Archive checks now include a pip wheel, native tar, Git archives, streamed ZIP entries and malformed directories.
+
+## What remains open
+
+- **Fidelity** — Animated GIF output, shaped multilingual SVG text, Office page layout and pagination, multi-column PDF reading order, custom font maps and richer Markdown semantics in EPUB.
+- **Breadth** — Meshes currently carry geometry only. Most 3D scene formats, ebook types, Office layouts and many media formats still need native readers or writers.
+- **Portability** — Repeat the full catalog and streaming checks on each release platform. Linux container tests do not establish compatibility with every CPU, system runtime or distribution.
 
 ## How to count support
 

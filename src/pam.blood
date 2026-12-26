@@ -1,0 +1,73 @@
+namespace convertsh
+
+/// A single portable arbitrary map. Never scan the binary raster for comments.
+fn read_pam(b: [u8]) -> image.Image fails { std.Malformed } {
+    if b.len < 3 || b[0] != 'P' || b[1] != '7' { fail std.Malformed { at:0 } }
+    let start = if b[2] == 13 { 4u64 } else { 3u64 }
+    if b.len < start || b[start-1] != '\n' { fail std.Malformed { at:2 } }
+    let width = 0u64
+    let height = 0u64
+    let depth = 0u64
+    let maxval = 0u64
+    let kind = ""
+    loop {
+        let end = start
+        while end < b.len && end < 65536 && b[end] != '\n' { end += 1 }
+        if end == b.len || end >= 65536 { fail std.Malformed { at:start } }
+        let line = std.text.from_utf8_slice(b[start..end])?.trim()
+        start = end+1
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line == "ENDHDR" { break }
+        let cut = 0u64
+        while cut < line.len() && !net_space(line.byte(cut)) { cut += 1 }
+        let key = line[..cut]
+        let value = line[cut..].trim()
+        if key == "TUPLTYPE" && kind.is_empty() && !value.is_empty() {
+            kind = value.clone()
+            continue
+        }
+        let v = decimal(value)?
+        if v == 0 || v > 16777216 { fail std.Malformed { at:end } }
+        if key == "WIDTH" && width == 0 { width = v }
+        else if key == "HEIGHT" && height == 0 { height = v }
+        else if key == "DEPTH" && depth == 0 { depth = v }
+        else if key == "MAXVAL" && maxval == 0 { maxval = v }
+        else { fail std.Malformed { at:end } }
+    }
+    let count = width*height
+    if count == 0 || count > 16777216 || maxval == 0 || maxval > 65535 || depth == 0 || depth > 4 {
+        fail std.Malformed { at:start }
+    }
+    let mono = kind == "BLACKANDWHITE" || kind == "BLACKANDWHITE_ALPHA"
+    let expected = if depth < 3 { if mono { "BLACKANDWHITE" } else { "GRAYSCALE" } } else { "RGB" }
+    if depth%2 == 0 { expected = "${expected}_ALPHA" }
+    if (mono && maxval != 1) || (!kind.is_empty() && kind != expected) { fail std.Malformed { at:start } }
+    let wide = maxval > 255
+    if count*depth*(if wide { 2u64 } else { 1u64 }) != b.len-start { fail std.Malformed { at:start } }
+    let pixels = Vec.zeroed_u8(count*4)
+    for i in 0..count {
+        let at = i*4
+        pixels[at+3] = 255
+        for channel in 0..depth {
+            let raw = if wide { std.bytes.load_u16_be(b,start).to_u64() } else { b[start].to_u64() }
+            if raw > maxval { fail std.Malformed { at:start } }
+            start += if wide { 2u64 } else { 1u64 }
+            let scaled = ((raw*255+maxval/2)/maxval).to_u8()
+            if depth < 3 && channel == 0 {
+                for j in 0u64..3 { pixels[at+j] = scaled }
+            } else if depth == 2 { pixels[at+3] = scaled }
+            else { pixels[at+channel] = scaled }
+        }
+    }
+    image.Image { w:width.to_u32(),h:height.to_u32(),pixels:move pixels }
+}
+
+fn write_pam(img: image.Image) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let w = img.w
+    let h = img.h
+    out.push_str("P7\nWIDTH $w\nHEIGHT $h\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+    if out.len()+img.pixels.len() > 67108864 { fail std.Malformed { at:0 } }
+    out.push_bytes(img.pixels.view_of())
+    out.into_vec()
+}

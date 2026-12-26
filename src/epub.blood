@@ -3,32 +3,104 @@ namespace convertsh
 const EPUB_MIME: str = "application/epub+zip"
 const XHTML_NS: str = "http://www.w3.org/1999/xhtml"
 
-/// A reflowable EPUB 3 publication with one spine item. Keep the uncompressed
-/// mimetype first and derive a stable publication identifier from the source.
-fn write_epub(file: std.bytes.Bytes) -> Vec<u8> fails { std.Malformed, zip.Error, SheetError } {
+/// Build the manifest, reading order and visible TOC together so the same
+/// chapter index is used in all three. Keep TXT's original single-item path.
+struct Publication {
+    book: zip.Archive, opf: std.bytes.Bytes, spine: std.bytes.Bytes,
+    nav: std.bytes.Bytes, body: std.bytes.Bytes, count: u64, expanded: u64,
+}
+
+fn Publication.finish_item(mut pubdoc: Publication) fails { zip.Error, SheetError } {
+    if pubdoc.count == 0 { return }
+    pubdoc.body.push_str("</body></html>")
+    pubdoc.expanded += pubdoc.body.len()
+    if pubdoc.body.len() > 16777216 || pubdoc.expanded > 50331648 { fail SheetError.Limit }
+    let n = pubdoc.count
+    let path = if n == 1 { "text.xhtml" } else { "text$n.xhtml" }
+    pubdoc.book.put("EPUB/$path",pubdoc.body.view_of(),.Deflated)?
+    pubdoc.body.clear()
+}
+
+fn Publication.start_item(mut pubdoc: Publication,title: str) fails { zip.Error, SheetError, std.Malformed } {
+    pubdoc.finish_item()?
+    pubdoc.count += 1
+    let n = pubdoc.count
+    if n > 512 || title.len() > 4096 { fail SheetError.Limit }
+    let path = if n == 1 { "text.xhtml" } else { "text$n.xhtml" }
+    pubdoc.opf.push_str("<item id=\"c$n\" href=\"$path\" media-type=\"application/xhtml+xml\"/>")
+    pubdoc.spine.push_str("<itemref idref=\"c$n\"/>")
+    pubdoc.nav.push_str("<li><a href=\"$path\">")
+    literal(mut pubdoc.nav,title,false)?
+    pubdoc.nav.push_str("</a></li>")
+    pubdoc.body.push_str("<html xmlns=\"$XHTML_NS\"><head><title>")
+    literal(mut pubdoc.body,title,false)?
+    pubdoc.body.push_str("</title></head><body>")
+}
+
+fn book_heading(line: str) -> u64 {
+    let n = 0u64
+    while n < line.len() && line.byte(n) == '#' { n += 1 }
+    if n == 0 || n > 6 || n == line.len() || (line.byte(n) != ' ' && line.byte(n) != '\t') ||
+        line[n..].trim().is_empty() { return 0 }
+    n
+}
+
+/// Recognize ATX headings outside backtick/tilde fences. Treat body content
+/// literally, including links and embedded HTML. Never fetch linked assets.
+fn write_epub(file: std.bytes.Bytes,markdown: bool) -> Vec<u8> fails { std.Malformed, zip.Error, SheetError } {
     let text = file.to_str()?.replace("\r\n","\n").replace("\r","\n")
     if text.trim().is_empty() { fail std.Malformed { at: 0 } }
     let uid = std.enc.hex_str(std.crypto.sha256(file.view_of()))
-    let book = zip.Archive.new()
-    book.put("mimetype",EPUB_MIME,.Stored)?
-    package_xml(mut book,"META-INF/container.xml","<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"EPUB/book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>")?
-    package_xml(mut book,"EPUB/book.opf","<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"uid\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"uid\">urn:sha256:$uid</dc:identifier><dc:title>Converted text</dc:title><dc:language>und</dc:language><meta property=\"dcterms:modified\">2026-12-26T00:00:00Z</meta></metadata><manifest><item id=\"nav\" properties=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"text\" href=\"text.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"text\"/></spine></package>")?
-    package_xml(mut book,"EPUB/nav.xhtml","<html xmlns=\"$XHTML_NS\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>Contents</title></head><body><nav epub:type=\"toc\"><h1>Contents</h1><ol><li><a href=\"text.xhtml\">Converted text</a></li></ol></nav></body></html>")?
-    let body = std.bytes.Bytes.new()
-    body.push_str("<html xmlns=\"$XHTML_NS\"><head><title>Converted text</title></head><body>")
+    let doc = Publication { book:zip.Archive.new(),opf:std.bytes.Bytes.new(),spine:std.bytes.Bytes.new(),
+        nav:std.bytes.Bytes.new(),body:std.bytes.Bytes.new(),count:0,expanded:0 }
+    doc.book.put("mimetype",EPUB_MIME,.Stored)?
+    package_xml(mut doc.book,"META-INF/container.xml","<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"EPUB/book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>")?
+    doc.nav.push_str("<html xmlns=\"$XHTML_NS\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>Contents</title></head><body><nav epub:type=\"toc\"><h1>Contents</h1><ol>")
     let start = 0u64
+    let fence = 0u8
+    let run = 0u64
+    let title = ""
     for i in 0..=text.len() {
         if i < text.len() && text.byte(i) != '\n' { continue }
         if i == text.len() && i == start { break }
-        body.push_str("<p>")
-        literal(mut body,text[start..i],false)?
-        body.push_str("</p>")
+        let line = text[start..i]
         start = i+1
-        if body.len() > 16777000 { fail SheetError.Limit }
+        if markdown && doc.count == 0 && line.trim().is_empty() { continue }
+        let level = 0u64
+        if markdown {
+            let trimmed = line.trim()
+            if trimmed.starts_with("~~~") || trimmed.starts_with("```") {
+                let marker = trimmed.byte(0)
+                let size = 3u64
+                while size < trimmed.len() && trimmed.byte(size) == marker { size += 1 }
+                if fence == 0 { fence = marker; run = size }
+                else if fence == marker && size >= run && trimmed[size..].trim().is_empty() { fence = 0 }
+            } else if fence == 0 { level = book_heading(line) }
+        }
+        let content = if level > 0 { line[level..].trim() } else { line }
+        if level == 1 {
+            if title.is_empty() { title = content.clone() }
+            doc.start_item(content)?
+        } else if doc.count == 0 { doc.start_item(if markdown { "Introduction" } else { "Converted text" })? }
+        let tag = if level > 0 { "h$level" } else { "p" }
+        doc.body.push_str("<$tag>")
+        literal(mut doc.body,content,false)?
+        doc.body.push_str("</$tag>")
+        if doc.body.len() > 16777000 { fail SheetError.Limit }
     }
-    body.push_str("</body></html>")
-    book.put("EPUB/text.xhtml",body.view_of(),.Deflated)?
-    let bytes = book.to_bytes()
+    doc.finish_item()?
+    let meta = std.bytes.Bytes.new()
+    meta.push_str("<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"uid\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"uid\">urn:sha256:$uid</dc:identifier><dc:title>")
+    literal(mut meta,if title.is_empty() { "Converted text" } else { title },false)?
+    meta.push_str("</dc:title><dc:language>und</dc:language><meta property=\"dcterms:modified\">2026-12-26T00:00:00Z</meta></metadata><manifest><item id=\"nav\" properties=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\"/>")
+    meta.push_bytes(doc.opf.view_of())
+    meta.push_str("</manifest><spine>")
+    meta.push_bytes(doc.spine.view_of())
+    meta.push_str("</spine></package>")
+    doc.nav.push_str("</ol></nav></body></html>")
+    doc.book.put("EPUB/book.opf",meta.view_of(),.Deflated)?
+    doc.book.put("EPUB/nav.xhtml",doc.nav.view_of(),.Deflated)?
+    let bytes = doc.book.to_bytes()
     if bytes.len() > 8388608 { fail SheetError.Limit }
     move bytes
 }

@@ -1,0 +1,105 @@
+namespace convertsh
+
+/// A single RGBA8 color model for the entire animation, even if individual
+/// frames are opaque. SOURCE replacement clears pixels without alpha blending.
+struct ApngWriter {
+    frames: std.bytes.Bytes
+    prev: Vec<u8> = []
+    count: u32 = 0
+    sequence: u32 = 0
+}
+
+fn ApngWriter.add(mut writer: ApngWriter,frame: view image.Image,delay: u32)
+    fails { image.Error,std.Malformed } {
+    // Reduce the fraction first, so even a 655350 ms GIF frame fits.
+    let divisor = 1000u32
+    let rem = delay
+    while rem != 0 {
+        let next = divisor%rem
+        divisor = rem
+        rem = next
+    }
+    if delay/divisor > 65535 { fail image.Error.Unsupported }
+    let (x,y,right,bottom) = changed_bounds(frame,writer.prev.view_of())
+    let control = std.bytes.Bytes.new()
+    control.push_u32_be(writer.sequence)
+    control.push_u32_be((right-x).to_u32())
+    control.push_u32_be((bottom-y).to_u32())
+    control.push_u32_be(x.to_u32())
+    control.push_u32_be(y.to_u32())
+    control.push_u16_be((delay/divisor).to_u16())
+    control.push_u16_be((1000/divisor).to_u16())
+    control.push_u16_be(0)
+    png_part(mut writer.frames,"fcTL",control.view_of())
+    writer.sequence += 1
+    let w = frame.w.to_u64()
+    let rows = std.bytes.Bytes.with_capacity((1+4*(right-x))*(bottom-y))
+    for j in y..bottom {
+        rows.push_byte(0)
+        rows.push_bytes(frame.pixels.view_of()[4*(j*w+x)..4*(j*w+right)])
+    }
+    let compressed = std.compress.deflate.deflate_zlib(rows.view_of())
+    // Reserve signature, IHDR, acTL, IEND, and the largest data wrapper.
+    if writer.frames.len()+compressed.len()+81 > ARCHIVE_CAP { fail std.Malformed { at:writer.count.to_u64() } }
+    if writer.count == 0 {
+        png_part(mut writer.frames,"IDAT",compressed.view_of())
+    } else {
+        let packet = std.bytes.Bytes.with_capacity(compressed.len()+4)
+        packet.push_u32_be(writer.sequence)
+        packet.push_bytes(compressed.view_of())
+        png_part(mut writer.frames,"fdAT",packet.view_of())
+        writer.sequence += 1
+    }
+    writer.count += 1
+    writer.prev.clear()
+    writer.prev.push_bytes(frame.pixels.view_of())
+}
+
+fn ApngWriter.finish(writer: ApngWriter,w: u32,h: u32,plays: u32) -> Vec<u8> fails { std.Malformed } {
+    if writer.count == 0 { fail std.Malformed { at:0 } }
+    let out = std.bytes.Bytes.with_capacity(65+writer.frames.len())
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(w)
+    header.push_u32_be(h)
+    header.push_bytes(b"\x08\x06\x00\x00\x00")
+    png_part(mut out,"IHDR",header.view_of())
+    let control = std.bytes.Bytes.new()
+    control.push_u32_be(writer.count)
+    control.push_u32_be(plays)
+    png_part(mut out,"acTL",control.view_of())
+    out.push_bytes(writer.frames.view_of())
+    png_part(mut out,"IEND",[])
+    out.into_vec()
+}
+
+fn to_apng(data: [u8],src: str,target: u64) -> Vec<u8> fails { image.Error,std.Malformed,SelectionError } {
+    let writer = ApngWriter { frames:std.bytes.Bytes.new() }
+    if src == "gif" {
+        let reader = image.gif_open(data,image.Caps { max_pixels:16777216 })?
+        let n = 0u64
+        while image.gif_next(data,mut reader)? is .Some(info) {
+            n += 1
+            check_canvas(reader,n)?
+            if target == 0 || n == target { writer.add(reader.frame(),info.delay_ms)? }
+            if n == target { break }
+        }
+        if target > n { fail SelectionError { available:n } }
+        let plays = if target > 0 { 1u32 } else { gif_plays(reader) }
+        return writer.finish(reader.frame().w,reader.frame().h,plays)?
+    }
+    if src != "webp" { fail image.Error.Unsupported }
+    let r = WebpCursor.open(data)?
+    if r.pos == 0 {
+        if target > 1 { fail SelectionError { available:1 } }
+        writer.add(r.canvas,0)?
+    } else {
+        while r.next(data)? is .Some(delay) {
+            if target == 0 || r.number == target { writer.add(r.canvas,delay)? }
+            if r.number == target { break }
+        }
+        if target > r.number { fail SelectionError { available:r.number } }
+    }
+    let plays = if target > 0 { 1u32 } else { r.loops.unwrap_or(1) }
+    writer.finish(r.canvas.w,r.canvas.h,plays)?
+}

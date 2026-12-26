@@ -125,10 +125,13 @@ def check(exe, exercise, convert, ff):
         "tiff",
         "pgm",
         "pbm",
+        "pam",
     ]:
         out = "opaque13." + dst
         data = exercise("opaque13.apng", out)
-        if dst == "ff":
+        if dst == "webp":
+            assert Image.open(out).convert("RGB").tobytes() == white.tobytes()
+        elif dst == "ff":
             assert data[16:] == b"\xff" * (32 * 24 * 8)
         else:
             assert (
