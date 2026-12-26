@@ -1,6 +1,6 @@
 Package {
     name: "convertsh"
-    version: "0.1.0-alpha.6"
+    version: "0.1.0-alpha.7"
     entry: "convertsh.main"
     deps: [
         Dep { name: "toml", source: .Blood, caps: [] }
@@ -13,6 +13,7 @@ Package {
         Dep { name: "zip", source: .Blood, caps: [] }
         Dep { name: "xml", source: .Blood, caps: [] }
         Dep { name: "mp3file", caps: [] }
+        Dep { name: "mkvread", caps: [] }
         Dep { name: "mp4read", caps: [] }
         Dep { name: "aac", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "aac" }, caps: [] }
         Dep { name: "avcenc", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "avcenc" }, caps: [] }

@@ -1,160 +1,59 @@
 namespace convertsh
 
-/// Offsets stay within the parent element, including for ignored metadata.
-@derive(Copy)
-struct Element { id: u64, start: u64, end: u64 }
-
-fn vint(b: [u8], mut at: u64, end: u64, id: bool) -> u64 fails { std.Malformed } {
-    if at >= end || b[at] == 0 { fail std.Malformed { at } }
-    let mask = 128u8
-    let width = 1u64
-    while (b[at] & mask) == 0 { mask = mask >> 1; width += 1 }
-    if width > end-at || (id && width > 4) { fail std.Malformed { at } }
-    let value = if id { b[at].to_u64() } else { (b[at]-mask).to_u64() }
-    for i in 1..width { value = value*256 + b[at+i].to_u64() }
-    at += width
-    if !id && value == (1u64 << (width*7))-1 { fail std.Malformed { at } }
-    value
-}
-
-fn element(b: [u8], mut at: u64, end: u64) -> Element fails { std.Malformed } {
-    let id = vint(b,mut at,end,true)?
-    let size = vint(b,mut at,end,false)?
-    if size > end-at { fail std.Malformed { at } }
-    let start = at
-    at += size
-    Element { id,start,end: at }
-}
-
-fn number(b: [u8], e: Element) -> u64 fails { std.Malformed } {
-    if e.end-e.start > 8 { fail std.Malformed { at: e.start } }
-    let n = 0u64
-    for i in e.start..e.end { n = n*256+b[i].to_u64() }
-    n
-}
-
-@derive(Copy)
-struct VideoTrack { size: ffv1.Size, rate: Rate, config: Element }
-
-fn video_track(b: [u8], tracks: Element) -> VideoTrack fails { std.Malformed } {
-    let at = tracks.start
-    let found = false
-    let w = 0u64
-    let h = 0u64
-    let interval = 0u64
-    let codec = ""
-    let config = Element { id: 0,start: 0,end: 0 }
-    let video = false
-    let first = false
-    while at < tracks.end {
-        let entry = element(b,mut at,tracks.end)?
-        if entry.id != 0xae { continue }
-        if found { fail std.Malformed { at } }
-        found = true
-        let pos = entry.start
-        while pos < entry.end {
-            let e = element(b,mut pos,entry.end)?
-            if e.id == 0x83 { video = number(b,e)? == 1 }
-            if e.id == 0xd7 { first = number(b,e)? == 1 }
-            if e.id == 0x23e383 { interval = number(b,e)? }
-            if e.id == 0x86 { codec = std.text.from_utf8_slice(b[e.start..e.end])? }
-            if e.id == 0x63a2 { config = e }
-            if e.id == 0x6d80 || e.id == 0x23314f || e.id == 0x56aa { fail std.Malformed { at: pos } }
-            if e.id == 0xe0 {
-                let v = e.start
-                while v < e.end {
-                    let field = element(b,mut v,e.end)?
-                    if field.id == 0xb0 { w = number(b,field)? }
-                    if field.id == 0xba { h = number(b,field)? }
-                    if field.id == 0x9a && number(b,field)? != 2 { fail std.Malformed { at: v } }
-                }
-            }
-        }
+/// Keep packet timestamps and AAC edits when rewrapping H.264. For FFV1,
+/// decode and encode one frame at a time, so the whole raw movie never has
+/// to fit in memory. Both paths retain the original audio packets.
+fn mkv_mp4(data: [u8]) -> Vec<u8>
+    fails { mkvread.Error, mp4write.Error, ffv1.Error, avcenc.Error, std.Malformed } {
+    let m = mkvread.parse(data)?
+    let n = m.packets.len()
+    if m.avc {
+        let prefix = (m.config[4]&3).to_u64()+1
+        if !mp4write.is_key(m.packets[0].view_of(),prefix)? { fail std.Malformed { at: 0 } }
+        return mp4write.mux(m.width,m.height,m.config.view_of(),m.packets.view_of(),m.times_ms.view_of(),m.frame_ns,m.audio)?
     }
-    if !video || !first || config.end == 0 { fail std.Malformed { at } }
-    // FFmpeg also writes FFV1 using a 40-byte BITMAPINFOHEADER.
-    if codec == "V_MS/VFW/FOURCC" {
-        let p = config.start
-        if config.end-p <= 40 || !std.bytes.eq(b[p+16..p+20],"FFV1") ||
-            std.bytes.load_u32_le(b,p+4).to_u64() != w || std.bytes.load_u32_le(b,p+8).to_u64() != h {
-            fail std.Malformed { at: p }
-        }
-        config.start += 40
-    } else if codec != "V_FFV1" { fail std.Malformed { at } }
-    VideoTrack { size: ffv1.Size { width: w,height: h }, rate: rate_for_duration(interval)?,config }
+    if n > 10000 { fail std.Malformed { at: 0 } }
+    let rate = rate_for_duration(m.frame_ns)?
+    let size = ffv1.Size { width: m.width, height: m.height }
+    let encoder = avcenc.Encoder.new(m.width,m.height)?
+    let decoder = ffv1.Decoder.new(size,m.config.view_of())?
+    let config = encoder.configuration()
+    let packets: Vec<Vec<u8>> = []
+    let bytes = 0u64
+    for i in 0..n {
+        let ms = m.times_ms[i]
+        let expected = m.times_ms[0]+rate.time(i,1000)
+        if ms+1 < expected || ms > expected+1 { fail std.Malformed { at: i } }
+        let raw = decoder.decode(m.packets[i].view_of())?
+        let packet = encoder.encode(raw.view_of())?
+        bytes += packet.len()
+        if bytes > 67108864 { fail std.Malformed { at: i } }
+        packets.push(move packet)
+    }
+    let output = mp4write.mux(m.width,m.height,config.view_of(),packets.view_of(),m.times_ms.view_of(),m.frame_ns,m.audio)?
+    if output.len() > 67108864 { fail std.Malformed { at: output.len() } }
+    move output
 }
 
-fn cluster_frames(b: [u8], cluster: Element, mut decoder: ffv1.Decoder, rate: Rate,
-    mut out: std.bytes.Bytes, mut count: u64) fails { std.Malformed, ffv1.Error } {
-    let pos = cluster.start
-    let base = 0u64
-    let timed = false
-    while pos < cluster.end {
-        let e = element(b,mut pos,cluster.end)?
-        if e.id == 0xe7 {
-            if timed { fail std.Malformed { at: pos } }
-            base = number(b,e)?
-            if base > 20000000 { fail std.Malformed { at: pos } }
-            timed = true
-        } else if e.id == 0xa3 {
-            let p = e.start
-            if !timed || e.end-p <= 4 || b[p] != 129 || (b[p+3] & 127) != 0 || count >= 10000 {
-                fail std.Malformed { at: p }
-            }
-            let relative = std.bytes.load_u16_be(b,p+1).to_u64()
-            let expected = rate.time(count,1000)
-            if relative > 32767 || base+relative != expected || out.len()+decoder.frame_bytes()+6 > 67108864 {
-                fail std.Malformed { at: p }
-            }
-            let pixels = decoder.decode(b[p+4..e.end])?
-            out.push_str("FRAME\n")
-            out.push_bytes(pixels.view_of())
-            count += 1
-        } else if e.id == 0xa0 || e.id == 0xaf { fail std.Malformed { at: pos } }
+fn read_mkv(b: [u8]) -> Vec<u8> fails { mkvread.Error, avc.Error, ffv1.Error, std.Malformed } {
+    let m = mkvread.parse(b)?
+    if m.audio.is_some() { fail mkvread.Error { at: 0, reason: "Y4M cannot preserve audio. Choose MP4." } }
+    if m.avc {
+        return avc_y4m(mp4read.Movie { width: m.width, height: m.height, config: move m.config,
+            packets: move m.packets, times_ms: move m.times_ms, frame_ns: m.frame_ns, audio: .None })?
     }
-}
-
-fn read_mkv(b: [u8]) -> Vec<u8> fails { std.Malformed, ffv1.Error } {
-    let at = 0u64
-    let head = element(b,mut at,b.len)?
-    if head.id != 0x1a45dfa3 { fail std.Malformed { at } }
-    let k = head.start
-    let matroska = false
-    while k < head.end {
-        let item = element(b,mut k,head.end)?
-        if item.id == 0x4282 { matroska = std.bytes.eq(b[item.start..item.end],"matroska") }
-    }
-    let seg = element(b,mut at,b.len)?
-    if !matroska || seg.id != 0x18538067 || at != b.len { fail std.Malformed { at } }
-    let pos = seg.start
-    let tracks = Element { id: 0,start: 0,end: 0 }
-    let clusters: Vec<Element> = []
-    while pos < seg.end {
-        let e = element(b,mut pos,seg.end)?
-        if e.id == 0x1654ae6b {
-            if tracks.id != 0 { fail std.Malformed { at: pos } }
-            tracks = e
-        } else if e.id == 0x1549a966 {
-            let j = e.start
-            while j < e.end {
-                let field = element(b,mut j,e.end)?
-                if field.id == 0x2ad7b1 && number(b,field)? != 1000000 { fail std.Malformed { at: j } }
-            }
-        } else if e.id == 0x1f43b675 {
-            if clusters.len() >= 10000 { fail std.Malformed { at: pos } }
-            clusters.push(e)
-        }
-    }
-    let track = video_track(b,tracks)?
-    let config = track.config
-    let decoder = ffv1.Decoder.new(track.size,b[config.start..config.end])?
-    if !(decoder.format() is .Yuv420p) { fail std.Malformed { at: config.start } }
+    let size = ffv1.Size { width: m.width, height: m.height }
+    let rate = rate_for_duration(m.frame_ns)?
+    let decoder = ffv1.Decoder.new(size,m.config.view_of())?
+    let n = m.packets.len()
+    if n > 10000 || (decoder.frame_bytes()+6)*n+128 > 67108864 { fail std.Malformed { at: 0 } }
     let out = std.bytes.Bytes.new()
-    let size = track.size
-    let rate = track.rate
-    out.push_str("YUV4MPEG2 W${size.width} H${size.height} F${rate.num}:${rate.den} Ip A1:1 C420jpeg XYSCSS=420JPEG\n")
-    let count = 0u64
-    for cluster in clusters { cluster_frames(b,cluster,mut decoder,rate,mut out,mut count)? }
-    if count == 0 { fail std.Malformed { at: 0 } }
+    out.push_str("YUV4MPEG2 W${m.width} H${m.height} F${rate.num}:${rate.den} Ip A1:1 C420jpeg XYSCSS=420JPEG\n")
+    for i in 0..n {
+        if m.times_ms[i] != rate.time(i,1000) { fail std.Malformed { at: i } }
+        let raw = decoder.decode(m.packets[i].view_of())?
+        out.push_str("FRAME\n")
+        out.push_bytes(raw.view_of())
+    }
     out.into_vec()
 }

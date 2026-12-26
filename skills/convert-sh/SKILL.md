@@ -1,6 +1,6 @@
 ---
 name: convert-sh
-description: Convert local images including SVG, ICO and TGA, ZIP and TAR archives, MP3, AAC, M4A, WAV, FLAC, AIFF or AU audio, MP4 audio extraction and H.264 conversion, silent Y4M and FFV1 MKV video, subtitles, Excel XLSX workbooks, Word DOCX documents, PowerPoint PPTX slides, text PDFs, Markdown, JSON Lines, tables and compressed byte streams with the convert.sh CLI. Use when an agent needs an offline format conversion or a supported-route check.
+description: Convert local images including SVG, ICO and TGA, ZIP and TAR archives, MP3, AAC, M4A, WAV, FLAC, AIFF or AU audio, MP4, MOV and MKV audio extraction and video conversion, silent Y4M, H.264 and FFV1 video, subtitles, Excel XLSX workbooks, Word DOCX documents, PowerPoint PPTX slides, text PDFs, Markdown, JSON Lines, tables and compressed byte streams with the convert.sh CLI. Use when an agent needs an offline format conversion or a supported-route check.
 ---
 
 # convert.sh
@@ -33,11 +33,10 @@ Use trusted local files. Animated inputs may yield only a first frame. PDF extra
 
 ## Media
 
-- Use MP4 → M4A to extract a single AAC track without another lossy encoding step. It intentionally omits video. Raw AAC uses ADTS and loses gapless trim information. These routes require nonfragmented files.
-- MP3, AAC, M4A and MP4 can decode to 16-bit WAV, FLAC, AIFF or AU. MP3 or lossless audio → AAC or M4A is lossy. Tell the user about 24-bit reduction. All these inputs and decoded PCM are limited to 64 MiB each.
-- MP3 encoding is experimental and lossy at 320 kbit/s. Use mono or stereo at 32, 44.1 or 48 kHz only. Warn about possible distortion and 24-bit reduction. Keep the original. MP4 → MP3 discards video.
-- Use Y4M or FFV1 MKV → MP4 to encode silent H.264, or MP4 → Y4M for silent H.264 input. These routes require short, constant-rate 8-bit YUV420 video. The input, output and raw video stream must each fit within 64 MiB. Do not assume a movie with audio will work.
-- MP4 → MKV copies H.264 video and optional AAC-LC audio, with millisecond timestamps and a 64 MiB input cap. Check the audio timeline if a reader exposes initial encoder delay. This MKV output is incompatible with the FFV1-only reader.
+- Use MP4, MOV or MKV → M4A to extract a single AAC-LC track without re-encoding. Video is omitted. Raw AAC uses ADTS and loses gapless trimming. For MKV timing gaps prefer M4A. MP4 and MOV must be nonfragmented.
+- For H.264 with optional AAC-LC, use MP4 ↔ MKV or MOV → MP4/MKV to copy tracks. MKV → MP4 also accepts FFV1 v3 video and encodes it as H.264 while retaining an optional AAC-LC track. Use a finite MKV with unlaced blocks, millisecond timing and one video track. Extra tracks may cause refusal. Check audio alignment, especially when a reader exposes encoder delay.
+- Video input is limited to 64 MiB. Routes involving Y4M require short silent, progressive, constant-rate 8-bit YUV420 clips up to 10,000 frames and 64 MiB of raw video. Y4M → MKV writes FFV1. Y4M → MP4 writes H.264. MKV → Y4M accepts FFV1 or H.264. MP4 and MOV → Y4M require H.264. Choose MP4 for compatible MKV with audio.
+- MP3 → WAV, FLAC, AIFF or AU streams up to 2 GiB each of input and decoded 16-bit PCM. The leading tags and first frame must fit within 16 MiB. WAV, AIFF and AU → MP3 also stream up to 2 GiB of input. Other MPEG audio routes including FLAC → MP3, MP3 → AAC/M4A and video audio extraction have 64 MiB input and decoded PCM limits.
+- MP3 encoding is experimental and lossy at 320 kbit/s. Use mono or stereo at 32, 44.1 or 48 kHz. Warn about possible distortion. MP3 or lossless audio → AAC or M4A also uses lossy encoding. Tell the user about 24-bit reduction to 16 bits. Keep the original.
 - Lossless conversions between WAV, FLAC, AIFF and AU require signed 16-bit or 24-bit integer samples, mono or stereo, up to 384 kHz. All 12 lossless routes stream up to 2 GiB of input and 2 GiB of decoded PCM, including FLAC in both directions. Keep the source unchanged during conversion and wait for the final JSON success report before inspecting the output. Samples are preserved and tags are dropped. Verify channel count, sample rate and duration if relevant.
-- Only use MKV ↔ Y4M for short silent progressive 8-bit 4:2:0 clips with a constant frame rate and a single FFV1 v3 Matroska video track. Each file must fit in 64 MiB. The Y4M route rejects other codecs, movies with audio and variable timing. An MKV suffix alone does not establish compatibility.
 - Report omitted metadata. Check decoded frame count and duration when available. Never remove a track, change the rate or invoke another converter silently to force a conversion.

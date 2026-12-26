@@ -1,1 +1,1 @@
-Workspace { toolchain: "0.0.23", members: [".","vendor/mp4read","vendor/mp4write","vendor/aacenc","vendor/mp3file"] }
+Workspace { toolchain: "0.0.23", members: [".","vendor/mp4read","vendor/mp4write","vendor/aacenc","vendor/mp3file","vendor/mkvread"] }

@@ -9,16 +9,18 @@ const MAX_PCM: u64 = 67108864
 const DECODER_DELAY: u64 = 529
 
 /// Where the audio is in a file.
-struct Layout {
+pub struct Layout {
     /// The first and last byte of the frames with sound, without the info frame.
-    start: u64
-    end: u64
+    pub start: u64
+    pub end: u64
     frames: u64
     first: mp3dec.Head
     /// The size of the free-format frames without their padding byte, or 0 in other files.
     free: u64
-    /// The info frame's offset, if there is one.
-    info: Option<u64>
+    promised: Option<u64>
+    delay: u64
+    padding: u64
+    pub done: bool
     /// Samples per channel to drop from the decoded sound.
     skip: u64
     trim: u64
@@ -69,15 +71,9 @@ fn skip_tags(d: [u8]) -> u64 fails { Error } {
     at
 }
 
-/// Whether what follows the last frame is a tag or padding.
-fn is_tail(d: [u8], at: u64) -> bool {
-    for tag in ["TAG", "APETAGEX", "LYRICSBEGIN", "ID3"] { if has(d, at, tag) { return true } }
-    for i in at..d.len() { if d[i] != 0 { return false } }
-    true
-}
-
-/// Checks every frame of a file. A damaged or cut one is an error, since it would change the length.
-fn scan(d: [u8]) -> Layout fails { Error } {
+/// Inspect the leading tags and first frame. For file input the caller
+/// supplies only a bounded prefix and then scans complete packets in windows.
+pub fn begin(d: [u8]) -> Layout fails { Error } {
     let at = skip_tags(d)?
     refuse(d.len() - at < 4, "no MP3 frames")?
     let first = header(d, at, 0)?
@@ -119,17 +115,55 @@ fn scan(d: [u8]) -> Layout fails { Error } {
     }
     if info.is_some() { at += first.size }
 
-    let start = at
-    let frames: u64 = 0
+    Layout { start: at, end: at, frames: 0, first, free, promised, delay, padding, done: false, skip: 0, trim: 0 }
+}
+
+fn checked_size(l: Layout, d: [u8], at: u64) -> u64 fails { Error } {
+    let h = header(d, at, l.free)?
+    refuse(h.rate != l.first.rate || h.channels != l.first.channels || h.samples != l.first.samples || h.size == 0,
+        "the MP3 format changes within the recording")?
+    h.size
+}
+
+/// Consume complete frames only. The next window starts at l.end and
+/// includes the unconsumed suffix, so a partial header is never skipped.
+pub fn Layout.inspect(mut l: Layout, d: [u8], eof: bool) fails { Error } {
+    let at = 0u64
     while at < d.len() {
-        if is_tail(d, at) { break }
-        refuse(d.len() - at < 4, "truncated MP3 frame at byte $at")?
-        let h = header(d, at, free)?
-        refuse(h.rate != first.rate || h.channels != first.channels || h.size == 0, "the MP3 format changes at byte $at")?
-        refuse(h.size > d.len() - at, "truncated MP3 frame at byte $at")?
-        at += h.size
-        frames += 1
+        if !eof && d.len()-at < 12 { break }
+        for tag in ["TAG", "APETAGEX", "LYRICSBEGIN", "ID3"] {
+            if has(d,at,tag) { l.done = true }
+        }
+        if l.done { break }
+        if d[at] == 0 {
+            for i in at..d.len() { refuse(d[i] != 0,"invalid MP3 padding")? }
+            // If padding happens to straddle a window, retry from its start.
+            if !eof && at > 0 { break }
+            refuse(!eof,"excessive MP3 padding")?
+            l.done = true
+            break
+        }
+        refuse(d.len()-at < 4,"truncated MP3 header")?
+        let size = checked_size(l,d,at)?
+        if size > d.len()-at {
+            refuse(eof,"truncated MP3 frame")?
+            break
+        }
+        at += size
+        l.frames += 1
     }
+    refuse(at == 0 && !eof && !l.done,"MP3 frame too large")?
+    l.end += at
+    if eof { l.done = true }
+}
+
+/// Finalize gapless trimming only after checking the promised frame count.
+pub fn Layout.finish(mut l: Layout) -> u64 fails { Error } {
+    let frames = l.frames
+    let promised = l.promised
+    let delay = l.delay
+    let padding = l.padding
+    let first = l.first
     refuse(frames == 0, "no MP3 frames")?
     // Joined files have more frames than the first one's count, and then its padding is not at the
     // end. Some encoders count the info frame too.
@@ -139,26 +173,51 @@ fn scan(d: [u8]) -> Layout fails { Error } {
     let skip = if tagged { delay + DECODER_DELAY } else { 0 }
     let trim = if tagged && count >= frames && padding > DECODER_DELAY { padding - DECODER_DELAY } else { 0 }
     refuse(skip + trim >= frames * first.samples, "the MP3 has no sound left after trimming")?
-    Layout { start, end: at, frames, first, free, info, skip, trim }
+    l.skip = skip
+    l.trim = trim
+    (frames*first.samples-skip-trim)*first.channels*2
 }
 
-/// Decode interleaved signed 16-bit samples and remove signaled encoder padding.
-pub fn decode(data: [u8]) -> Samples fails { Error } {
-    let layout = scan(data)?
-    let h = layout.first
-    let align = h.channels * 2
-    let total = layout.frames * h.samples * align
-    refuse(total > MAX_PCM, "decoded PCM exceeds 64 MiB")?
+pub fn Layout.rate(l: Layout) -> u32 { l.first.rate.to_u32() }
+pub fn Layout.channels(l: Layout) -> u16 { l.first.channels.to_u16() }
 
-    let pcm = Vec.with_capacity<u8>(total)
-    let decoder = mp3dec.decoder_new()
-    let at = layout.start
-    for _ in 0..layout.frames {
-        let size = header(data, at, layout.free)?.size
-        decoder.frame(data[at..at + size], mut pcm)
+pub struct Reader { decoder: mp3dec.Decoder, produced: u64 }
+
+pub fn Reader.new() -> Reader { Reader { decoder: mp3dec.decoder_new(), produced: 0 } }
+
+/// Carry the Layer III reservoir, synthesis state and absolute sample position
+/// across windows. Return only complete decoded frames within the trim range.
+pub fn Reader.chunk(mut r: Reader, l: Layout, d: [u8], mut pcm: Vec<u8>) -> u64 fails { Error } {
+    pcm.clear()
+    let at = 0u64
+    let frame: Vec<u8> = []
+    let align = l.first.channels*2
+    let last = l.frames*l.first.samples-l.trim
+    while d.len()-at >= 4 {
+        let size = checked_size(l,d,at)?
+        if size > d.len()-at { break }
+        frame.clear()
+        r.decoder.frame(d[at..at+size],mut frame)
+        refuse(frame.len() != l.first.samples*align,"damaged MP3 frame")?
+        let end = r.produced+l.first.samples
+        let lo = std.num.max(l.skip,r.produced)
+        let hi = std.num.min(last,end)
+        if hi > lo { pcm.push_bytes(frame.view_of()[(lo-r.produced)*align..(hi-r.produced)*align]) }
+        r.produced = end
         at += size
     }
-    refuse(pcm.len() != total, "damaged MP3: ${pcm.len()} of $total bytes of sound")?
-    let kept = pcm.slice(layout.skip * align,total - layout.trim * align)
-    Samples { rate: h.rate.to_u32(), channels: h.channels.to_u16(), pcm: move kept }
+    refuse(at == 0,"truncated MP3 frame")?
+    at
+}
+
+pub fn decode(data: [u8]) -> Samples fails { Error } {
+    let l = begin(data)?
+    l.inspect(data[l.start..],true)?
+    let total = l.finish()?
+    refuse(total > MAX_PCM,"decoded PCM exceeds 64 MiB")?
+    let pcm = Vec.with_capacity<u8>(total)
+    let reader = Reader.new()
+    let used = reader.chunk(l,data[l.start..l.end],mut pcm)?
+    refuse(used != l.end-l.start || pcm.len() != total,"incomplete MP3")?
+    Samples { rate: l.rate(), channels: l.channels(), pcm: move pcm }
 }

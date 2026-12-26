@@ -1,6 +1,8 @@
 """Exercise large files in a temporary directory. No fixture is retained."""
 
 import hashlib
+import wave
+from array import array
 import json
 import os
 import random
@@ -67,6 +69,76 @@ def limited_write():
     resource.setrlimit(resource.RLIMIT_FSIZE, (32768, 32768))
 
 
+def long_mp3(call):
+    # Long, independently encoded VBR audio crosses many scanner and decoder
+    # windows. Use nonperiodic samples to detect one-sample skips or repeats.
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=d=360.013:r=48000:seed=65:a=0.12",
+            "-ac",
+            "2",
+            "-c:a",
+            "libmp3lame",
+            "-q:a",
+            "5",
+            "long.mp3",
+        ],
+        check=True,
+    )
+    data = Path("long.mp3").read_bytes()
+    # A legal ID3v2.4 padding tag larger than the initial probe.
+    Path("tagged.mp3").write_bytes(
+        b"ID3" + bytes([4, 0, 0, 0, 4, 0, 0]) + bytes(65536) + data
+    )
+    assert call("tagged.mp3", "long.wav")["bytes"] > 67108864
+    with wave.open("long.wav", "rb") as w:
+        assert (w.getnchannels(), w.getframerate(), w.getnframes()) == (
+            2,
+            48000,
+            17280624,
+        )
+        with subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-i", "long.mp3", "-f", "s16le", "-"],
+            stdout=subprocess.PIPE,
+        ) as ref:
+            for pos in range(0, w.getnframes(), 65536):
+                a = array("h", w.readframes(65536))
+                b = array("h", ref.stdout.read(len(a) * 2))
+                assert len(a) == len(b)
+                assert max(abs(a[i] - b[i]) for i in range(0, len(a), 113)) <= 3, pos
+            assert ref.stdout.read() == b""
+            assert ref.wait(timeout=10) == 0
+    call("long.wav", "streamed.mp3")
+    call("streamed.mp3", "roundtrip.wav")
+    with wave.open("roundtrip.wav", "rb") as w:
+        assert (w.getnchannels(), w.getframerate(), w.getnframes()) == (
+            2,
+            48000,
+            17280624,
+        )
+    call("long.wav", "partial.mp3", code=3, limited=True)
+    assert not Path("partial.mp3").exists()
+    call("long.mp3", "long.flac")
+    assert decoded_hash("long.wav") == decoded_hash("long.flac")
+    call("long.mp3", "failed.au", code=3, limited=True)
+    assert not Path("failed.au").exists()
+    Path("short.mp3").write_bytes(data[:-8192])
+    call("short.mp3", "truncated.wav", code=5)
+    assert not Path("truncated.wav").exists()
+    with open("cap.mp3", "wb") as f:
+        f.truncate(2**31 + 1)
+    assert call("plan", "cap.mp3", "cap.wav", code=3)["status"] == "too_large"
+    print(
+        "Six-minute VBR MP3, ID3, gapless trimming, independent PCM and streaming FLAC OK"
+    )
+
+
 def check(exe):
     def call(*args, code=0, limited=False):
         proc = subprocess.run(
@@ -84,6 +156,8 @@ def check(exe):
             proc.stdout,
         )
         return json.loads(proc.stdout)
+
+    long_mp3(call)
 
     src = Path("source.wav")
     checksum = large_wave(src)

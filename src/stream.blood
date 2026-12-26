@@ -67,17 +67,19 @@ fn discard_partial(path: str, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sy
 }
 
 fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: str) -> u64
-    needs { std.sys.Fs } fails { std.sys.IoError, flac.Error, std.Malformed } {
+    needs { std.sys.Fs } fails { std.sys.IoError, mp3file.Error, flac.Error, std.Malformed } {
     let stat = std.sys.Fs.stat_fd(input)?
     if stat.kind != std.sys.FileKind.File || stat != expected || stat.len > PCM_LIMIT {
         fail std.sys.io(.Invalid,"")
     }
     let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
     let size = try {
-        if src == "flac" { stream_decode(input,output,stat.len,dst)? }
+        if src == "mp3" { stream_mp3(input,output,stat.len,dst)? }
+        else if src == "flac" { stream_decode(input,output,stat.len,dst)? }
         else {
             let s = read_pcm(input,stat.len,src)?
-            if dst == "flac" { stream_flac(input,output,s,src != "wav")? }
+            if dst == "mp3" { stream_mp3_encode(input,output,s,src != "wav")? }
+            else if dst == "flac" { stream_flac(input,output,s,src != "wav")? }
             else { stream_pcm(input,output,s,src,dst)? }
         }
         if std.sys.Fs.stat_fd(input)? != stat { fail std.sys.io(.Invalid,"") }
@@ -94,7 +96,7 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
 }
 
 fn stream_audio(input: str, output: str, stat: std.sys.Stat, src: str, dst: str) -> u64
-    needs { std.sys.Fs } fails { std.sys.IoError, flac.Error, std.Malformed } {
+    needs { std.sys.Fs } fails { std.sys.IoError, mp3file.Error, flac.Error, std.Malformed } {
     let fd = std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
     let n = try {
         transfer(fd,stat,output,src,dst)?

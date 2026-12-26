@@ -99,7 +99,7 @@ fn decode_aac(track: mp4read.Audio, dst: str) -> Vec<u8>
 }
 
 fn mpeg_audio(data: [u8], src: str, dst: str) -> Vec<u8>
-    fails { std.Malformed, flac.Error, mp3file.Error, mp4read.Error, mp4write.Error, aac.Error, aacenc.Error } {
+    fails { mkvread.Error, std.Malformed, flac.Error, mp3file.Error, mp4read.Error, mp4write.Error, aac.Error, aacenc.Error } {
     if src == "mp3" {
         let decoded = mp3file.decode(data)?
         return render_s16(decoded.pcm.view_of(),decoded.rate,decoded.channels,dst)?
@@ -109,7 +109,20 @@ fn mpeg_audio(data: [u8], src: str, dst: str) -> Vec<u8>
         let fmt = flac.decode_into(data,67108864,mut samples)?
         return encode_lossy(samples.view_of(),fmt.sample_rate,fmt.channels.to_u16(),fmt.bits_per_sample.to_u16(),dst)?
     }
-    let track = if src == "aac" { mp4read.read_adts(data)? } else { mp4read.extract_audio(data)? }
+    let track = if src == "mkv" {
+        let m = mkvread.parse(data)?
+        let .Some(a) = move m.audio else { fail mkvread.Error { at: 0, reason: "no AAC audio track" } }
+        if dst != "m4a" {
+            // Raw ADTS and PCM cannot represent timeline gaps.
+            for i in 0..a.packets.len() {
+                let expected = (i*1024000+a.rate/2)/a.rate
+                if a.times_ms[i]+1 < expected || a.times_ms[i] > expected+1 {
+                    fail mkvread.Error { at: i, reason: "discontinuous audio. Choose M4A." }
+                }
+            }
+        }
+        move a
+    } else if src == "aac" { mp4read.read_adts(data)? } else { mp4read.extract_audio(data)? }
     if aac_target(dst) { return wrap_aac(track,dst)? }
     decode_aac(track,dst)?
 }

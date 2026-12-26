@@ -13,15 +13,20 @@ fn report(status: str, engine: str, output: str, bytes: u64, note: str, code: u8
 
 
 fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str) -> Vec<u8>
-    fails { svg.Error, tar.Error, xz.Error, avc.Error, avcenc.Error, mkvwrite.TrackError, mp3file.Error, mp4read.Error, mp4write.Error, aac.Error, aacenc.Error, ffv1.Error, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
+    fails { mkvread.Error, svg.Error, tar.Error, xz.Error, avc.Error, avcenc.Error, mkvwrite.TrackError, mp3file.Error, mp4read.Error, mp4write.Error, aac.Error, aacenc.Error, ffv1.Error, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
         std.compress.gzip.Error, std.compress.deflate.Error, std.compress.zstd.Error, toml.Error } {
     let b = file.view_of()
     match engine {
         "blood.archive" => archive(b,src,dst)?,
-        "blood.avc" => transcode(b,src)?,
+        "blood.avc" => if dst == "y4m" { avc_y4m(mp4read.parse(b)?)? } else { y4m_mp4(b)? },
+        "blood.matroska" => if dst == "mp4" { mkv_mp4(b)? } else { read_mkv(b)? },
+        "blood.mov" => {
+            let m = mp4read.parse(b)?
+            mp4write.mux(m.width,m.height,m.config.view_of(),m.packets.view_of(),m.times_ms.view_of(),m.frame_ns,m.audio)?
+        },
         "blood.remux" => mp4_to_mkv(b)?,
         "blood.mpeg" => mpeg_audio(b,src,dst)?,
-        "blood.ffv1" => if dst == "mkv" { write_mkv(b)? } else { read_mkv(b)? },
+        "blood.ffv1" => write_mkv(b)?,
         "blood.docx" => write_docx(file)?,
         "blood.xlsx" => write_xlsx(b,src)?,
         "blood.workbook" => read_xlsx(b,dst)?,
@@ -60,8 +65,8 @@ fn run(input: str, output: str, preview: bool) -> u8
     let engine = engine_for(src, dst)
     if engine.is_empty() { return report("unsupported", engine, output, 0, "Run convert.sh formats for supported routes.", 2)? }
     if std.sys.Fs.exists(output)? { return report("output_exists", engine, output, 0, "Choose a new path.", 4)? }
-    let streaming = engine == "blood.audio"
-    let limit = if streaming { PCM_LIMIT } else if engine == "blood.archive" || engine == "blood.avc" || engine == "blood.remux" || engine == "blood.mpeg" || engine == "blood.image" || engine == "blood.ffv1" || engine == "blood.pdf" { 67108864u64 } else { 8388608u64 }
+    let streaming = engine == "blood.audio" || streaming_mp3(src,dst)
+    let limit = if streaming { PCM_LIMIT } else if engine == "blood.matroska" || engine == "blood.mov" || engine == "blood.archive" || engine == "blood.avc" || engine == "blood.remux" || engine == "blood.mpeg" || engine == "blood.image" || engine == "blood.ffv1" || engine == "blood.pdf" { 67108864u64 } else { 8388608u64 }
     let stat = std.sys.Fs.lstat(input)?
     if stat.kind != std.sys.FileKind.File { return report("not_regular_file",engine,output,0,"Use a regular file.",3)? }
     if stat.len > limit { return report("too_large",engine,output,0,"Input limit $limit bytes.",3)? }
@@ -72,6 +77,7 @@ fn run(input: str, output: str, preview: bool) -> u8
             stream_audio(input,output,stat,src,dst)?
         } catch {
             std.sys.IoError { kind, path } => fail std.sys.io(kind,path),
+            mp3file.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
             _ => return report("invalid_or_unsupported_input",engine,output,0,note,5)?,
         }
         return report("ok",engine,output,written,note,0)?
@@ -85,6 +91,7 @@ fn run(input: str, output: str, preview: bool) -> u8
         }
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind,path),
+        mkvread.Error { reason, .. } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         mp4read.Error { reason, .. } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         mkvwrite.TrackError { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         mp4write.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,

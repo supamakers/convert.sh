@@ -1,6 +1,6 @@
 namespace convertsh
 
-pub const VERSION: str = "0.1.0-alpha.6"
+pub const VERSION: str = "0.1.0-alpha.7"
 
 fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm","ff","ico","tga"] }
 fn audio_formats() -> Vec<str> { ["wav","flac","aiff","au"] }
@@ -12,7 +12,7 @@ fn formats() -> Vec<str> {
     for name in archives() { all.push(name.clone()) }
     for name in binary() { all.push(name.clone()) }
     for name in audio_formats() { all.push(name.clone()) }
-    for name in ["pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","pgm","pbm","svg","docx","pptx","xlsx","y4m","mkv","mp3","aac","m4a","mp4"] {
+    for name in ["pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","pgm","pbm","svg","docx","pptx","xlsx","y4m","mkv","mp3","aac","m4a","mp4","mov"] {
         all.push(name.clone())
     }
     all
@@ -51,15 +51,23 @@ fn has(names: Vec<str>, name: str) -> bool {
     false
 }
 
+fn streaming_mp3(src: str, dst: str) -> bool {
+    (src == "mp3" && has(audio_formats(),dst)) || (dst == "mp3" && has(["wav","aiff","au"],src))
+}
+
 fn engine_for(src: str, dst: str) -> str {
     if src == dst { return "" }
     if has(archives(),src) && has(archives(),dst) && dst != "txz" { return "blood.archive" }
-    if dst == "mp3" && (has(audio_formats(),src) || aac_target(src) || src == "mp4") { return "blood.mpeg" }
-    if ((src == "mkv" || src == "y4m") && dst == "mp4") || (src == "mp4" && dst == "y4m") { return "blood.avc" }
-    if src == "mp4" && dst == "mkv" { return "blood.remux" }
+    if src == "mkv" && (dst == "mp4" || dst == "y4m") { return "blood.matroska" }
+    if src == "mov" && dst == "mp4" { return "blood.mov" }
+    let movie = src == "mp4" || src == "mov"
+    if (movie || src == "mkv") && (has(audio_formats(),dst) || aac_target(dst) || dst == "mp3") { return "blood.mpeg" }
+    if dst == "mp3" && (has(audio_formats(),src) || aac_target(src)) { return "blood.mpeg" }
+    if (src == "y4m" && dst == "mp4") || (movie && dst == "y4m") { return "blood.avc" }
+    if movie && dst == "mkv" { return "blood.remux" }
     if (src == "svg" || has(images(),src)) && (has(images(),dst) || dst == "pgm" || dst == "pbm") { return "blood.image" }
-    if (src == "y4m" && dst == "mkv") || (src == "mkv" && dst == "y4m") { return "blood.ffv1" }
-    if has(["mp3","aac","m4a","mp4"],src) && (has(audio_formats(),dst) || aac_target(dst)) { return "blood.mpeg" }
+    if src == "y4m" && dst == "mkv" { return "blood.ffv1" }
+    if has(["mp3","aac","m4a"],src) && (has(audio_formats(),dst) || aac_target(dst)) { return "blood.mpeg" }
     if has(audio_formats(),src) && aac_target(dst) { return "blood.mpeg" }
     if has(audio_formats(),src) && has(audio_formats(),dst) { return "blood.audio" }
     if (src == "docx" || src == "pptx") && (dst == "txt" || dst == "md") { return "blood.office" }
@@ -78,10 +86,14 @@ fn engine_for(src: str, dst: str) -> str {
 
 fn explain(engine: str, src: str, dst: str) -> str {
     if engine == "blood.mpeg" {
-        let intro = if src == "mp4" || src == "m4a" { "Extract one AAC track. Video and other tracks omitted. " } else { "" }
-        if dst == "mp3" { return "${intro}Experimental lossy MP3 at 320 kbps. Mono or stereo, 32, 44.1 or 48 kHz only. 24-bit reduced to 16. Tags omitted. 64 MiB input and PCM limits." }
+        if src == "mp3" && has(audio_formats(),dst) { return "Streaming MP3 to 16-bit mono or stereo. Input and decoded PCM each limited to 2 GiB. Leading tags and first frame must fit in 16 MiB. Tags omitted." }
+        let intro = if has(["mkv","mov","mp4","m4a"],src) { "Extract one AAC track. Video and other tracks omitted. " } else { "" }
+        if dst == "mp3" {
+            let limit = if streaming_mp3(src,dst) { "Streaming input up to 2 GiB." } else { "64 MiB input and PCM limits." }
+            return "${intro}Experimental lossy MP3 at 320 kbps. Mono or stereo, 32, 44.1 or 48 kHz only. 24-bit reduced to 16. Tags omitted. $limit"
+        }
         if aac_target(dst) {
-            let method = if src == "mp4" || aac_target(src) { "Copy AAC packets without re-encoding." } else { "Lossy AAC-LC encoding from PCM16. 24-bit inputs reduced to 16 bits." }
+            let method = if has(["mkv","mov","mp4"],src) || aac_target(src) { "Copy AAC packets without re-encoding." } else { "Lossy AAC-LC encoding from PCM16. 24-bit inputs reduced to 16 bits." }
             let tail = if dst == "aac" { " ADTS cannot retain gapless trimming." } else { "" }
             return "${intro}${method}${tail} Tags omitted. 64 MiB input limit."
         }
@@ -103,7 +115,9 @@ fn explain(engine: str, src: str, dst: str) -> str {
     }
     match engine {
         "blood.archive" => "Regular files and directories only. Paths normalized. Permissions, timestamps and metadata discarded. 4096 entries, 64 MiB archive and unpacked limit.",
-        "blood.avc" => "Silent constant-rate 8-bit YUV420 only. H.264 MP4, raw Y4M or FFV1 MKV input. No audio or metadata. 64 MiB input and raw video limit.",
+        "blood.matroska" => if dst == "mp4" { "Copy H.264 or encode FFV1 as H.264. Preserve one optional AAC-LC track. Millisecond timing. Metadata omitted. 64 MiB input limit." } else { "Decode silent constant-rate FFV1 or H.264 to YUV420. Metadata omitted. 64 MiB input and raw video limit." },
+        "blood.mov" => "Copy H.264 and optional AAC-LC into MP4. Millisecond timing. Metadata omitted. 64 MiB input limit.",
+        "blood.avc" => "Silent constant-rate 8-bit YUV420 only. H.264 MP4/MOV or raw Y4M input. No audio or metadata. 64 MiB input and raw video limit.",
         "blood.remux" => "Copy one H.264 video track and optional AAC-LC audio to MKV. Millisecond timing. Metadata omitted. 64 MiB input limit.",
         "blood.ffv1" => "Single silent FFV1 v3 video track. Progressive constant-rate 8-bit YUV420 only. Metadata omitted.",
         "blood.audio" => "Streaming PCM or FLAC. Input and decoded samples each limited to 2 GiB. Lossless 16/24-bit mono or stereo. Sample rate preserved. Metadata discarded.",

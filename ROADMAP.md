@@ -10,7 +10,8 @@ The project prioritizes trusted local files, a consistent JSON interface and nat
    - **Streaming PCM · alpha.4** — nine routes now accept WAV, AIFF and AU inputs up to 2 GiB, including frame-by-frame FLAC encoding. Coverage remains 37 labels and 146 directions.
    - **Compressed media · alpha.5** — 41 labels, 177 tested directions. MP3 decoding, AAC-LC decoding and encoding, MP4 audio extraction and H.264/AAC MP4 → MKV packet copying. The remux tests compare both tracks against the source, including presentation times.
    - **Native media, archives and graphics · alpha.6** — 49 labels, 262 tested directions. Experimental MP3 encoding, silent H.264 MP4 encoding and decoding, FFV1 MKV → MP4, streaming FLAC input, ZIP and TAR repacking, SVG rendering, ICO, TGA and farbfeld input.
-   - **Next** — improve MP3 transient handling and quality evaluation, support longer video and compressed audio with bounded memory, and preserve audio when transcoding video. Test extended recordings and more camera files.
+   - **MOV, Matroska and MP3 streaming · alpha.7** — 50 labels, 279 tested directions. MOV input, MKV and MOV audio extraction, reverse H.264 remuxing and FFV1 → H.264 with AAC retained. Seven MP3 routes stream in bounded windows. Six-minute audio and independent container fixtures are tested.
+   - **Next** — improve MP3 transient handling, stream larger AAC recordings and video containers, and test camera recordings with rotation, more audio codecs and variable timing.
 4. **Rendering and specialist formats** — expand SVG styling and text rendering, add Office layout, ebooks and 3D formats, and test interoperability on real-world archives.
 
 ## How to count support

@@ -26,8 +26,7 @@ fn y4m_mp4(data: [u8]) -> Vec<u8> fails { ffv1.Error, avcenc.Error, mp4write.Err
 }
 
 /// Decode in bitstream order. Store by presentation timestamp so B-frames land in display order.
-fn mp4_y4m(data: [u8]) -> Vec<u8> fails { mp4read.Error, avc.Error, std.Malformed } {
-    let movie = mp4read.parse(data)?
+fn avc_y4m(movie: mp4read.Movie) -> Vec<u8> fails { avc.Error, std.Malformed } {
     let w = movie.width
     let h = movie.height
     let n = movie.packets.len()
@@ -57,14 +56,4 @@ fn mp4_y4m(data: [u8]) -> Vec<u8> fails { mp4read.Error, avc.Error, std.Malforme
         out.push_bytes(pixels.view_of())
     }
     out.into_vec()
-}
-
-fn transcode(data: [u8], src: str) -> Vec<u8>
-    fails { mp4read.Error, mp4write.Error, avc.Error, avcenc.Error, ffv1.Error, std.Malformed } {
-    if src == "mp4" { return mp4_y4m(data)? }
-    if src == "mkv" {
-        let decoded = read_mkv(data)?
-        return y4m_mp4(decoded.view_of())?
-    }
-    y4m_mp4(data)?
 }

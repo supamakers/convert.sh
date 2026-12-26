@@ -201,6 +201,23 @@ def mpeg(exercise, convert, ff):
     assert len(after) == len(before)
     for c in range(2):
         assert correlation(before[c::2], after[c::2]) > 0.999
+    # Force multiple 32-frame analysis windows at a fractional byte rate.
+    # The FLAC path runs the encoder over one complete in-memory buffer.
+    ff(
+        "-f",
+        "lavfi",
+        "-i",
+        "anoisesrc=d=2.219:r=44100:seed=74:a=0.12",
+        "-c:a",
+        "pcm_s24le",
+        "window.wav",
+    )
+    for ext in ["aiff", "au", "flac"]:
+        exercise("window.wav", "window." + ext)
+    reference = exercise("window.flac", "window-flac.mp3")
+    for ext in ["wav", "au", "aiff"]:
+        assert exercise("window." + ext, "window-" + ext + ".mp3") == reference
+    assert len(samples("window-wav.mp3")) == len(samples("window.wav"))
     convert("a24x2.wav", "refused.mp3", 5)
     assert not Path("refused.mp3").exists()
     print(
@@ -306,4 +323,70 @@ def remux(exercise, convert, ff):
         assert not Path("no-copy.mkv").exists()
     print(
         "H.264 + AAC copy, B-frame order, packet hashes, decoded frames and millisecond A/V timing OK"
+    )
+
+    # Compare the native round trip and independently muxed camera-style MOV/MKV.
+    ff("-i", "av.mp4", "-c", "copy", "camera.mov")
+    ff("-i", "av.mp4", "-c", "copy", "third-party.mkv")
+    ff(
+        "-i",
+        "av.mp4",
+        "-c:v",
+        "ffv1",
+        "-level",
+        "3",
+        "-slices",
+        "4",
+        "-c:a",
+        "copy",
+        "lossless-av.mkv",
+    )
+    for source, out in [
+        ("av.mkv", "restored.mp4"),
+        ("camera.mov", "camera.mp4"),
+        ("camera.mov", "camera.mkv"),
+        ("third-party.mkv", "from-external.mp4"),
+        ("lossless-av.mkv", "transcoded.mp4"),
+    ]:
+        exercise(source, out)
+        assert video(source) == video(out), (source, out)
+        for stream in ["a:0", "v:0"]:
+            before = timeline(source, stream)
+            after = timeline(out, stream)
+            assert len(before) == len(after) > 0
+            for a, b in zip(before, after):
+                if source != "lossless-av.mkv" or stream == "a:0":
+                    assert a["data_hash"] == b["data_hash"], (source, stream)
+                assert abs(float(a["pts_time"]) - float(b["pts_time"])) <= 0.001001, (
+                    source,
+                    stream,
+                    a,
+                    b,
+                )
+    assert audio("restored.mp4") == original
+    for source in ["av.mkv", "camera.mov"]:
+        for ext in ["wav", "aiff", "au", "flac", "mp3", "aac", "m4a"]:
+            out = f"{source}-audio.{ext}"
+            exercise(source, out)
+            if ext in ("aac", "m4a"):
+                assert ff("-i", out, "-c:a", "copy", "-f", "adts", "-") == ff(
+                    "-i", "av.mp4", "-map", "0:a", "-c:a", "copy", "-f", "adts", "-"
+                )
+            else:
+                decoded = array("h", audio(out))
+                assert len(decoded) == 48048, (source, ext, len(decoded))
+                assert correlation(decoded, array("h", original[:samples])) > 0.85
+        convert(source, "discard.y4m", 5)
+        assert not Path("discard.y4m").exists()
+    ff("-i", "video-only.mp4", "-c", "copy", "silent.mov")
+    for source in ["silent.mov", "video-only.mkv"]:
+        exercise(source, source + ".y4m")
+        assert video(source) == video(source + ".y4m")
+        convert(source, "absent.m4a", 5)
+    ff("-i", "two-audio.mp4", "-map", "0", "-c", "copy", "two-audio.mkv")
+    for source in ["two-audio.mkv", "extra.mkv", "broken.mkv"]:
+        convert(source, "rejected.mp4", 5)
+        assert not Path("rejected.mp4").exists()
+    print(
+        "MOV and MKV extraction, AVC round trip, FFV1 transcoding with AAC and timeline checks OK"
     )

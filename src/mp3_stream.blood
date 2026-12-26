@@ -1,0 +1,123 @@
+namespace convertsh
+
+/// Determine the size of the trimmed PCM before writing a container header.
+/// A large leading picture tag needs a larger prefix only for the first probe.
+fn inspect_mp3(fd: std.os.Fd, length: u64, mut buffer: std.bytes.Bytes) -> mp3file.Layout
+    needs { std.sys.Fs } fails { std.sys.IoError, mp3file.Error } {
+    let prefix = std.num.min(length,65536)
+    read_block(fd,0,prefix,mut buffer)?
+    let l = try { mp3file.begin(buffer.view_of())? } catch {
+        e => {
+            if length <= prefix { fail e }
+            read_block(fd,0,std.num.min(length,16777216),mut buffer)?
+            mp3file.begin(buffer.view_of())?
+        },
+    }
+    while l.end < length && !l.done {
+        let n = std.num.min(length-l.end,262144)
+        read_block(fd,l.end,n,mut buffer)?
+        l.inspect(buffer.view_of(),l.end+n == length)?
+    }
+    move l
+}
+
+/// Reblock PCM from 576/1152-sample MP3 frames to full FLAC blocks.
+/// Only the final block can be shorter.
+fn mp3_flac_blocks(output: std.os.Fd, mut encoder: flac.Encoder, block: u64,
+    mut pending: std.bytes.Bytes, pcm: [u8], final: bool, mut packet: Vec<u8>)
+    needs { std.sys.Fs } fails { std.sys.IoError, flac.Error } {
+    let at = 0u64
+    while at < pcm.len {
+        let n = std.num.min(block-pending.len(),pcm.len-at)
+        pending.push_bytes(pcm[at..at+n])
+        at += n
+        if pending.len() == block {
+            let _ = encoder.encode_frame_into(pending.view_of(),mut packet)?
+            std.sys.Fs.write_all(output,packet.view_of())?
+            pending.clear()
+        }
+    }
+    if final {
+        if pending.len() > 0 {
+            let _ = encoder.encode_frame_into(pending.view_of(),mut packet)?
+            std.sys.Fs.write_all(output,packet.view_of())?
+        }
+        if std.sys.Fs.write_at(output,0,encoder.stream_header())? != 42 { fail std.sys.io(.Invalid,"") }
+    }
+}
+
+fn stream_mp3(input: std.os.Fd, output: std.os.Fd, length: u64, dst: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, mp3file.Error, flac.Error, std.Malformed } {
+    let buffer = std.bytes.Bytes.new()
+    let layout = inspect_mp3(input,length,mut buffer)?
+    let size = layout.finish()?
+    if size > PCM_LIMIT { fail mp3file.Error { reason: "decoded MP3 exceeds 2 GiB" } }
+    let s = pcm_span(layout.rate(),layout.channels(),16,0,size)?
+    let fmt = flac.Format { sample_rate: s.hz, channels: s.channels.to_u8(), bits_per_sample: 16 }
+    let encoder = flac.Encoder.new(fmt)?
+    let block = encoder.block_size()*s.channels.to_u64()*2
+    if dst == "flac" { std.sys.Fs.write_all(output,encoder.stream_header())? }
+    else {
+        let header = pcm_header(s,dst)?
+        std.sys.Fs.write_all(output,header.view_of())?
+    }
+    let reader = mp3file.Reader.new()
+    let at = layout.start
+    let total = 0u64
+    let pcm: Vec<u8> = []
+    let packet: Vec<u8> = []
+    let work = std.bytes.Bytes.new()
+    while at < layout.end {
+        let n = std.num.min(layout.end-at,65536)
+        read_block(input,at,n,mut buffer)?
+        at += reader.chunk(layout,buffer.view_of(),mut pcm)?
+        total += pcm.len()
+        if dst == "flac" {
+            mp3_flac_blocks(output,mut encoder,block,mut work,pcm.view_of(),at == layout.end,mut packet)?
+        } else if dst == "wav" {
+            std.sys.Fs.write_all(output,pcm.view_of())?
+        } else {
+            work.clear()
+            swap_pcm(pcm.view_of(),16,mut work)
+            std.sys.Fs.write_all(output,work.view_of())?
+        }
+    }
+    if total != size { fail std.Malformed { at } }
+}
+
+/// Preserve the analysis history across 32-frame windows, without padding
+/// interior boundaries or resetting the fractional byte count at 44.1 kHz.
+fn stream_mp3_encode(input: std.os.Fd, output: std.os.Fd, s: Pcm, big: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let stride = frame_bytes(s.hz,s.channels,s.bits)?.to_u64()
+    let count = s.size/stride
+    let out = std.bytes.Bytes.new()
+    let plan = mp3_plan(count,s.hz,s.channels,mut out)?
+    std.sys.Fs.write_all(output,out.view_of())?
+    let raw = std.bytes.Bytes.new()
+    let pcm = std.bytes.Bytes.new()
+    let first = 0u64
+    while first < plan.frames {
+        let stop = std.num.min(first+32,plan.frames)
+        let offset = if first == 0 { 0u64 } else { first*1152-1056 }
+        let end = std.num.min(count,stop*1152)
+        read_block(input,s.start+offset*stride,(end-offset)*stride,mut raw)?
+        let b = raw.view_of()
+        out.clear()
+        if !big && s.bits == 16 {
+            mp3_frames(plan,b,offset,first,stop,mut out)?
+        } else {
+            let step = s.bits.to_u64()/8
+            pcm.clear()
+            for i in 0..b.len/step {
+                let pos = i*step
+                // Keep the most significant 16 bits, in little-endian order.
+                pcm.push_byte(b[pos+1])
+                pcm.push_byte(if big { b[pos] } else { b[pos+2] })
+            }
+            mp3_frames(plan,pcm.view_of(),offset,first,stop,mut out)?
+        }
+        std.sys.Fs.write_all(output,out.view_of())?
+        first = stop
+    }
+}

@@ -126,19 +126,24 @@ fn write_granule(lines: Vec<f64>, budget: u64, mut side: BitSink, mut main: BitS
     }
 }
 
-fn encode_mp3(pcm: [u8], hz: u32, channels: u16) -> Vec<u8> fails { std.Malformed } {
+/// The frame budget and Info tag depend on the entire recording, even
+/// when only a small window of PCM is resident.
+struct Mp3Plan {
+    rate: u64, ch: u64, frames: u64, header: u64, overhead: u64, base: u64,
+    bank: Split, basis: Vec<f64>,
+}
+
+fn mp3_plan(count: u64, hz: u32, channels: u16, mut out: std.bytes.Bytes) -> Mp3Plan fails { std.Malformed } {
     let rate = hz.to_u64()
     let freq = match rate { 44100 => 0u64, 48000 => 1u64, 32000 => 2u64, _ => fail std.Malformed { at: 0 } }
     let ch = channels.to_u64()
-    if ch < 1 || ch > 2 || pcm.len == 0 || pcm.len%(ch*2) != 0 { fail std.Malformed { at: 0 } }
-    let count = pcm.len/(ch*2)
+    if ch < 1 || ch > 2 || count == 0 { fail std.Malformed { at: 0 } }
     let frames = (count+1057+1151)/1152
     let padding = frames*1152-count-528
     let header = 0xfffbe000u64 | (freq << 10) | (if ch == 1 { 192u64 } else { 0u64 })
     let overhead = if ch == 1 { 21u64 } else { 36u64 }
     let bank = split_new()
     let basis = mp3_basis()
-    let out = std.bytes.Bytes.new()
     // The Info frame records the encoder delay and end padding for gapless readers.
     out.push_u32_be(header.to_u32())
     while out.len() < overhead { out.push_byte(0) }
@@ -151,17 +156,25 @@ fn encode_mp3(pcm: [u8], hz: u32, channels: u16) -> Vec<u8> fails { std.Malforme
     for i in 0u64..12 { out.push_byte(0) }
     out.push_u24_be(((528u64 << 12) | padding).to_u32())
     while out.len() < base { out.push_byte(0) }
-    for f in 0..frames {
+    Mp3Plan { rate,ch,frames,header,overhead,base,bank: move bank,basis: move basis }
+}
+
+/// The history of each granule fits in the preceding 1056 samples.
+fn mp3_frames(p: Mp3Plan, pcm: [u8], offset: u64, first: u64, stop: u64, mut out: std.bytes.Bytes)
+    fails { std.Malformed } {
+    let rate = p.rate
+    let ch = p.ch
+    for f in first..stop {
         let size = ((f+1)*46080000)/rate - (f*46080000)/rate
         let end = out.len()+size
-        out.push_u32_be((header | ((size-base)<<9)).to_u32())
+        out.push_u32_be((p.header | ((size-p.base)<<9)).to_u32())
         let side = BitSink { data: [], bits: 0 }
         let main = BitSink { data: [], bits: 0 }
         side.put(0,if ch == 1 { 18 } else { 20 })
-        let budget = std.num.min(4095u64,(size-overhead)*8/(2*ch))
+        let budget = std.num.min(4095u64,(size-p.overhead)*8/(2*ch))
         for g in 0u64..2 {
             for c in 0..ch {
-                let lines = spectrum(bank,basis,pcm,ch,c,f*1152+g*576)
+                let lines = spectrum(p.bank,p.basis,pcm,ch,c,f*1152+g*576-offset)
                 write_granule(lines,budget,mut side,mut main)
             }
         }
@@ -170,5 +183,13 @@ fn encode_mp3(pcm: [u8], hz: u32, channels: u16) -> Vec<u8> fails { std.Malforme
         if out.len() > end { fail std.Malformed { at: f } }
         while out.len() < end { out.push_byte(0) }
     }
+}
+
+fn encode_mp3(pcm: [u8], hz: u32, channels: u16) -> Vec<u8> fails { std.Malformed } {
+    let stride = channels.to_u64()*2
+    if stride == 0 || pcm.len%stride != 0 { fail std.Malformed { at: 0 } }
+    let out = std.bytes.Bytes.new()
+    let plan = mp3_plan(pcm.len/stride,hz,channels,mut out)?
+    mp3_frames(plan,pcm,0,0,plan.frames,mut out)?
     out.into_vec()
 }
