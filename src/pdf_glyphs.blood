@@ -1,0 +1,68 @@
+namespace convertsh
+
+/// One-scalar Adobe glyph names. Delay errors on unknown names until use,
+/// since a PDF can supply differences for many unused glyphs.
+fn pdf_glyph(name: str) -> u32 {
+    if name.len() == 1 {
+        let c = name.byte(0)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { return c.to_u32() }
+    }
+    if (name.starts_with("uni") && name.len() == 7) || (name.starts_with("u") && name.len() >= 5 && name.len() <= 7) {
+        let pos = if name.starts_with("uni") { 3u64 } else { 1u64 }
+        let cp = 0u32
+        for i in pos..name.len() {
+            let c = name.byte(i)
+            cp *= 16
+            if c >= '0' && c <= '9' { cp += (c-'0').to_u32() }
+            else if c >= 'A' && c <= 'F' { cp += (c-'A').to_u32()+10 }
+            else { return 0x110000 }
+        }
+        if cp < 32 || (cp >= 127 && cp <= 159) || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff { return 0x110000 }
+        return cp
+    }
+    match name {
+        "space" => 32, "ampersand" => 38, "less" => 60, "greater" => 62, "hyphen" => 45,
+        "zero" => 48, "one" => 49, "two" => 50, "three" => 51, "four" => 52,
+        "five" => 53, "six" => 54, "seven" => 55, "eight" => 56, "nine" => 57,
+        "period" => 46, "comma" => 44, "colon" => 58, "semicolon" => 59, "slash" => 47,
+        "Euro" => 0x20ac, "sterling" => 0xa3, "yen" => 0xa5, "bullet" => 0x2022,
+        "ellipsis" => 0x2026, "endash" => 0x2013, "emdash" => 0x2014, "trademark" => 0x2122,
+        "quotedblleft" => 0x201c, "quotedblright" => 0x201d, "quoteright" => 0x2019, "quoteleft" => 0x2018,
+        "copyright" => 0xa9, "registered" => 0xae, "fi" => 0xfb01, "fl" => 0xfb02,
+        "eacute" => 0xe9, "Eacute" => 0xc9, "agrave" => 0xe0, "germandbls" => 0xdf,
+        "adieresis" => 0xe4, "odieresis" => 0xf6, "udieresis" => 0xfc, "ntilde" => 0xf1,
+        _ => 0x110000,
+    }
+}
+
+fn pdf_differences(data: [u8],mut doc: pdf.Doc,id: pdf.ObjId,mut glyphs: [u32],mut budget: u64)
+    fails { pdf.Error,std.Malformed } {
+    let array = pdf.resolve_obj(data,mut doc,id)?
+    let .Array { start,len } = pdf.arena_get(doc.arena,array) else { fail std.Malformed { at:0 } }
+    let n = len.to_u64()
+    if n > budget || n > 512 { fail std.Malformed { at:n } }
+    budget -= n
+    let code = 256u64
+    let pending = false
+    for i in start.to_u64()..start.to_u64()+n {
+        let item = doc.arena.items()[i]
+        match pdf.arena_get(doc.arena,item) {
+            .Int(k) => {
+                if pending || k < 0 || k > 255 { fail std.Malformed { at:i } }
+                code = k.to_u64()
+                pending = true
+            },
+            .Name(span) => {
+                if span.len > 128 || code > 255 || glyphs[code] != 0 { fail std.Malformed { at:i } }
+                let name = pdf.span_to_str_lossy(data,doc.arena.pool(),doc.objstm_pool.view_of(),span)
+                // Line endings and synthesized inter-word spaces cannot be distinguished from codes.
+                if code < 32 || (code == 32 && name != "space") { fail std.Malformed { at:i } }
+                glyphs[code] = pdf_glyph(name)
+                code += 1
+                pending = false
+            },
+            _ => fail std.Malformed { at:i },
+        }
+    }
+    if pending { fail std.Malformed { at:n } }
+}

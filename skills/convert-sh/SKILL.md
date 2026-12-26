@@ -1,6 +1,6 @@
 ---
 name: convert-sh
-description: Convert local files offline with the native convert.sh CLI. Use for supported-route checks, images, OBJ/STL/OFF meshes, archives, audio and video including HEVC, VP9, AV1 and Opus, subtitles, EPUB, Office documents, text PDFs, Markdown, structured data and byte encodings.
+description: Convert local files offline with the native convert.sh CLI. Use for supported-route checks, images, OBJ, STL, OFF, PLY and GLB meshes, archives, audio and video including HEVC, VP9, AV1 and Opus, subtitles, EPUB, FB2, OpenDocument, Office documents, text PDFs, Markdown, structured data and byte encodings.
 ---
 
 # convert.sh
@@ -16,25 +16,32 @@ If the command is missing, check the user's local convert.sh distribution for `d
 
 On `unsupported` or `unknown_format`, report available alternatives. On `output_exists`, choose an unused sibling name if the destination is flexible. On input or I/O errors, fix the cause before retrying. Do not silently use a cloud converter or an external engine.
 
-Use trusted local files. PDF extraction is basic and cannot OCR scans. Check extracted text for readability. For CSV or TSV to JSON, keys come from the first row and all field values are strings. JSON to JSONL requires a top-level array. Use an explicit `.bin` file for raw bytes.
+Use trusted local files. PDF extraction is basic and cannot OCR scans. Check extracted text for readability. For CSV or TSV to JSON, keys come from the first row and all field values are strings. JSON to JSONL requires a top-level array. Use an explicit `.bin` file for raw bytes. XZ is input only.
+
+- Export JSON arrays or JSONL to CSV, TSV or XLSX when all records have the same unique nonblank keys and scalar values. The first record sets column order. Null becomes empty. Choose XLSX to keep formulas as literal strings.
+- Use SRT or VTT → TXT for a transcript without timings, or JSONL for one object per cue with `cue`, `start_ms`, `end_ms` and `text`. Use simple full timestamps.
 
 ## Images and archives
 
 - To select a GIF, WebP or APNG still, use `convert.sh animation.gif still.png --frame 3`. Frame numbers start at 1. Use the same option with `plan`. Still outputs default to frame 1. For PNG input and PNG output, use an explicit frame number and a different output path. For all frames, choose ZIP output and read `manifest.json` for the ordered PNG files, delay in milliseconds and loop count. Limit exports to 4,095 frames and 64 MiB of PNG files and ZIP output.
-- GIF → WebP, GIF → APNG, WebP → APNG and .apng → WebP keep animation by default. Add `--frame N` for a single frame. Use .apng as the source suffix for animated WebP output. A .png source produces a still. WebP uses millisecond timing. GIF output is a still. WebP counts total plays and GIF counts repeats after the first play. A finite loop value may therefore change by one.
+- GIF, WebP and .apng preserve animation when converting to either of the other two formats. Add `--frame N` for a single frame. Use .apng as the source suffix for animated WebP output. A .png source produces a still. WebP uses millisecond timing. Animated GIF requires binary transparency, up to 256 exact colors per frame and 10 ms timing resolution. Reserve a palette slot on the first frame for transparency. Prefer APNG or WebP for true color. WebP counts total plays and GIF counts repeats after the first play. A finite loop value may therefore change by one.
 - Animated PNG accepts .apng or .png. A separate fallback poster is excluded. For exact timing use `delay_num / delay_den` seconds in the ZIP manifest. A static PNG yields a single frame.
 - Read one PBM (P1/P4) or PGM (P2/P5) per file. PAM (P7) supports gray and RGB with optional alpha. PAM writes RGBA8. PGM and PAM samples are scaled to 8 bits. Keep the source when precision matters.
 - TIFF (.tif or .tiff) defaults to the first page. Use `convert.sh scan.tif second.png --page 2` or choose ZIP without a selector for all pages. Read the ordered `pages` array in `manifest.json`. Tiled images, CMYK, YCbCr, BigTIFF, JPEG and fax compression in TIFF are unsupported.
 - Frame, page and sheet selectors are one-based. Planning cannot confirm an item exists. On `selection_out_of_range`, read the available range in `note`. Never silently substitute another item.
 - JPEG and TIFF orientation is applied automatically. TIFF output is one 8-bit RGB or RGBA image with lossless Deflate compression. Original profiles and tags are omitted.
-- SVG renders at its intrinsic size. Check the result visually. Simple tag, class and ID rules and plain ASCII labels are supported. A built-in 5×7 font replaces the original typeface. Embedded images, scripts, advanced CSS and effects are unsupported. ICO uses a single PNG up to 256 × 256. TGA must be uncompressed true color. Farbfeld input loses 16-bit precision. Avoid opaque-only outputs for transparent images.
-- For 3D geometry, convert between OBJ, OFF and STL. Use triangles or convex planar quads. STL output is binary. Check scale and winding. Materials, textures, colors and original normals are discarded. Limit input to 8 MiB and 200,000 triangles.
+- SVG renders at its intrinsic size. Check the result visually. Simple tag, class and ID rules, bold, italic, spacing, ASCII, precomposed Latin accents, Greek and Russian letters are supported. Review all text. Complex shaping is unavailable. A built-in 5×7 font replaces the original typeface. Embedded images, scripts, advanced CSS and effects are unsupported. ICO uses a single PNG up to 256 × 256. TGA must be uncompressed true color. Farbfeld input loses 16-bit precision. Avoid opaque-only outputs for transparent images.
+- For 3D geometry, convert between OBJ, OFF, PLY and STL, or export any to an indexed GLB. GLB is output only. Use triangles or convex planar quads. STL output is binary. Check scale and winding. Materials, textures, colors and original normals are discarded. Limit input to 8 MiB and 200,000 triangles.
+- For an archive inventory, use `convert.sh archive.zip listing.json`. Read the array of normalized paths, byte counts and directory flags. The converter checks the full archive in memory.
 - Repack regular files and directories between ZIP, TAR, TGZ and TZST. TXZ is input only. Recognize .tar.gz, .tar.zst and .tar.xz as compound suffixes. For example, use `convert.sh plan "bundle.zip" --to tar.gz`. No files are extracted. Permissions, times and metadata are lost. Links, unsafe paths and conflicts are refused. Limits are 4,096 entries and 64 MiB for each archive or expanded representation. Keep the original.
 
 ## Documents
 
-- For EPUB, prefer JSONL for citations. Preserve the one-based chapter number and internal path. The reader uses linear XHTML items in spine order, skips navigation and scripts, and drops styles and images. Encrypted books are unsupported. TXT → EPUB makes one reflowable chapter with a generic title, unspecified language and fixed build date. For a navigable book, use Markdown → EPUB with `# ` headings at chapter boundaries. Inline markup and links remain literal. Use an 8 MiB input limit.
+- For EPUB, prefer JSONL for citations. Preserve the one-based chapter number and internal path. The reader uses linear XHTML items in spine order, skips navigation and scripts, and drops styles and images. Encrypted books are unsupported. TXT → EPUB makes one reflowable chapter with a generic title, unspecified language and fixed build date. For a navigable book, use Markdown → EPUB with `# ` headings at chapter boundaries. Lists, emphasis, quotes and code are supported. Link targets and images are omitted. Use EPUB → HTML for a filtered document with one section per chapter. Use an 8 MiB input limit.
 
+- Use uncompressed UTF-8 FB2 → TXT, Markdown or HTML. The export includes note bodies. Images, links and metadata are omitted.
+- Use ODT or ODP → TXT or Markdown for OpenDocument. Tables and lists are flattened. Speaker notes and annotations are skipped.
+- Use DOCX, PPTX or PDF → HTML for headings, explicit Word page breaks, slide sections or page text. Treat positioning as approximate. PDF follows content order.
 - Prefer PDF → JSONL when the agent needs citations. Keep the one-based `page` number with each `text` value. Empty pages may be present. Check multi-column reading order and unusual fonts. Uniform named WinAnsi and MacRoman encodings are supported. If the result is `no_usable_text`, report that the file has no extractable text.
 - DOCX and PPTX → Markdown or TXT extract paragraphs and tables. Markdown treats the first row as a header and TXT separates cells with tabs. Check slide order and flag missing visuals, nested layout or notes. TXT → DOCX writes plain paragraphs.
 - XLSX → JSON preserves worksheet names and rows as strings in `sheets`. Hidden sheets and cells may be included. Check scope before sharing any extracted values. Dates may be serial numbers. Formula results can be stale.
@@ -42,6 +49,10 @@ Use trusted local files. PDF extraction is basic and cannot OCR scans. Check ext
 - CSV or TSV → XLSX creates one sheet with literal text cells. Preserve leading zeros. Check fields starting with formula syntax before opening delimited text in spreadsheet software.
 
 ## Media
+
+- For short videos, use `convert.sh clip.mp4 preview.png --frame 12`. PNG and JPEG default to frame 1. WebP and APNG include all frames. Use `--frame N` for a still WebP, or ZIP for numbered PNG files and frame timing in `manifest.json`. Audio is omitted. Frame exports assume limited-range BT.601. Check colors.
+- Use constant-rate 8-bit YUV420 with H.264 MP4/MOV, H.264 or FFV1 MKV, WebM, IVF, timed raw HEVC or Y4M. Even a single frame requires the clip and its decoded Y4M to fit 64 MiB each. Limit clips to 4,095 frames and 4,096 pixels per side.
+- MP3, ADTS AAC and AAC-LC tracks in MP4, MOV, M4A and MKV can be transcoded to lossy Opus. Use mono or stereo at 44.1 or 48 kHz. Input and decoded audio must each fit 64 MiB. For AAC preservation use M4A.
 
 - Use MP4, MOV or MKV → M4A to extract a single AAC-LC track without re-encoding. Video is omitted. Raw AAC uses ADTS and loses gapless trimming. For MKV timing gaps prefer M4A. Audio extraction accepts AAC-only MKV or AAC with one video track. MP4 and MOV must be nonfragmented.
 - For H.264 or HEVC with optional AAC-LC, use MP4 ↔ MKV or MOV → MP4/MKV to copy tracks. MKV → MP4 also accepts FFV1 v3 video and encodes it as H.264 while retaining an optional AAC-LC track. Use a finite MKV with unlaced blocks, millisecond timing and one video track. Extra tracks may cause refusal. Check audio alignment, especially when a reader exposes encoder delay.

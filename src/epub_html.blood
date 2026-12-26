@@ -1,0 +1,69 @@
+namespace convertsh
+
+/// Rebuild a small structural XHTML vocabulary for both exports and
+/// rendered Markdown. No source attributes, resource URLs, or markup
+/// copied verbatim. Keep the text inside links, including nested emphasis.
+fn ebook_markup(mut p: Part,mut out: std.bytes.Bytes,limit: u64) -> bool
+    fails { xml.Error,std.Malformed,SheetError } {
+    let visible = false
+    let body = false
+    let skip = 0u64
+    let text = std.bytes.Bytes.new()
+    while p.read()? is .Some(t) {
+        if out.len() > limit { fail SheetError.Limit }
+        let b = p.scan.buffer()
+        if !body {
+            if p.stack.len() == 2 && t.kind is .StartTag && t.named(b,"body") { body = true }
+            continue
+        }
+        if skip > 0 {
+            if t.kind is .EndTag && p.stack.len() < skip { skip = 0 }
+            continue
+        }
+        if t.kind is .Text || t.kind is .Cdata {
+            text.clear()
+            text_token(t,b,mut text)
+            let value = text.to_str()?
+            if !value.trim().is_empty() { visible = true }
+            literal(mut out,value,false)?
+            continue
+        }
+        let tag = std.text.from_utf8_slice(t.local(b))?
+        if tag == "body" && t.kind is .EndTag && p.stack.len() == 1 { body = false; continue }
+        if t.kind is .StartTag || t.kind is .EmptyTag {
+            if t.attr(b,"hidden").is_some() || attr(t,b,"aria-hidden") == "true" ||
+                tag == "script" || tag == "style" || tag == "nav" || tag == "svg" ||
+                tag == "iframe" || tag == "object" || tag == "template" || tag == "head" {
+                if t.kind is .StartTag { skip = p.stack.len() }
+                continue
+            }
+        }
+        match tag {
+            "br" | "hr" => if !(t.kind is .EndTag) { out.push_str("<$tag/>") },
+            "p" | "div" | "section" | "article" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" |
+            "blockquote" | "ol" | "ul" | "li" | "dl" | "dt" | "dd" | "pre" | "code" |
+            "b" | "i" | "em" | "strong" | "sub" | "sup" | "del" | "s" | "u" |
+            "table" | "caption" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" => {
+                if !(t.kind is .EndTag) { out.push_str("<$tag>") }
+                if !(t.kind is .StartTag) { out.push_str("</$tag>") }
+            },
+            _ => (),
+        }
+    }
+    if out.len() > limit { fail SheetError.Limit }
+    visible
+}
+
+fn ebook_markdown(source: str,mut out: std.bytes.Bytes) fails { xml.Error,std.Malformed,SheetError } {
+    // CommonMark's XML-compatible void tags keep the generated fragment
+    // parseable by the same bounded scanner as external chapter files.
+    let html = md.to_html_with(source,md.Options.commonmark())
+    if html.len() > 16777216 { fail SheetError.Limit }
+    let scan = xml.Scanner.new()
+    scan.try_push(b"<html><body>")?
+    scan.try_push(html)?
+    scan.try_push(b"</body></html>")?
+    scan.finish()
+    let p = Part { scan:move scan,stack:[],root:"html",started:false }
+    let _ = ebook_markup(mut p,mut out,16777000)?
+}

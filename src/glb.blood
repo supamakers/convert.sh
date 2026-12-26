@@ -1,0 +1,41 @@
+namespace convertsh
+
+/// One indexed triangle primitive, no external buffers, node transforms or
+/// coordinate conversions. The JSON bounds describe the actual float32 buffer.
+fn glb_start(m: SurfaceMesh, mut out: std.bytes.Bytes) {
+    let nv = m.points.len()
+    let ni = m.faces.len()*3
+    let positions = nv*12
+    let indices = ni*4
+    let binary = positions+indices
+    let lo = m.points[0].single()
+    let hi = lo
+    for point in m.points {
+        let p = point.single()
+        lo.x = std.f64.min(lo.x,p.x)
+        lo.y = std.f64.min(lo.y,p.y)
+        lo.z = std.f64.min(lo.z,p.z)
+        hi.x = std.f64.max(hi.x,p.x)
+        hi.y = std.f64.max(hi.y,p.y)
+        hi.z = std.f64.max(hi.z,p.z)
+    }
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"convert.sh\"},")
+    json.push_str("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],")
+    json.push_str("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"mode\":4}]}],")
+    json.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":$nv,\"type\":\"VEC3\",")
+    json.push_str("\"min\":[${lo.x},${lo.y},${lo.z}],\"max\":[${hi.x},${hi.y},${hi.z}]},")
+    json.push_str("{\"bufferView\":1,\"componentType\":5125,\"count\":$ni,\"type\":\"SCALAR\"}],")
+    json.push_str("\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":$positions,\"target\":34962},")
+    json.push_str("{\"buffer\":0,\"byteOffset\":$positions,\"byteLength\":$indices,\"target\":34963}],")
+    json.push_str("\"buffers\":[{\"byteLength\":$binary}]}")
+    while json.len()%4 != 0 { json.push_byte(32) }
+    out.push_str("glTF")
+    out.push_u32_le(2)
+    out.push_u32_le((28+json.len()+binary).to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_str("JSON")
+    out.push_bytes(json.view_of())
+    out.push_u32_le(binary.to_u32())
+    out.push_bytes(b"BIN\x00")
+}

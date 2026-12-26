@@ -14,8 +14,8 @@ fn pdf_entries(doc: pdf.Doc,id: pdf.ObjId,mut budget: u64) -> (u64,u64) fails { 
 
 /// The extractor exposes byte runs without font identifiers. Only transcode
 /// when all declared fonts agree, including any inherited page resources.
-/// Graphics-state font overrides or custom differences prevent that inference.
-fn pdf_encoding(data: [u8],mut doc: pdf.Doc,page: pdf.PageInfo,mut budget: u64)
+/// Custom differences require one font and a named single-byte base encoding.
+fn pdf_encoding(data: [u8],mut doc: pdf.Doc,page: pdf.PageInfo,mut glyphs: [u32],mut budget: u64)
     -> PdfEncoding fails { pdf.Error, std.Malformed } {
     let .Some(r) = page.inh_resources else { return .Unknown }
     let resources = pdf.resolve_obj(data,mut doc,r)?
@@ -34,21 +34,39 @@ fn pdf_encoding(data: [u8],mut doc: pdf.Doc,page: pdf.PageInfo,mut budget: u64)
     let fonts = pdf.resolve_obj(data,mut doc,table)?
     let (start,n) = pdf_entries(doc,fonts,mut budget)?
     let encoding = PdfEncoding.Unknown
+    let uncertain = false
     for i in start..start+n {
         let entry = doc.arena.entries()[i].val
         let font = pdf.resolve_obj(data,mut doc,entry)?
         let _ = pdf_entries(doc,font,mut budget)?
-        let .Some(id) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),font,"Encoding") else { return .Unknown }
+        let .Some(id) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),font,"Encoding") else { uncertain = true; continue }
         let code = pdf.resolve_obj(data,mut doc,id)?
+        let custom = false
+        if pdf.arena_get(doc.arena,code) is .Dict { .. } {
+            let _ = pdf_entries(doc,code,mut budget)?
+            let base = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),code,"BaseEncoding")
+            if pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),code,"Differences") is .Some(diff) {
+                if n != 1 { fail std.Malformed { at:i } }
+                custom = true
+                pdf_differences(data,mut doc,diff,mut glyphs,mut budget)?
+                if base.is_none() { fail std.Malformed { at:i } }
+            }
+            let .Some(name) = base else { uncertain = true; continue }
+            code = pdf.resolve_obj(data,mut doc,name)?
+        }
         let current = if pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),code,"WinAnsiEncoding") {
             PdfEncoding.WinAnsi
         } else if pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),code,"MacRomanEncoding") {
             PdfEncoding.MacRoman
-        } else { return .Unknown }
-        if i > start && current != encoding { return .Unknown }
+        } else {
+            if custom { fail std.Malformed { at:i } }
+            uncertain = true
+            continue
+        }
+        if i > start && current != encoding { uncertain = true }
         encoding = current
     }
-    encoding
+    if uncertain { PdfEncoding.Unknown } else { encoding }
 }
 
 /// ISO 32000-1, Annex D. WinAnsi unused high codes map to a bullet.
@@ -78,7 +96,7 @@ const MAC_ROMAN: [u32;128] = [
     0x00af,0x02d8,0x02d9,0x02da,0x00b8,0x02dd,0x02db,0x02c7,
 ]
 
-fn pdf_utf8(raw: [u8],encoding: PdfEncoding,remaining: u64) -> str fails { std.Malformed } {
+fn pdf_utf8(raw: [u8],encoding: PdfEncoding,glyphs: [u32],remaining: u64) -> str fails { std.Malformed } {
     if encoding == PdfEncoding.Unknown { return std.text.from_utf8_slice(raw)? }
     let out = std.bytes.Bytes.new()
     for i in 0..raw.len {
@@ -86,6 +104,9 @@ fn pdf_utf8(raw: [u8],encoding: PdfEncoding,remaining: u64) -> str fails { std.M
         let cp = c.to_u32()
         if encoding == PdfEncoding.WinAnsi && c >= 127 && c < 160 { cp = WIN_ANSI[c.to_u64()-127] }
         if encoding == PdfEncoding.MacRoman && c >= 128 { cp = MAC_ROMAN[c.to_u64()-128] }
+        let custom = glyphs[c.to_u64()]
+        if custom > 0x10ffff { fail std.Malformed { at:i } }
+        if custom > 0 { cp = custom }
         let _ = out.push_scalar(cp)
         if out.len() > remaining { fail std.Malformed { at: i } }
     }

@@ -1,6 +1,6 @@
 namespace convertsh
 
-pub const VERSION: str = "0.1.0-alpha.14"
+pub const VERSION: str = "0.1.0-alpha.15"
 
 fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm","ff","ico","tga","tiff","pgm","pbm","pam"] }
 fn audio_formats() -> Vec<str> { ["wav","flac","aiff","au"] }
@@ -12,7 +12,7 @@ fn formats() -> Vec<str> {
     for name in archives() { all.push(name.clone()) }
     for name in binary() { all.push(name.clone()) }
     for name in audio_formats() { all.push(name.clone()) }
-    for name in ["pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","svg","apng","docx","pptx","xlsx","y4m","mkv","mp3","aac","m4a","mp4","mov","webm","ivf","opus","hevc","epub","obj","stl","off"] {
+    for name in ["pdf","txt","csv","tsv","json","jsonl","md","html","toml","srt","vtt","svg","apng","docx","pptx","xlsx","y4m","mkv","mp3","aac","m4a","mp4","mov","webm","ivf","opus","hevc","epub","obj","stl","off","ply","glb","xz","odt","odp","fb2"] {
         all.push(name.clone())
     }
     all
@@ -68,9 +68,17 @@ fn streams_aac(src: str, dst: str) -> bool {
 
 fn engine_for(src: str, dst: str) -> str {
     if src == dst { return "" }
-    if has(["obj","stl","off"],src) && has(["obj","stl","off"],dst) { return "blood.mesh" }
+    if has(["odt","odp"],src) && has(["txt","md"],dst) { return "blood.office" }
+    if src == "fb2" && has(["txt","md","html"],dst) { return "blood.fb2" }
+    if has(["obj","stl","off","ply"],src) && has(["obj","stl","off","ply","glb"],dst) { return "blood.mesh" }
+    if frame_source(src) && has(["png","jpeg","webp","apng","zip"],dst) { return "blood.frames" }
+    if dst == "opus" && has(["aac","m4a","mp4","mov","mkv"],src) { return "blood.aacopus" }
+    if src == "mp3" && dst == "opus" { return "blood.mp3opus" }
+    if has(["json","jsonl"],src) && has(["xlsx","csv","tsv"],dst) { return "blood.objects" }
+    if has(archives(),src) && dst == "json" { return "blood.archive" }
+    if src == "xz" && has(binary(),dst) { return "blood.bytes" }
     if dst == "apng" && (src == "gif" || src == "webp") { return "blood.image" }
-    if (has(["txt","md"],src) && dst == "epub") || (src == "epub" && has(["txt","md","json","jsonl","docx"],dst)) { return "blood.epub" }
+    if (has(["txt","md"],src) && dst == "epub") || (src == "epub" && has(["txt","md","json","jsonl","docx","html"],dst)) { return "blood.epub" }
     if (src == "webm" && dst == "mkv") || (src == "mkv" && dst == "webm") { return "blood.webcopy" }
     if (src == "webm" || src == "ivf") && dst == "mp4" { return "blood.webmp4" }
     if has(["mp4","mov","mkv"],src) && dst == "hevc" { return "blood.annex" }
@@ -93,21 +101,31 @@ fn engine_for(src: str, dst: str) -> str {
     if has(["mp3","aac","m4a"],src) && (has(audio_formats(),dst) || aac_target(dst)) { return "blood.mpeg" }
     if has(audio_formats(),src) && aac_target(dst) { return "blood.mpeg" }
     if has(audio_formats(),src) && has(audio_formats(),dst) { return "blood.audio" }
-    if (src == "docx" || src == "pptx") && (dst == "txt" || dst == "md") { return "blood.office" }
+    if (src == "docx" || src == "pptx") && has(["txt","md","html"],dst) { return "blood.office" }
     if src == "txt" && dst == "docx" { return "blood.docx" }
     if (src == "csv" || src == "tsv") && dst == "xlsx" { return "blood.xlsx" }
     if src == "xlsx" && has(["csv","tsv","json","jsonl"],dst) { return "blood.workbook" }
-    if src == "pdf" && has(["txt","md","json","jsonl"],dst) { return "blood.pdf" }
+    if src == "pdf" && has(["txt","md","json","jsonl","html"],dst) { return "blood.pdf" }
     if src == "md" && dst == "html" { return "blood.markdown" }
     if src == "toml" && dst == "json" { return "blood.toml" }
     if (src == "jsonl" && dst == "json") || (src == "json" && dst == "jsonl") { return "blood.json" }
     if (src == "csv" || src == "tsv") && (dst == "csv" || dst == "tsv" || dst == "json" || dst == "jsonl") { return "blood.table" }
-    if (src == "srt" && dst == "vtt") || (src == "vtt" && dst == "srt") { return "blood.captions" }
+    if has(["srt","vtt"],src) && has(["srt","vtt","txt","json","jsonl"],dst) { return "blood.captions" }
     if has(binary(),src) && has(binary(),dst) { return "blood.bytes" }
     ""
 }
 
 fn explain(engine: str, src: str, dst: str,selected: u64) -> str {
+    if engine == "blood.frames" {
+        let source = if src == "mp4" || src == "mov" { "H.264 only. " } else if src == "mkv" { "H.264 or FFV1 only. " } else { "" }
+        let mode = if dst == "zip" { "All frames as PNG with fps and timing in manifest.json." }
+            else if selected == 0 && (dst == "webp" || dst == "apng") { "All frames, one play. Cumulative timestamps rounded to milliseconds." }
+            else if dst == "jpeg" { "Display frame ${std.num.max(1,selected)}. Lossy JPEG." } else { "Display frame ${std.num.max(1,selected)}." }
+        return "$source$mode No audio. Assumes limited-range BT.601, 8-bit YUV420. 4095 frames, 64 MiB input and decoded Y4M."
+    }
+    if engine == "blood.mp3opus" || engine == "blood.aacopus" {
+        return "Lossy Opus transcode. One MP3 or AAC-LC track at 44.1 or 48 kHz, mono or stereo. 64 MiB input and decoded PCM limits. Video and metadata omitted."
+    }
     if engine == "blood.mpeg" {
         if src == "mp3" && has(audio_formats(),dst) { return "Streaming MP3 to 16-bit mono or stereo. Input and decoded PCM each limited to 2 GiB. Leading tags and first frame must fit in 16 MiB. Tags omitted." }
         let intro = if has(["mkv","mov","mp4","m4a"],src) { "Extract one AAC track. Video and other tracks omitted. " } else { "" }
@@ -152,6 +170,9 @@ fn explain(engine: str, src: str, dst: str,selected: u64) -> str {
     }
     if engine == "blood.hevc" { return "Raw H.265 Annex B with frame timing. Silent Y4M. HEVC encoding is lossy. 64 MiB limit." }
     if engine == "blood.image" {
+        if dst == "gif" && selected == 0 && (src == "apng" || src == "webp") {
+            return "Animated GIF with cumulative timing rounded to 10 ms. Binary alpha and exact per-frame palettes only. Use --frame N for a still. 4095 frames and 64 MiB output."
+        }
         if dst == "apng" {
             if selected > 0 { return "Single composited frame $selected in APNG. One-based indexing." }
             return "Lossless animated PNG. Preserve frames, durations and play count where representable. Up to 4095 frames and 64 MiB output."
@@ -187,25 +208,29 @@ fn explain(engine: str, src: str, dst: str,selected: u64) -> str {
         return "${common}${extra}"
     }
     match engine {
-        "blood.archive" => "Regular files and directories only. Paths normalized. Permissions, timestamps and metadata discarded. 4096 entries, 64 MiB archive and unpacked limit.",
+        "blood.objects" => "Uniform JSON objects in first-row key order. Scalars become text, null becomes empty. Check formula-like text before opening CSV or TSV.",
+        "blood.archive" => if dst == "json" { "Validated file and directory list with normalized paths and byte counts. Contents omitted. Up to 4096 entries and 64 MiB." } else { "Regular files and directories only. Paths normalized. Permissions, timestamps and metadata discarded. 4096 entries, 64 MiB archive and unpacked limit." },
         "blood.matroska" => if dst == "mp4" { "Stream H.264 or HEVC unchanged, or encode FFV1 as H.264. Preserve quarter turns and one optional AAC-LC track. Millisecond timing. Metadata omitted. 2 GiB limit." } else { "Stream silent constant-rate FFV1, H.264 or HEVC to YUV with quarter turns applied. Other metadata omitted. 2 GiB input and raw video limit." },
         "blood.mov" => "Stream H.264 or HEVC and optional AAC-LC into MP4. Preserve quarter turns. Millisecond timing. Other metadata omitted. 2 GiB limit.",
         "blood.avc" => "Silent constant-rate video. H.264 or HEVC MP4/MOV to Y4M with quarter turns applied up to 2 GiB. Y4M to lossy H.264 up to 64 MiB.",
         "blood.remux" => "Copy one H.264 or HEVC video track and optional AAC-LC audio to MKV. Preserve quarter turns. Millisecond timing. Metadata omitted. Streaming up to 2 GiB input.",
         "blood.ffv1" => "Streaming up to 2 GiB input. Single silent FFV1 v3 video track. Progressive constant-rate 8-bit YUV420 only. Metadata omitted.",
         "blood.audio" => "Streaming PCM or FLAC. Input and decoded samples each limited to 2 GiB. Lossless 16/24-bit mono or stereo. Sample rate preserved. Metadata discarded.",
-        "blood.mesh" => "Triangle geometry only. Single-precision coordinates and winding. STL output is binary. Materials and textures omitted. 8 MiB input.",
-        "blood.office" => "Text and tables in document or slide order. Images, notes and page layout omitted. No OCR.",
+        "blood.fb2" => "FictionBook XML body text. Styles, metadata, links and embedded media omitted. 8 MiB input.",
+        "blood.mesh" => "Triangle geometry only. Binary STL and PLY, or indexed GLB geometry. No materials, textures or unit conversion. 8 MiB input.",
+        "blood.office" => if src == "odt" || src == "odp" { "OpenDocument text in XML order. No layout, images or notes." } else if dst == "html" { "Structural HTML with headings, tables and page or slide sections. Approximate layout. Images and notes omitted." } else { "Text and tables in document or slide order. Images, notes and page layout omitted. No OCR." },
         "blood.docx" => "Plain UTF-8 text to Word. One paragraph per line.",
         "blood.xlsx" => "One worksheet with literal text cells. All rows must have equal width.",
         "blood.workbook" => if selected > 0 { "Worksheet $selected in workbook order, counting hidden sheets. Raw values and cached formulas only. Dates may be serial numbers. JSONL requires unique nonempty headers." } else if dst == "json" { "All worksheets including hidden sheets as named arrays of string rows. Raw values and cached formulas only. Dates may be serial numbers." } else { "One worksheet only. Use --sheet N to select. Raw values and cached formulas. Dates may be serial numbers. JSONL requires unique nonempty headers. CSV and TSV preserve formula-like text." },
-        "blood.epub" => if src == "md" { "EPUB 3 chapters at # headings. Plain paragraphs and ATX headings only. Inline markup stays literal. No external resources." } else if dst == "epub" { "Plain UTF-8 text to one reflowable EPUB 3 chapter. Generic title and unspecified language." } else { "Linear XHTML chapters in spine order. Images, styling, navigation and scripts omitted. No encrypted books." },
-        "blood.pdf" => "Raw text in page order. JSON and JSONL include page numbers. No OCR or full font mapping. Review extracted text.",
+        "blood.epub" => if src == "md" { "EPUB 3 chapters at # headings. Basic headings, lists, quotations, emphasis and code. No external resources." } else if dst == "epub" { "Plain UTF-8 text to one reflowable EPUB 3 chapter. Generic title and unspecified language." } else { "Linear XHTML chapters in spine order. Images, styling, navigation and scripts omitted. No encrypted books." },
+        "blood.pdf" => "Text in page and stream order. HTML groups pages. JSON and JSONL include page numbers. No OCR or full font mapping. Review extracted text.",
         "blood.markdown" => "HTML fragment with raw HTML escaped.",
         "blood.json" => "JSON must be an array. Blank JSONL lines are skipped.",
         "blood.table" => if dst == "json" || dst == "jsonl" { "First row supplies unique nonempty keys. All values are strings." } else { "Quoted fields with LF record endings." },
         "blood.toml" => "Date/time values and nonfinite floats become strings. Comments discarded.",
-        "blood.captions" => "Simple text cues with full timestamps only. Cues are renumbered.",
+        "blood.captions" => if dst == "txt" { "Cue text in file order. Timestamps and identifiers omitted." }
+            else if dst == "json" || dst == "jsonl" { "Renumbered cues in file order with start_ms, end_ms and text." }
+            else { "Simple text cues with full timestamps only. Cues are renumbered." },
         "blood.bytes" => "One byte stream. The bin suffix denotes raw bytes.",
         _ => "",
     }

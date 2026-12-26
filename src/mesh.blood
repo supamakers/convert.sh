@@ -207,6 +207,7 @@ fn mesh_convert(b: [u8], src: str, dst: str) -> Vec<u8> fails { std.Malformed } 
         "obj" => read_obj(b,mut m)?,
         "off" => read_off(b,mut m)?,
         "stl" => read_stl(b,mut m)?,
+        "ply" => read_ply(b,mut m)?,
         _ => fail std.Malformed { at: 0 },
     }
     if m.faces.is_empty() { fail std.Malformed { at: 0 } }
@@ -214,6 +215,11 @@ fn mesh_convert(b: [u8], src: str, dst: str) -> Vec<u8> fails { std.Malformed } 
     if dst == "stl" {
         for _ in 0..80 { out.push_byte(0) }
         out.push_u32_le(m.faces.len().to_u32())
+    } else if dst == "ply" || dst == "glb" {
+        if dst == "ply" { ply_start(m,mut out) } else { glb_start(m,mut out) }
+        for p in m.points {
+            for x in [p.x,p.y,p.z] { out.push_u32_le(std.f32.to_bits(x.to_f32())) }
+        }
     } else {
         if dst == "off" { out.push_str("OFF\n${m.points.len()} ${m.faces.len()} 0\n") }
         for p in m.points {
@@ -235,6 +241,9 @@ fn mesh_convert(b: [u8], src: str, dst: str) -> Vec<u8> fails { std.Malformed } 
                 for x in [p.x,p.y,p.z] { out.push_u32_le(std.f32.to_bits(x.to_f32())) }
             }
             out.push_u16_le(0)
+        } else if dst == "ply" || dst == "glb" {
+            if dst == "ply" { out.push_byte(3) }
+            for index in [face.a,face.b,face.c] { out.push_u32_le(index.to_u32()) }
         } else if dst == "off" {
             out.push_str("3 ${face.a} ${face.b} ${face.c}\n")
         } else {

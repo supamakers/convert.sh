@@ -1,8 +1,8 @@
 namespace convertsh
 
 fn stream_mkv(input: std.os.Fd,output: std.os.Fd,length: u64,dst: str)
-    needs { std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,aac.Error,flac.Error,hevcdec.Error,avcenc.Error,mp4write.Error,mkvread.Error,mp4read.Error,avc.Error,ffv1.Error,std.Malformed } {
-    let audio_only = streams_aac("mkv",dst)
+    needs { std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,aac.Error,opus.Error,flac.Error,hevcdec.Error,avcenc.Error,mp4write.Error,mkvread.Error,mp4read.Error,avc.Error,ffv1.Error,std.Malformed } {
+    let audio_only = streams_aac("mkv",dst) || dst == "opus"
     let scan = if audio_only { mkvread.VideoScan.audio() } else { mkvread.VideoScan.new() }
     let buf = std.bytes.Bytes.new()
     while scan.at < length {

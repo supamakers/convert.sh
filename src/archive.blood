@@ -76,6 +76,28 @@ fn repack_tar(b: [u8], as_zip: bool) -> Vec<u8> fails { zip.Error, tar.Error, st
     move out
 }
 
+@derive(std.Json)
+struct ArchiveMember { path:str, bytes:u64, directory:bool }
+
+/// Inspect a validated TAR representation so inspection follows exactly the
+/// same path, decompression and file-type restrictions as a repack.
+fn archive_listing(data: [u8]) -> Vec<u8> fails { tar.Error,std.Malformed } {
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(data)
+    let members: Vec<ArchiveMember> = []
+    loop {
+        match reader.next()? {
+            .Entry(h) => members.push(ArchiveMember { path:h.path.clone(),bytes:h.size,directory:h.kind is .Directory }),
+            .Data { .. } | .EntryEnd => {},
+            .NeedMore | .End => break,
+        }
+    }
+    reader.expect_end()?
+    let text = std.json.encode(members)
+    if text.len() > ARCHIVE_CAP { fail std.Malformed { at:0 } }
+    std.bytes.of_str(text)
+}
+
 fn archive(b: [u8], src: str, dst: str) -> Vec<u8>
     fails { zip.Error, tar.Error, xz.Error, std.compress.gzip.Error, std.compress.zstd.Error, std.Malformed } {
     let rebuilt = if src == "zip" { zip_to_tar(b)? }
@@ -90,6 +112,7 @@ fn archive(b: [u8], src: str, dst: str) -> Vec<u8>
             repack_tar(decoded.view_of(),dst == "zip")?
         }
     if rebuilt.len() > ARCHIVE_CAP { fail std.Malformed { at: rebuilt.len() } }
+    if dst == "json" { return archive_listing(rebuilt.view_of())? }
     let result = match dst {
         "tgz" => std.compress.gzip.compress(rebuilt.view_of()),
         "tzst" => std.compress.zstd.compress(rebuilt.view_of()),

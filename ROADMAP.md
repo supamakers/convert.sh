@@ -20,10 +20,12 @@ The project prioritizes trusted local files, a consistent JSON interface and nat
    - **Animation and PAM · alpha.14** — 61 labels, 422 tested directions. 69 routes accept 2 GiB inputs. GIF and WebP write APNG, APNG writes animated WebP, and PAM supports input and output. GIF writing still produces one frame.
 4. **Rendering and specialist formats · alpha.14** — Simple CSS selectors and built-in ASCII labels in SVG, OBJ/STL/OFF mesh interchange, Markdown chapters and navigation in EPUB, XLSX sheet selection, Word and PowerPoint tables, inherited Word headings, PDF WinAnsi and MacRoman decoding. Archive checks now include a pip wheel, native tar, Git archives, streamed ZIP entries and malformed directories.
 
+5. **Agent exports and document fidelity · alpha.15** — 67 canonical labels and 508 conversion directions. Added 35 short-video frame routes, six compressed-audio to Opus routes, animated GIF output, subtitle transcripts, JSON tables, XZ input, archive listings, PLY, GLB, multilingual SVG labels, OpenDocument and FictionBook reading, document HTML, richer EPUB structure and single-font PDF glyph overrides. The 69 larger streaming routes remain unchanged.
+
 ## What remains open
 
-- **Fidelity** — Animated GIF output, shaped multilingual SVG text, Office page layout and pagination, multi-column PDF reading order, custom font maps and richer Markdown semantics in EPUB.
-- **Breadth** — Meshes currently carry geometry only. Most 3D scene formats, ebook types, Office layouts and many media formats still need native readers or writers.
+- **Fidelity** — GIF palette quantization, complex-script SVG shaping, automatic Office pagination, multi-column PDF reading order, custom ToUnicode maps, embedded ebook images and linked resources.
+- **Breadth** — GLB import, texture and material interchange, OpenDocument spreadsheets and larger video frame exports remain open. Most scene formats, specialist document types and many media codecs still need native readers or writers.
 - **Portability** — Repeat the full catalog and streaming checks on each release platform. Linux container tests do not establish compatibility with every CPU, system runtime or distribution.
 
 ## How to count support

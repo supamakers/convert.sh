@@ -82,7 +82,7 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
         }
         else if dst == "y4m" || dst == "hevc" { stream_movie(input,output,stat.len,dst == "hevc")? }
         else if dst == "mkv" { mp4_to_mkv(input,output,stat.len)? }
-        else if streams_aac(src,dst) { stream_aac(input,output,stat.len,src,dst)? }
+        else if streams_aac(src,dst) || (dst == "opus" && aac_target(src)) || (dst == "opus" && (src == "mp4" || src == "mov")) { stream_aac(input,output,stat.len,src,dst)? }
         else if src == "mp3" { stream_mp3(input,output,stat.len,dst)? }
         else if src == "flac" { stream_decode(input,output,stat.len,dst)? }
         else {

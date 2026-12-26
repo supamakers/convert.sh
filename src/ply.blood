@@ -1,0 +1,156 @@
+namespace convertsh
+
+/// PLY 1.0. Preserve positions and topology. Consume extra scalar properties
+/// according to their declared types even when before x or after vertex_indices.
+@derive(Copy)
+struct PlyType { width: u64, signed: bool, real: bool }
+struct PlyField { name: str, kind: PlyType, count: Option<PlyType> }
+struct PlyLayout {
+    ascii: bool, be: bool, nv: u64, nf: u64, vertex: Vec<PlyField>, face: Vec<PlyField>,
+}
+
+fn ply_type(name: str) -> PlyType fails { std.Malformed } {
+    let width = match name {
+        "char" | "int8" | "uchar" | "uint8" => 1u64,
+        "short" | "int16" | "ushort" | "uint16" => 2u64,
+        "int" | "int32" | "uint" | "uint32" | "float" | "float32" => 4u64,
+        "double" | "float64" => 8u64,
+        _ => fail std.Malformed { at: 0 },
+    }
+    PlyType { width, signed: !name.starts_with("u"), real: name.starts_with("float") || name == "double" }
+}
+
+fn ply_header(mut r: MeshLines, b: [u8]) -> PlyLayout fails { std.Malformed } {
+    let magic = r.row(b)?
+    if magic.len() != 1 || magic[0] != "ply" { fail std.Malformed { at: 0 } }
+    let fmt = r.row(b)?
+    if fmt.len() != 3 || fmt[0] != "format" || fmt[2] != "1.0" ||
+        !has(["ascii","binary_big_endian","binary_little_endian"],fmt[1]) { fail std.Malformed { at: r.pos } }
+    let layout = PlyLayout { ascii: fmt[1] == "ascii", be: fmt[1] == "binary_big_endian",
+        nv: 0, nf: 0, vertex: [], face: [] }
+    let fields: Set<str> = Set.new()
+    let indices = false
+    loop {
+        let row = r.row(b)?
+        if row.is_empty() || r.pos > 65536 { fail std.Malformed { at: r.pos } }
+        if row[0] == "comment" || row[0] == "obj_info" { continue }
+        if row[0] == "end_header" && row.len() == 1 {
+            // Consume only the CRLF pair. The next byte may be binary whitespace.
+            if b[r.pos-1] == '\r' && r.pos < b.len && b[r.pos] == '\n' { r.pos += 1 }
+            if !indices { fail std.Malformed { at: r.pos } }
+            break
+        }
+        if row[0] == "element" && row.len() == 3 {
+            let n = decimal(row[2])?
+            if row[1] == "vertex" && layout.nv == 0 && n >= 3 && n <= 600000 {
+                layout.nv = n
+            } else if row[1] == "face" && layout.nf == 0 && n > 0 && n <= 200000 &&
+                fields.contains("x") && fields.contains("y") && fields.contains("z") {
+                layout.nf = n
+                fields = Set.new()
+            } else { fail std.Malformed { at: r.pos } }
+            continue
+        }
+        if layout.nv == 0 || row[0] != "property" || layout.vertex.len()+layout.face.len() >= 64 {
+            fail std.Malformed { at: r.pos }
+        }
+        let key = row[row.len()-1]
+        if fields.contains(key) { fail std.Malformed { at: r.pos } }
+        fields.insert(key.clone())
+        if row.len() == 5 && layout.nf > 0 && row[1] == "list" && !indices &&
+            (key == "vertex_indices" || key == "vertex_index") {
+            let count = ply_type(row[2])?
+            let kind = ply_type(row[3])?
+            if count.real || kind.real { fail std.Malformed { at: r.pos } }
+            layout.face.push(PlyField { name: key.clone(), kind, count: .Some(count) })
+            indices = true
+        } else if row.len() == 3 {
+            let field = PlyField { name: key.clone(), kind: ply_type(row[1])?, count: .None }
+            if layout.nf == 0 { layout.vertex.push(move field) } else { layout.face.push(move field) }
+        } else { fail std.Malformed { at: r.pos } }
+    }
+    move layout
+}
+
+/// All supported integers fit exactly in f64. Check limits before narrowing.
+fn PlyType.ascii_value(kind: PlyType, s: str) -> f64 fails { std.Malformed } {
+    if kind.real {
+        let x = mesh_number(s)?
+        return if kind.width == 4 { x.to_f32().to_f64() } else { x }
+    }
+    let value = std.num.parse_i64(s) ?? fail std.Malformed { at: 0 }
+    let range = 1i64 << (kind.width*8).to_i64()
+    let base = if kind.signed { -(range/2) } else { 0i64 }
+    if value < base || value >= base+range { fail std.Malformed { at: 0 } }
+    value.to_f64()
+}
+
+fn PlyType.binary_value(kind: PlyType, b: [u8], be: bool) -> f64 fails { std.Malformed } {
+    let bits = 0u64
+    for j in 0..kind.width {
+        let i = if be { j } else { kind.width-1-j }
+        bits = (bits << 8) | b[i].to_u64()
+    }
+    if kind.real {
+        let v = if kind.width == 4 { std.f32.from_bits(bits.to_u32()).to_f64() } else { std.f64.from_bits(bits) }
+        if !std.f32.is_finite(v.to_f32()) || (v != 0.0 && v.to_f32() == 0.0) { fail std.Malformed { at: 0 } }
+        return v
+    }
+    let range = 1u64 << (kind.width*8)
+    if kind.signed && bits >= range/2 { return -(range-bits).to_f64() }
+    bits.to_f64()
+}
+
+struct PlyRow { words: Vec<str>, col: u64 }
+fn PlyRow.number(mut row: PlyRow, mut r: MeshLines, b: [u8], layout: PlyLayout, kind: PlyType) -> f64 fails { std.Malformed } {
+    if layout.ascii {
+        if row.col >= row.words.len() { fail std.Malformed { at: r.pos } }
+        row.col += 1
+        return kind.ascii_value(row.words[row.col-1])?
+    }
+    if kind.width > b.len-r.pos { fail std.Malformed { at: r.pos } }
+    let value = kind.binary_value(b[r.pos..r.pos+kind.width],layout.be)?
+    r.pos += kind.width
+    value
+}
+
+fn read_ply(b: [u8], mut m: SurfaceMesh) fails { std.Malformed } {
+    let r = MeshLines { pos: 0 }
+    let layout = ply_header(mut r,b)?
+    for i in 0..layout.nv+layout.nf {
+        let row = PlyRow { words: if layout.ascii { r.row(b)? } else { [] }, col: 0 }
+        if i < layout.nv {
+            let point = MeshPoint { x: 0.0, y: 0.0, z: 0.0 }
+            for f in layout.vertex {
+                let x = row.number(mut r,b,layout,f.kind)?
+                if f.name == "x" { point.x = x }
+                if f.name == "y" { point.y = x }
+                if f.name == "z" { point.z = x }
+            }
+            m.points.push(point)
+        } else {
+            let indices: Vec<u64> = []
+            for f in layout.face {
+                if f.count is .Some(kind) {
+                    let n = row.number(mut r,b,layout,kind)?
+                    if n != 3.0 && n != 4.0 { fail std.Malformed { at: r.pos } }
+                    for _ in 0..n.to_u64() {
+                        let index = row.number(mut r,b,layout,f.kind)?
+                        if index < 0.0 || index >= layout.nv.to_f64() { fail std.Malformed { at: r.pos } }
+                        indices.push(index.to_u64())
+                    }
+                } else { let _ = row.number(mut r,b,layout,f.kind)? }
+            }
+            m.add(indices)?
+        }
+        if row.col != row.words.len() { fail std.Malformed { at: r.pos } }
+    }
+    if layout.ascii && !r.row(b)?.is_empty() { fail std.Malformed { at: r.pos } }
+    if r.pos != b.len { fail std.Malformed { at: r.pos } }
+}
+
+fn ply_start(m: SurfaceMesh, mut out: std.bytes.Bytes) {
+    out.push_str("ply\nformat binary_little_endian 1.0\nelement vertex ${m.points.len()}\n")
+    out.push_str("property float x\nproperty float y\nproperty float z\nelement face ${m.faces.len()}\n")
+    out.push_str("property list uchar int vertex_indices\nend_header\n")
+}

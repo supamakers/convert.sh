@@ -1,0 +1,119 @@
+namespace convertsh
+
+/// ODF text and presentation packages share a content stream. Only read this
+/// stream and the package metadata, never linked or embedded objects.
+fn odf_package(book: zip.Archive,kind: str) fails { zip.Error,xml.Error,std.Malformed } {
+    let mime = book.bytes("mimetype",office_limits())?
+    let expected = "application/vnd.oasis.opendocument.$kind"
+    if !std.bytes.eq(mime.view_of(),expected) { fail std.Malformed { at:0 } }
+    let manifest = part(book,"META-INF/manifest.xml","manifest")?
+    let root = false
+    while manifest.read()? is .Some(t) {
+        let b = manifest.scan.buffer()
+        if !(t.kind is .StartTag || t.kind is .EmptyTag) { continue }
+        if t.named(b,"encryption-data") { fail std.Malformed { at:t.start } }
+        if t.named(b,"file-entry") && attr(t,b,"full-path") == "/" {
+            if root || attr(t,b,"media-type") != expected { fail std.Malformed { at:t.start } }
+            root = true
+        }
+    }
+    if !root { fail std.Malformed { at:0 } }
+}
+
+fn odf_skip(t: xml.Token,b: [u8]) -> bool {
+    t.named(b,"notes") || t.named(b,"annotation") || t.named(b,"note") ||
+    t.named(b,"tracked-changes") || t.named(b,"deletion") || t.named(b,"binary-data") ||
+    t.named(b,"scripts") || t.named(b,"object") || t.named(b,"forms")
+}
+
+fn read_odf(data: [u8],src: str,dst: str) -> Vec<u8> fails { zip.Error,xml.Error,std.Malformed } {
+    let slides = src == "odp"
+    let markdown = dst == "md"
+    let kind = if slides { "presentation" } else { "text" }
+    let book = zip.Archive.from_bytes_with(data,office_limits())?
+    odf_package(book,kind)?
+    let p = part(book,"content.xml","document-content")?
+    let out = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let body = false
+    let seen = false
+    let content = false
+    let usable = false
+    let ignored = 0u64
+    let slide = 0u64
+    let on_slide = false
+    let title = 0u64
+    let paragraph_depth = 0u64
+    let heading = 0u64
+    while p.read()? is .Some(t) {
+        let b = p.scan.buffer()
+        if out.len() > 67108864 || line.len() > 16777216 { fail std.Malformed { at:t.start } }
+        if ignored > 0 {
+            if t.kind is .EndTag && p.stack.len() < ignored { ignored = 0 }
+            continue
+        }
+        if t.kind is .Text || t.kind is .Cdata {
+            if paragraph_depth > 0 { text_token(t,b,mut line) }
+            continue
+        }
+        let close = t.kind is .EndTag
+        let open = t.kind is .StartTag
+        let depth = p.stack.len()+if open { 0u64 } else { 1u64 }
+        if depth == 2 && t.named(b,"body") { body = open; continue }
+        if !body { continue }
+        if depth == 3 && t.named(b,kind) {
+            if !close && seen { fail std.Malformed { at:t.start } }
+            seen = true
+            content = open
+            continue
+        }
+        if !content { continue }
+        if open && odf_skip(t,b) { ignored = depth; continue }
+        if slides && depth == 4 && t.named(b,"page") {
+            if !close {
+                slide += 1
+                if markdown { out.push_str("## Slide $slide\n\n") }
+                else { out.push_str("Slide $slide\n") }
+            }
+            on_slide = open
+            if !open && !markdown { out.push_byte('\n') }
+            continue
+        }
+        if slides && !on_slide { continue }
+        if slides && t.named(b,"frame") {
+            if open && attr(t,b,"class") == "title" { title = depth }
+            if close && title == depth { title = 0 }
+        }
+        if t.named(b,"p") || t.named(b,"h") {
+            if open && paragraph_depth == 0 {
+                paragraph_depth = depth
+                heading = if title > 0 { 3u64 } else { 0u64 }
+                if t.named(b,"h") {
+                    let raw = attr(t,b,"outline-level")
+                    let level = if raw.is_empty() { 1u64 } else { decimal(raw)? }
+                    if level == 0 { fail std.Malformed { at:t.start } }
+                    heading = if level > 6 { 6u64 } else { level }
+                }
+            } else if close && paragraph_depth == depth {
+                let value = line.to_str()?
+                if !value.trim().is_empty() { usable = true }
+                paragraph(mut out,value,markdown,heading)
+                line.clear()
+                paragraph_depth = 0
+            } else if open && paragraph_depth > 0 { line.push_byte('\n') }
+            continue
+        }
+        if paragraph_depth == 0 || close { continue }
+        if t.named(b,"tab") { line.push_byte('\t') }
+        if t.named(b,"line-break") { line.push_byte('\n') }
+        if t.named(b,"s") {
+            let raw = attr(t,b,"c")
+            let n = if raw.is_empty() { 1u64 } else { decimal(raw)? }
+            if n == 0 || n > 4096 { fail std.Malformed { at:t.start } }
+            for _ in 0..n { line.push_byte(' ') }
+        }
+    }
+    if !seen || out.len() > 67108864 { fail std.Malformed { at:0 } }
+    if !usable { return [] }
+    out.into_vec()
+}

@@ -16,26 +16,30 @@ fn extract_pdf(data: [u8], dst: str) -> Vec<u8> fails { pdf.Error, std.Malformed
     }
     let font_budget = 1048576u64
     let limit = if dst == "txt" { pdf.MAX_DOC_TEXT_OUTPUT } else { 67108864u64 }
-    let high = false
     let out = std.bytes.Bytes.new()
     let count = 0u64
     let usable = false
     let start = 0u64
     let raw = text.view_of()
+    if dst == "html" { document_html_start(mut out,"PDF text") }
     if dst == "json" { out.push_str("[") }
     for i in 0..raw.len {
-        if raw[i] >= 127 { high = true }
         if raw[i] != 12 { continue }
         if count >= pages.len() { fail std.Malformed { at: i } }
-        let encoding = if high { pdf_encoding(data,mut doc,pages[count],mut font_budget)? } else { PdfEncoding.Unknown }
-        let value = pdf_utf8(raw[start..i],encoding,limit-out.len())?
-        high = false
+        let glyphs: [u32;256] = [0u32;256]
+        let encoding = if i > start { pdf_encoding(data,mut doc,pages[count],mut glyphs[0..256],mut font_budget)? } else { PdfEncoding.Unknown }
+        let value = pdf_utf8(raw[start..i],encoding,glyphs[0..256],limit-out.len())?
         start = i+1
         count += 1
         if !value.trim().is_empty() { usable = true }
         if dst == "txt" {
             out.push_str(value)
             out.push_byte(12)
+        } else if dst == "html" {
+            open_doc_page(mut out,count)
+            out.push_str("<h1>Page $count</h1><pre>")
+            xml.escape_text(mut out,value)
+            out.push_str("</pre></section>\n")
         } else if dst == "md" {
             out.push_str("## Page $count\n\n")
             paragraph(mut out,value.trim(),true,0)
@@ -49,5 +53,6 @@ fn extract_pdf(data: [u8], dst: str) -> Vec<u8> fails { pdf.Error, std.Malformed
     if count != pages.len() || start != raw.len { fail std.Malformed { at: start } }
     if !usable { return [] }
     if dst == "json" { out.push_str("]\n") }
+    if dst == "html" { out.push_str("</body></html>\n") }
     out.into_vec()
 }

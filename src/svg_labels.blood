@@ -5,7 +5,7 @@ namespace convertsh
 struct SvgRule { rank: u64, key: str, body: str }
 struct SvgElement { tag: xml.Token, depth: u64, end: u64, label: str }
 @derive(Copy)
-struct SvgFont { size: f64, shift: f64 }
+struct SvgFont { size: f64, shift: f64, spacing: f64, bold: bool, italic: bool }
 
 fn svg_rules(css: str, mut rules: Vec<SvgRule>) fails { std.Malformed } {
     if css.len() > 32768 { fail std.Malformed { at: 0 } }
@@ -71,14 +71,20 @@ fn svg_px(raw: str, fallback: f64) -> f64 fails { std.Malformed } {
 fn svg_font(t: xml.Token, b: [u8], style: str, parent: SvgFont) -> SvgFont fails { std.Malformed } {
     let size = attr(t,b,"font-size")
     let anchor = attr(t,b,"text-anchor")
+    let weight = attr(t,b,"font-weight")
+    let slant = attr(t,b,"font-style")
+    let tracking = attr(t,b,"letter-spacing")
     for decl in style.split(";") {
         let pair = decl.split(":")
         if pair.len() != 2 { continue }
         if pair[0].trim() == "font-size" { size = pair[1].trim() }
         if pair[0].trim() == "text-anchor" { anchor = pair[1].trim() }
+        if pair[0].trim() == "font-weight" { weight = pair[1].trim() }
+        if pair[0].trim() == "font-style" { slant = pair[1].trim() }
+        if pair[0].trim() == "letter-spacing" { tracking = pair[1].trim() }
     }
     let scale = svg_px(size,parent.size)?
-    if scale <= 0.0 || scale > 4096.0 { fail std.Malformed { at: t.start } }
+    if scale < 0.001 || scale > 4096.0 { fail std.Malformed { at: t.start } }
     let shift = match anchor {
         "" | "inherit" => parent.shift,
         "start" => 0.0,
@@ -86,7 +92,25 @@ fn svg_font(t: xml.Token, b: [u8], style: str, parent: SvgFont) -> SvgFont fails
         "end" => 1.0,
         _ => fail std.Malformed { at: t.start },
     }
-    SvgFont { size: scale, shift }
+    let bold = match weight {
+        "" | "inherit" => parent.bold,
+        "normal" | "lighter" | "100" | "200" | "300" | "400" | "500" => false,
+        "bold" | "bolder" | "600" | "700" | "800" | "900" => true,
+        _ => fail std.Malformed { at: t.start },
+    }
+    let italic = match slant {
+        "" | "inherit" => parent.italic,
+        "normal" => false,
+        "italic" | "oblique" => true,
+        _ => fail std.Malformed { at: t.start },
+    }
+    let spacing = match tracking {
+        "" | "inherit" => parent.spacing,
+        "normal" => 0.0,
+        _ => svg_px(tracking,0.0)?,
+    }
+    if spacing <= -scale*0.75 || spacing > 4096.0 { fail std.Malformed { at: t.start } }
+    SvgFont { size: scale, shift, spacing, bold, italic }
 }
 
 /// Each 5×7 glyph has one byte per row, most significant row first.
@@ -109,22 +133,25 @@ fn svg_label(t: xml.Token, b: [u8], font: SvgFont, value: str, mut out: std.byte
     if value.len() > 4096 || t.attr(b,"rotate") is .Some(_) || t.attr(b,"textLength") is .Some(_) {
         fail std.Malformed { at: t.start }
     }
-    let chars: Vec<u8> = []
+    let chars: Vec<u64> = []
     let space = false
-    for i in 0..value.len() {
-        let c = value.byte(i)
-        if c == ' ' || c == '\n' || c == '\r' || c == '\t' { space = !chars.is_empty(); continue }
-        if c < 32 || c > 126 { fail std.Malformed { at: t.start } }
-        if space { chars.push(' '); space = false }
-        chars.push(c)
+    for scalar in value.chars() {
+        let c = scalar.to_u64()
+        if c == 32 || c == 10 || c == 13 || c == 9 { space = !chars.is_empty(); continue }
+        if space { chars.push(0); space = false }
+        if c == 160 { chars.push(0) }
+        else if c >= 32 && c <= 126 { chars.push(glyphs[c-32]) }
+        else { chars.push(svg_extra_glyph(c)?) }
     }
     if chars.is_empty() { return }
     let scale = font.size/8.0
-    let x = svg_px(attr(t,b,"x"),0.0)?+svg_px(attr(t,b,"dx"),0.0)?-font.shift*scale*6.0*chars.len().to_f64()
+    let advance = scale*6.0+font.spacing
+    let width = advance*chars.len().to_f64()-font.spacing
+    let x = svg_px(attr(t,b,"x"),0.0)?+svg_px(attr(t,b,"dx"),0.0)?-font.shift*width
     let y = svg_px(attr(t,b,"y"),0.0)?+svg_px(attr(t,b,"dy"),0.0)?-scale*7.0
     out.push_str("<path transform=\"translate($x $y) scale($scale)\" d=\"")
     for i in 0..chars.len() {
-        let bits = glyphs[(chars[i]-32).to_u64()]
+        let bits = chars[i]
         for row in 0u64..7 {
             let line = (bits >> (8*(6-row))) & 31
             let col = 0u64
@@ -132,7 +159,10 @@ fn svg_label(t: xml.Token, b: [u8], font: SvgFont, value: str, mut out: std.byte
                 if line & (16u64 >> col) == 0 { col += 1; continue }
                 let start = col
                 while col < 5 && line & (16u64 >> col) != 0 { col += 1 }
-                out.push_str("M${6*i+start} ${row}h${col-start}v1H${6*i+start}Z")
+                let left = i.to_f64()*(advance/scale)+start.to_f64()+
+                    (if font.italic { (6-row).to_f64()*0.2 } else { 0.0 })
+                let run = (col-start).to_f64()+(if font.bold { 0.4 } else { 0.0 })
+                out.push_str("M${left} ${row}h${run}v1H${left}Z")
             }
         }
     }
@@ -141,7 +171,7 @@ fn svg_label(t: xml.Token, b: [u8], font: SvgFont, value: str, mut out: std.byte
 
 fn expand_svg(b: [u8], items: Vec<SvgElement>, rules: Vec<SvgRule>) -> Vec<u8> fails { std.Malformed } {
     let out = std.bytes.Bytes.new()
-    let fonts: [SvgFont;129] = [SvgFont { size: 16.0, shift: 0.0 };129]
+    let fonts: [SvgFont;129] = [SvgFont { size: 16.0, shift: 0.0, spacing: 0.0, bold: false, italic: false };129]
     let at = 0u64
     let total = 0u64
     for item in items {

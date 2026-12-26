@@ -1,0 +1,141 @@
+namespace convertsh
+
+/// Only fixed tags and validated numbers enter markup. Source text is escaped
+/// separately, and relationships are never copied into links or scripts.
+fn document_html_start(mut out: std.bytes.Bytes,title: str) {
+    out.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><title>")
+    xml.escape_text(mut out,title)
+    out.push_str("</title><style>body{font:16px/1.45 system-ui;margin:2rem auto;max-width:60rem;padding:0 1rem;color:#182330}section+section{break-before:page;border-top:1px solid #ccc;margin-top:2rem}p,pre,h1,h2,h3,h4,h5,h6{white-space:pre-wrap;overflow-wrap:anywhere}table{border-collapse:collapse}td{border:1px solid #aaa;padding:.3em .5em;vertical-align:top}td p,.shape p{margin:.15em 0}.shape table{width:100%}@media(min-width:48rem),print{.layout{position:relative;aspect-ratio:var(--ratio)}.layout .shape{position:absolute;top:var(--y);left:var(--x);width:var(--w);min-height:var(--h)}}</style></head><body>\n")
+}
+
+fn html_paragraph(mut out: std.bytes.Bytes,value: str,heading: u64) {
+    if value.trim().is_empty() { return }
+    let tag = if heading == 0 { "p" } else { "h$heading" }
+    out.push_str("<$tag>")
+    xml.escape_text(mut out,value)
+    out.push_str("</$tag>\n")
+}
+
+fn open_doc_page(mut out: std.bytes.Bytes,number: u64) {
+    out.push_str("<section id=\"page-$number\" data-page=\"$number\">\n")
+}
+
+fn slide_size(book: zip.Archive) -> (u64,u64) fails { zip.Error, xml.Error, std.Malformed } {
+    let p = part(book,"ppt/presentation.xml","presentation")?
+    while p.read()? is .Some(t) {
+        let b = p.scan.buffer()
+        if t.named(b,"sldSz") && (t.kind is .StartTag || t.kind is .EmptyTag) {
+            return (decimal(attr(t,b,"cx")) ?? 0u64,decimal(attr(t,b,"cy")) ?? 0u64)
+        }
+    }
+    (0,0)
+}
+
+struct SlideBox {
+    active: bool, opened: bool, title: bool, x: u64, y: u64, w: u64, h: u64,
+}
+
+fn SlideBox.new() -> SlideBox {
+    SlideBox { active:false, opened:false, title:false, x:0, y:0, w:0, h:0 }
+}
+
+/// Positions use slide coordinates in English Metric Units. Missing box
+/// dimensions, groups and rotations fall back to normal document flow.
+fn SlideBox.tag(mut shape: SlideBox,t: xml.Token,b: [u8],width: u64,height: u64,
+    mut layout: bool,mut out: std.bytes.Bytes) fails { std.Malformed } {
+    if t.named(b,"grpSp") { layout = false }
+    if t.named(b,"sp") || t.named(b,"graphicFrame") {
+        if t.kind is .StartTag {
+            if shape.active { fail std.Malformed { at:t.start } }
+            shape.active = true
+            shape.x = width
+            shape.y = height
+        } else if t.kind is .EndTag {
+            if shape.opened { out.push_str("</div>\n") }
+            shape = SlideBox.new()
+        }
+        return
+    }
+    if !shape.active || shape.opened || t.kind is .EndTag { return }
+    if t.named(b,"ph") { shape.title = has(["title","ctrTitle"],attr(t,b,"type")) }
+    if t.named(b,"xfrm") && !attr(t,b,"rot").is_empty() { layout = false }
+    if t.named(b,"off") {
+        shape.x = decimal(attr(t,b,"x")) ?? width
+        shape.y = decimal(attr(t,b,"y")) ?? height
+    }
+    if t.named(b,"ext") && !attr(t,b,"cx").is_empty() {
+        shape.w = decimal(attr(t,b,"cx")) ?? 0
+        shape.h = decimal(attr(t,b,"cy")) ?? 0
+    }
+    if t.named(b,"txBody") || t.named(b,"tbl") {
+        shape.opened = true
+        let x = shape.x
+        let y = shape.y
+        let w = shape.w
+        let h = shape.h
+        if w == 0 || h == 0 || x+w > width || y+h > height {
+            layout = false
+            out.push_str("<div class=\"shape\">\n")
+        } else {
+            out.push_str("<div class=\"shape\" style=\"--x:calc(100% * $x / $width);--y:calc(100% * $y / $height);--w:calc(100% * $w / $width);--h:calc(100% * $h / $height)\">\n")
+        }
+    }
+}
+
+/// Keep nested tables. Delay each opening td until its Word gridSpan is known.
+fn html_table(t: xml.Token,b: [u8],mut depth: u64,mut pending: bool,mut out: std.bytes.Bytes) fails { std.Malformed } {
+    let closing = t.kind is .EndTag
+    if pending && t.named(b,"gridSpan") && !closing {
+        let n = decimal(attr(t,b,"val"))?
+        if n == 0 || n > 1000 { fail std.Malformed { at:t.start } }
+        out.push_str("<td colspan=\"$n\">")
+        pending = false
+    }
+    if pending && (t.named(b,"p") || t.named(b,"tbl") || t.named(b,"tc")) {
+        out.push_str("<td>")
+        pending = false
+    }
+    if t.named(b,"tbl") {
+        if !closing { out.push_str("<table>\n"); depth += 1 }
+        if !(t.kind is .StartTag) { out.push_str("</table>\n"); depth -= 1 }
+    } else if depth > 0 && t.named(b,"tr") {
+        if !closing { out.push_str("<tr>") }
+        if !(t.kind is .StartTag) { out.push_str("</tr>\n") }
+    } else if depth > 0 && t.named(b,"tc") {
+        if t.kind is .StartTag { pending = true }
+        if t.kind is .EmptyTag { out.push_str("<td></td>") }
+        if closing { out.push_str("</td>") }
+    }
+}
+
+fn office_html(book: zip.Archive,slides: bool,styles: WordStyles) -> Vec<u8> fails { xml.Error,zip.Error,std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let count = 0u64
+    if slides {
+        document_html_start(mut out,"Presentation")
+        let (width,height) = slide_size(book)?
+        let items = members(book,true)?
+        for i in 0..items.len() {
+            let p = part(book,items[i].path,"sld")?
+            let body = std.bytes.Bytes.new()
+            let layout = width > 0 && height > 0
+            count += body_text(mut p,"html",styles,width,height,mut layout,mut body)?
+            let kind = if layout { "stage layout" } else { "stage" }
+            let n = i+1
+            out.push_str("<section id=\"slide-$n\" data-slide=\"$n\"><h1>Slide $n</h1>\n<div class=\"$kind\" style=\"--ratio:$width / $height\">\n")
+            out.push_bytes(body.view_of())
+            out.push_str("</div>\n</section>\n")
+            if out.len() > 67108864 { fail std.Malformed { at:i } }
+        }
+    } else {
+        document_html_start(mut out,"Document")
+        let p = part(book,"word/document.xml","document")?
+        let layout = false
+        open_doc_page(mut out,1)
+        count = body_text(mut p,"html",styles,0,0,mut layout,mut out)?
+        out.push_str("</section>\n")
+    }
+    if count == 0 { return [] }
+    out.push_str("</body></html>\n")
+    out.into_vec()
+}

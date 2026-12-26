@@ -18,13 +18,22 @@ fn timestamp(s: str, src: str) -> u64 fails { std.Malformed } {
     ms
 }
 
-fn captions(input: str, src: str) -> Vec<u8> fails { std.Malformed } {
+@derive(std.Json)
+struct Cue { cue:u64,start_ms:u64,end_ms:u64,text:str }
+
+fn cue_ms(clock: u64) -> u64 {
+    (clock/10000000)*3600000 + ((clock/100000)%100)*60000 + clock%100000
+}
+
+fn captions(input: str, src: str, dst: str) -> Vec<u8> fails { std.Malformed } {
     let doc = input.replace("\r\n","\n").trim()
     let parts = doc.split("\n\n")
     let out = std.bytes.Bytes.new()
+    let transcript = dst == "txt" || dst == "json" || dst == "jsonl"
+    if dst == "json" { out.push_byte('[') }
     if src == "vtt" {
         if parts.is_empty() || parts[0] != "WEBVTT" { fail std.Malformed { at: 0 } }
-    } else { out.push_str("WEBVTT\n\n") }
+    } else if !transcript { out.push_str("WEBVTT\n\n") }
     let count = 0u64
     for i in 0..parts.len() {
         if src == "vtt" && i == 0 { continue }
@@ -44,6 +53,22 @@ fn captions(input: str, src: str) -> Vec<u8> fails { std.Malformed } {
         let stop = timestamp(times[1],src)?
         if stop <= start { fail std.Malformed { at: i } }
         count = count + 1
+        if transcript {
+            let text = std.bytes.Bytes.new()
+            for j in (at+1)..lines.len() {
+                if lines[j].contains("-->") { fail std.Malformed { at:i } }
+                if j > at+1 { text.push_byte('\n') }
+                text.push_str(lines[j])
+            }
+            if dst == "txt" { out.push_bytes(text.view_of()) }
+            else {
+                if dst == "json" && count > 1 { out.push_byte(',') }
+                out.push_str(std.json.encode(Cue { cue:count,start_ms:cue_ms(start),end_ms:cue_ms(stop),text:text.to_str()? }))
+            }
+            if dst != "json" { out.push_byte('\n') }
+            if out.len() > 67108864 { fail std.Malformed { at:i } }
+            continue
+        }
         if src == "vtt" {
             out.push_str("$count\n")
             out.push_str(lines[at].replace(".",","))
@@ -56,10 +81,11 @@ fn captions(input: str, src: str) -> Vec<u8> fails { std.Malformed } {
         out.push_str("\n\n")
     }
     if count == 0 { fail std.Malformed { at: 0 } }
+    if dst == "json" { out.push_byte(']') }
     out.into_vec()
 }
 
 test "convert timing punctuation only" {
-    let b = captions("1\r\n00:00:01,003 --> 00:00:02,999\r\nHi, team!", "srt")?
+    let b = captions("1\r\n00:00:01,003 --> 00:00:02,999\r\nHi, team!", "srt","vtt")?
     assert std.text.from_utf8_slice(b.view_of())? == "WEBVTT\n\n00:00:01.003 --> 00:00:02.999\nHi, team!\n\n"
 }

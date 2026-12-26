@@ -7,11 +7,15 @@ const XHTML_NS: str = "http://www.w3.org/1999/xhtml"
 /// chapter index is used in all three. Keep TXT's original single-item path.
 struct Publication {
     book: zip.Archive, opf: std.bytes.Bytes, spine: std.bytes.Bytes,
-    nav: std.bytes.Bytes, body: std.bytes.Bytes, count: u64, expanded: u64,
+    source: std.bytes.Bytes, nav: std.bytes.Bytes, body: std.bytes.Bytes, count: u64, expanded: u64,
 }
 
-fn Publication.finish_item(mut pubdoc: Publication) fails { zip.Error, SheetError } {
+fn Publication.finish_item(mut pubdoc: Publication) fails { xml.Error, zip.Error, SheetError, std.Malformed } {
     if pubdoc.count == 0 { return }
+    if pubdoc.source.len() > 0 {
+        ebook_markdown(pubdoc.source.to_str()?,mut pubdoc.body)?
+        pubdoc.source.clear()
+    }
     pubdoc.body.push_str("</body></html>")
     pubdoc.expanded += pubdoc.body.len()
     if pubdoc.body.len() > 16777216 || pubdoc.expanded > 50331648 { fail SheetError.Limit }
@@ -21,7 +25,7 @@ fn Publication.finish_item(mut pubdoc: Publication) fails { zip.Error, SheetErro
     pubdoc.body.clear()
 }
 
-fn Publication.start_item(mut pubdoc: Publication,title: str) fails { zip.Error, SheetError, std.Malformed } {
+fn Publication.start_item(mut pubdoc: Publication,title: str) fails { xml.Error, zip.Error, SheetError, std.Malformed } {
     pubdoc.finish_item()?
     pubdoc.count += 1
     let n = pubdoc.count
@@ -45,14 +49,19 @@ fn book_heading(line: str) -> u64 {
     n
 }
 
-/// Recognize ATX headings outside backtick/tilde fences. Treat body content
-/// literally, including links and embedded HTML. Never fetch linked assets.
-fn write_epub(file: std.bytes.Bytes,markdown: bool) -> Vec<u8> fails { std.Malformed, zip.Error, SheetError } {
+/// Split chapters on top-level ATX headings outside fenced code blocks.
+/// Render each complete chapter so nested lists and code remain intact.
+fn write_epub(file: std.bytes.Bytes,markdown: bool) -> Vec<u8> fails { xml.Error, std.Malformed, zip.Error, SheetError } {
     let text = file.to_str()?.replace("\r\n","\n").replace("\r","\n")
     if text.trim().is_empty() { fail std.Malformed { at: 0 } }
+    if markdown {
+        for c in text.chars() {
+            if (c < 32 && c != 9 && c != 10) || c == 65534 || c == 65535 { fail std.Malformed { at:0 } }
+        }
+    }
     let uid = std.enc.hex_str(std.crypto.sha256(file.view_of()))
     let doc = Publication { book:zip.Archive.new(),opf:std.bytes.Bytes.new(),spine:std.bytes.Bytes.new(),
-        nav:std.bytes.Bytes.new(),body:std.bytes.Bytes.new(),count:0,expanded:0 }
+        source:std.bytes.Bytes.new(),nav:std.bytes.Bytes.new(),body:std.bytes.Bytes.new(),count:0,expanded:0 }
     doc.book.put("mimetype",EPUB_MIME,.Stored)?
     package_xml(mut doc.book,"META-INF/container.xml","<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"EPUB/book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>")?
     doc.nav.push_str("<html xmlns=\"$XHTML_NS\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>Contents</title></head><body><nav epub:type=\"toc\"><h1>Contents</h1><ol>")
@@ -82,10 +91,14 @@ fn write_epub(file: std.bytes.Bytes,markdown: bool) -> Vec<u8> fails { std.Malfo
             if title.is_empty() { title = content.clone() }
             doc.start_item(content)?
         } else if doc.count == 0 { doc.start_item(if markdown { "Introduction" } else { "Converted text" })? }
-        let tag = if level > 0 { "h$level" } else { "p" }
-        doc.body.push_str("<$tag>")
-        literal(mut doc.body,content,false)?
-        doc.body.push_str("</$tag>")
+        if markdown {
+            doc.source.push_str(line)
+            doc.source.push_byte(10)
+        } else {
+            doc.body.push_str("<p>")
+            literal(mut doc.body,content,false)?
+            doc.body.push_str("</p>")
+        }
         if doc.body.len() > 16777000 { fail SheetError.Limit }
     }
     doc.finish_item()?
@@ -183,7 +196,7 @@ fn chapter(mut p: Part, markdown: bool) -> str fails { xml.Error, std.Malformed 
         let heading = 0u64
         for n in 1u64..7u64 { if t.named(b,"h$n") { heading = n } }
         if heading != 0 || t.named(b,"p") || t.named(b,"li") || t.named(b,"div") || t.named(b,"br") ||
-            t.named(b,"body") || t.named(b,"section") || t.named(b,"td") || t.named(b,"blockquote") {
+            t.named(b,"body") || t.named(b,"section") || t.named(b,"td") || t.named(b,"pre") || t.named(b,"blockquote") {
             let text = line.to_str()?.trim()
             paragraph(mut out,text,markdown,level)
             line.clear()
@@ -202,9 +215,18 @@ fn read_epub(b: [u8], dst: str) -> Vec<u8> fails { zip.Error, xml.Error, std.Mal
     let paths = chapter_paths(book)?
     let out = std.bytes.Bytes.new()
     let usable = false
+    if dst == "html" {
+        out.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"/><title>Converted book</title></head><body>")
+    }
     if dst == "json" { out.push_str("[") }
     for i in 0..paths.len() {
         let p = part(book,paths[i],"html")?
+        if dst == "html" {
+            out.push_str("<section>")
+            if ebook_markup(mut p,mut out,67108832)? { usable = true }
+            out.push_str("</section>")
+            continue
+        }
         let value = chapter(mut p,dst == "md")?
         if !value.trim().is_empty() { usable = true }
         if dst == "json" || dst == "jsonl" {
@@ -215,6 +237,7 @@ fn read_epub(b: [u8], dst: str) -> Vec<u8> fails { zip.Error, xml.Error, std.Mal
         if out.len() > 67108864 { fail SheetError.Limit }
     }
     if !usable { return [] }
+    if dst == "html" { out.push_str("</body></html>") }
     if dst == "json" { out.push_str("]") }
     if dst == "docx" { return write_docx(out)? }
     out.into_vec()

@@ -13,10 +13,17 @@ fn report(status: str, engine: str, output: str, bytes: u64, note: str, code: u8
 
 
 fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str, frame: u64) -> Vec<u8> needs { std.tasks.Tasks }
-    fails { hevcinfo.Error, av1dec.Error, webm.Error, opus.Error, hevcdec.Error, hevcwrite.Error, vp8dec.Error, vp9dec.Error, svg.Error, tar.Error, xz.Error, avcenc.Error, mp3file.Error, mp4read.Error, mp4write.Error, aacenc.Error, ffv1.Error, SelectionError, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
+    fails { avc.Error, mkvread.Error, hevcinfo.Error, av1dec.Error, webm.Error, opus.Error, hevcdec.Error, hevcwrite.Error, vp8dec.Error, vp9dec.Error, svg.Error, tar.Error, xz.Error, avcenc.Error, mp3file.Error, mp4read.Error, mp4write.Error, aacenc.Error, ffv1.Error, SelectionError, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
         std.compress.gzip.Error, std.compress.deflate.Error, std.compress.zstd.Error, toml.Error } {
     let b = file.view_of()
     match engine {
+        "blood.frames" => video_frames(b,src,dst,frame)?,
+        "blood.objects" => object_table(file,src,dst)?,
+        "blood.mp3opus" => {
+            let decoded = mp3file.decode(b)?
+            if decoded.pcm.len() > 67108864 { fail std.Malformed { at:0 } }
+            opus_from_pcm(decoded.pcm.view_of(),decoded.rate,decoded.channels,16,false)?
+        },
         "blood.epub" => if dst == "epub" { write_epub(file,src == "md")? } else { read_epub(b,dst)? },
         "blood.webcopy" => webm.rewrap(b,dst == "mkv")?,
         "blood.webmp4" => web_mp4(b,src)?,
@@ -33,7 +40,8 @@ fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str, frame: u64) -
         "blood.docx" => write_docx(file)?,
         "blood.xlsx" => write_xlsx(b,src)?,
         "blood.workbook" => read_xlsx(b,dst,frame)?,
-        "blood.office" => office_document(b,src,dst)?,
+        "blood.office" => if src == "odt" || src == "odp" { read_odf(b,src,dst)? } else { office_document(b,src,dst)? },
+        "blood.fb2" => read_fb2(b,dst)?,
         "blood.pdf" => extract_pdf(b,dst)?,
         "blood.mesh" => mesh_convert(b,src,dst)?,
         "blood.image" => picture(b, src, dst, frame)?,
@@ -46,7 +54,7 @@ fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str, frame: u64) -
         },
         "blood.json" => records(file, dst)?,
         "blood.bytes" => recode(file, src, dst)?,
-        "blood.captions" => captions(file.to_str()?,src)?,
+        "blood.captions" => captions(file.to_str()?,src,dst)?,
         _ => fail std.Malformed { at: 0 },
     }
 }
@@ -72,7 +80,8 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
     if frame > 0 && src == "xlsx" && engine != "blood.workbook" {
         return report("unsupported","",output,0,"Choose CSV, TSV, JSON or JSONL for worksheet export.",2)?
     }
-    if frame > 0 && src != "xlsx" && (engine != "blood.image" || dst == "zip") {
+    if frame > 0 && src != "xlsx" && ((engine != "blood.image" && engine != "blood.frames") ||
+        dst == "zip" || (engine == "blood.frames" && dst == "apng")) {
         return report("unsupported","",output,0,"Select a frame or page only for a still image output.",2)?
     }
     if codec == "hevc" && src == "y4m" && dst == "mp4" {
@@ -91,14 +100,14 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
         streaming_mp3(src,dst) || streams_aac(src,dst) || streams_aac_encode(src,dst)
     let media = has(["blood.av1","blood.vp9","blood.webmp4","blood.webcopy","blood.webm","blood.opus",
         "blood.opusenc","blood.hevcmp4","blood.hevc","blood.matroska","blood.mov","blood.archive","blood.avc","blood.mpeg",
-        "blood.image","blood.pdf"],engine)
+        "blood.image","blood.pdf","blood.frames","blood.mp3opus","blood.aacopus"],engine)
     let limit = if streaming { PCM_LIMIT } else if media { 67108864u64 } else { 8388608u64 }
     let stat = std.sys.Fs.lstat(input)?
     if stat.kind != std.sys.FileKind.File { return report("not_regular_file",engine,output,0,"Use a regular file.",3)? }
     if stat.len > limit { return report("too_large",engine,output,0,"Input limit $limit bytes.",3)? }
     let note = explain(engine,src,dst,frame)
     if preview { return report("planned",engine,output,0,note,0)? }
-    if streaming || (engine == "blood.opusenc" && src != "flac") {
+    if streaming || engine == "blood.aacopus" || (engine == "blood.opusenc" && src != "flac") {
         let written = try {
             stream_file(input,output,stat,src,dst)?
         } catch {
@@ -142,7 +151,7 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
         SheetError.Limit => return report("office_limit",engine,output,0,"Document exceeds the size or cell limits of this build.",5)?,
         _ => return report("invalid_or_unsupported_input", engine, output, 0, note, 5)?,
     }
-    if (engine == "blood.pdf" || engine == "blood.office" || engine == "blood.epub") && result.is_empty() {
+    if (engine == "blood.pdf" || engine == "blood.office" || engine == "blood.epub" || engine == "blood.fb2") && result.is_empty() {
         return report("no_usable_text", engine, output, 0, note, 6)?
     }
     write_new(output, result.view_of())?
@@ -165,7 +174,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
         return 0
     }
     if n == 1 && args[0] == "--help" {
-        std.sys.Stdio.write_out("convert.sh $VERSION\n\n  convert.sh INPUT OUTPUT [--codec vp8|vp9|av1|hevc]\n  convert.sh INPUT OUTPUT.png [--frame N] (GIF, WebP or APNG, starts at 1)\n  convert.sh INPUT.xlsx OUTPUT.csv [--sheet N] (starts at 1, includes hidden sheets)\n  convert.sh INPUT.tiff OUTPUT.png [--page N] (starts at 1)\n  convert.sh INPUT OUTPUT.zip (all GIF, WebP or PNG frames, or all TIFF pages)\n  convert.sh INPUT --to EXT\n  convert.sh plan INPUT OUTPUT\n  convert.sh doctor\n  convert.sh formats [--from EXT]\n  convert.sh --version\n\nResults are JSON. Existing outputs are never overwritten.\n")?
+        std.sys.Stdio.write_out("convert.sh $VERSION\n\n  convert.sh INPUT OUTPUT [--codec vp8|vp9|av1|hevc]\n  convert.sh INPUT OUTPUT.png [--frame N] (GIF, WebP, APNG or video, starts at 1)\n  convert.sh INPUT.xlsx OUTPUT.csv [--sheet N] (starts at 1, includes hidden sheets)\n  convert.sh INPUT.tiff OUTPUT.png [--page N] (starts at 1)\n  convert.sh INPUT OUTPUT.zip (all GIF, WebP, PNG or supported video frames, or all TIFF pages)\n  convert.sh INPUT --to EXT\n  convert.sh plan INPUT OUTPUT\n  convert.sh doctor\n  convert.sh formats [--from EXT]\n  convert.sh --version\n\nResults are JSON. Existing outputs are never overwritten.\n")?
         return 0
     }
     if n > 0 && args[0] == "formats" && (n == 1 || (n == 3 && args[1] == "--from")) {
@@ -182,8 +191,8 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
     if n >= first+4 && has(["--frame","--page","--sheet"],args[n-2]) {
         let option = args[n-2]
         let src = extension(args[first])
-        if (option == "--sheet" && src != "xlsx") || (option == "--page" && src != "tiff") || (option == "--frame" && !has(["gif","webp","png","apng"],src)) {
-            return report("unsupported","","",0,"Use --sheet for XLSX, --page for TIFF or --frame for GIF, WebP or animated PNG.",2)?
+        if (option == "--sheet" && src != "xlsx") || (option == "--page" && src != "tiff") || (option == "--frame" && !frame_source(src) && !has(["gif","webp","png","apng"],src)) {
+            return report("unsupported","","",0,"Use --sheet for XLSX, --page for TIFF or --frame for GIF, WebP, animated PNG or video.",2)?
         }
         let value = args[n-1]
         for i in 0..value.len() {

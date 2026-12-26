@@ -1,0 +1,113 @@
+namespace convertsh
+
+/// Read uncompressed UTF-8 FictionBook bodies in document order. Follow
+/// neither image references nor hyperlinks. The part scanner rejects DTDs,
+/// mismatched XML, extra roots and more than 128 levels of nesting.
+fn read_fb2(data: [u8],dst: str) -> Vec<u8> fails { xml.Error,std.Malformed,SheetError } {
+    if !std.bytes.is_valid_utf8(data) { fail std.Malformed { at:0 } }
+    let scan = xml.Scanner.new()
+    let bom = if data.len >= 3 && std.bytes.eq(data[..3],b"\xef\xbb\xbf") { 3u64 } else { 0u64 }
+    scan.try_push(data[bom..])?
+    scan.finish()
+    let p = Part { scan:move scan,stack:[],root:"FictionBook",started:false }
+    let out = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let html = dst == "html"
+    let body = false
+    let found = false
+    let usable = false
+    let skip = 0u64
+    let section = 0u64
+    let title = false
+    let level = 0u64
+    let block = 0u64
+    if html { out.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"/><title>FictionBook</title></head><body>") }
+    while p.read()? is .Some(t) {
+        let b = p.scan.buffer()
+        let depth = p.stack.len()
+        let open = t.kind is .StartTag
+        let close = t.kind is .EndTag
+        if out.len()+line.len() > 67108800 { fail SheetError.Limit }
+        if !body {
+            if open && depth == 2 && t.named(b,"body") {
+                body = true
+                found = true
+                if html { out.push_str("<section>") }
+            }
+            continue
+        }
+        if skip > 0 {
+            if close && depth < skip { skip = 0 }
+            continue
+        }
+        if t.kind is .Text || t.kind is .Cdata {
+            if block > 0 {
+                let at = line.len()
+                text_token(t,b,mut line)
+                if html { literal(mut out,std.text.from_utf8_slice(line.view_of()[at..])?,false)? }
+            }
+            continue
+        }
+        let tag = std.text.from_utf8_slice(t.local(b))?
+        if open && (tag == "binary" || tag == "image" || tag == "script" || tag == "stylesheet" ||
+            tag == "svg" || tag == "object" || tag == "iframe" || t.attr(b,"hidden").is_some()) {
+            skip = depth
+            continue
+        }
+        if tag == "body" {
+            if !close || depth != 1 { fail std.Malformed { at:t.start } }
+            body = false
+            if html { out.push_str("</section>") }
+            continue
+        }
+        if tag == "section" {
+            if block > 0 || title { fail std.Malformed { at:t.start } }
+            if open { section += 1 }
+            if close { section -= 1 }
+            continue
+        }
+        if tag == "title" {
+            if block > 0 || (open && title) { fail std.Malformed { at:t.start } }
+            if open || close { title = open }
+            continue
+        }
+        if tag == "empty-line" && !close && block == 0 {
+            out.push_str(if html { "<br/>" } else { "\n" })
+            continue
+        }
+        if tag == "p" || tag == "subtitle" || tag == "v" || tag == "text-author" ||
+            tag == "th" || tag == "td" || tag == "date" {
+            if open {
+                if block > 0 { fail std.Malformed { at:t.start } }
+                block = depth
+                level = if title { std.num.min(section+1,6) }
+                    else if tag == "subtitle" { std.num.min(section+2,6) } else { 0u64 }
+                if html { out.push_str(if level == 0 { "<p>" } else { "<h$level>" }) }
+            } else if close {
+                let text = line.to_str()?
+                if !text.trim().is_empty() { usable = true }
+                if html { out.push_str(if level == 0 { "</p>" } else { "</h$level>" }) }
+                else { paragraph(mut out,text.trim(),dst == "md",level) }
+                line.clear()
+                block = 0
+            }
+            continue
+        }
+        if html && block > 0 && (open || close) {
+            let style = match tag {
+                "emphasis" => "em",
+                "strong" => "strong",
+                "strikethrough" => "s",
+                "code" => "code",
+                "sup" => "sup",
+                "sub" => "sub",
+                _ => "",
+            }
+            if !style.is_empty() { out.push_str(if open { "<$style>" } else { "</$style>" }) }
+        }
+    }
+    if !found { fail std.Malformed { at:0 } }
+    if !usable { return [] }
+    if html { out.push_str("</body></html>") }
+    out.into_vec()
+}

@@ -1,0 +1,58 @@
+namespace convertsh
+
+/// A rectangular export with keys in the first record's order. A reordered
+/// object is fine, a silently missing or duplicated field is not.
+fn object_table(file: std.bytes.Bytes,src: str,dst: str) -> Vec<u8>
+    fails { std.json.Bad,std.Malformed,csv.Error,zip.Error,SheetError } {
+    let data = if src == "jsonl" { records(file,"json")? } else { std.slice.to_vec(file.view_of()) }
+    let doc = std.json.Doc.parse_bytes_with(data.view_of(),std.json.ParseOptions { surrogates:.Reject })?
+    let root = doc.root()
+    if !root.is_array() { fail std.Malformed { at:0 } }
+    let it = root.elems()
+    let keys: Vec<str> = []
+    let cols: Set<str> = Set.new()
+    let out = std.bytes.Bytes.new()
+    let opts = dialect(dst)
+    let rows = 0u64
+    while it.next(root) is .Some(item) {
+        if !item.is_object() { fail std.Malformed { at:rows } }
+        let fields = item.fields()
+        let row: Map<str,str> = Map.new()
+        let count = 0u64
+        while fields.next(item) is .Some(field) {
+            let key = field.key_str()
+            if key.trim().is_empty() || row.contains(key) || count >= 16384 { fail std.Malformed { at:rows } }
+            if rows == 0 {
+                if count > 0 { out.push_byte(opts.delimiter) }
+                // A UTF-8 BOM inside a JSON key is data, even at byte zero.
+                if count == 0 && key.len() >= 3 && key.byte(0) == 239 && key.byte(1) == 187 && key.byte(2) == 191 {
+                    out.push_byte('"')
+                    out.push_str(key.replace("\"","\"\""))
+                    out.push_byte('"')
+                } else { csv.write_field(mut out,key,opts) }
+                let _ = cols.insert(key.clone())
+                keys.push(key.clone())
+            } else if !cols.contains(key) { fail std.Malformed { at:rows } }
+            let v = field.value
+            if v.is_array() || v.is_object() { fail std.Malformed { at:rows } }
+            let value = if v.is_null() { "" } else if v.as_str() is .Some(s) { s.clone() }
+                else { let scalar = std.bytes.Bytes.new(); v.encode_into(mut scalar); scalar.to_str()? }
+            row.insert(key.clone(),value.clone())
+            count += 1
+        }
+        if count == 0 || count != keys.len() { fail std.Malformed { at:rows } }
+        if rows == 0 { out.push_byte('\n') }
+        for i in 0..count {
+            if i > 0 { out.push_byte(opts.delimiter) }
+            let .Some(value) = row.lookup(keys[i]) else { fail std.Malformed { at:rows } }
+            if count == 1 && value.is_empty() { out.push_str("\"\"") }
+            else { csv.write_field(mut out,value,opts) }
+        }
+        out.push_byte('\n')
+        rows += 1
+        if out.len() > 67108864 { fail std.Malformed { at:rows } }
+    }
+    if rows == 0 { fail std.Malformed { at:0 } }
+    if dst == "xlsx" { return write_xlsx(out.view_of(),"csv")? }
+    out.into_vec()
+}

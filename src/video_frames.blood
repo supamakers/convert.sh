@@ -1,0 +1,144 @@
+namespace convertsh
+
+fn frame_source(src: str) -> bool { has(["y4m","ivf","webm","hevc","mp4","mov","mkv"],src) }
+
+/// Keep video frames in presentation order. AVC packets arrive in decode
+/// order. The same timestamp permutation is checked by the streaming writer.
+fn clip_y4m(m: mp4read.Movie,h264: bool) -> Vec<u8>
+    fails { avc.Error,ffv1.Error,std.Malformed } {
+    let rate = rate_for_duration(m.frame_ns)?
+    let n = m.packets.len()
+    let w = m.width
+    let h = m.height
+    if n == 0 || n > 4095 || m.times_ms.len() != n || m.hevc_tag != "" || w < 16 || h < 16 ||
+        w > 4096 || h > 4096 || (w|h)%2 != 0 { fail std.Malformed { at:0 } }
+    let slots = display_slots(m,rate)?
+    let width = if m.rotation%180 == 0 { w } else { h }
+    let height = if m.rotation%180 == 0 { h } else { w }
+    let line = "YUV4MPEG2 W$width H$height F${rate.num}:${rate.den} Ip A1:1 C420jpeg\n"
+    let stride = 6+w*h*3/2
+    if stride*n+line.len() > 67108864 { fail std.Malformed { at:n } }
+    let output = Vec.zeroed_u8(line.len()+n*stride)
+    for i in 0..line.len() { output[i] = line.byte(i) }
+    if h264 {
+        let decoder = avc.Decoder.new(m.config.view_of(),w,h)?
+        let fmt = decoder.format()
+        if fmt.depth != 8 || fmt.chroma != 1 { fail std.Malformed { at:0 } }
+        for i in 0..n {
+            let raw = decoder.decode(m.packets[i].view_of())?
+            place_video_frame(mut output,line.len()+slots[i]*stride,stride,orient(move raw,w,h,1,m.rotation)?)?
+        }
+    } else {
+        let decoder = ffv1.Decoder.new(ffv1.Size { width:w,height:h },m.config.view_of())?
+        for i in 0..n {
+            if slots[i] != i { fail std.Malformed { at:i } }
+            let raw = decoder.decode(m.packets[i].view_of())?
+            place_video_frame(mut output,line.len()+i*stride,stride,orient(move raw,w,h,1,m.rotation)?)?
+        }
+    }
+    move output
+}
+
+fn place_video_frame(mut output: Vec<u8>,pos: u64,stride: u64,frame: Vec<u8>) fails { std.Malformed } {
+    if frame.len()+6 != stride { fail std.Malformed { at:pos } }
+    for j in 0u64..6 { output[pos+j] = "FRAME\n".byte(j) }
+    for j in 0..frame.len() { output[pos+6+j] = frame[j] }
+}
+
+fn matroska_clip(data: [u8]) -> Vec<u8> fails { mkvread.Error,avc.Error,ffv1.Error,std.Malformed } {
+    let scan = mkvread.VideoScan.new()
+    while scan.at < data.len {
+        let end = scan.at+std.num.min(data.len-scan.at,scan.want)
+        scan.step(data[scan.at..end],data.len)?
+    }
+    let (h264,idx) = mkvread.finish_video(move scan)?
+    if idx.video.len() > 4095 || idx.movie.hevc_tag != "" { fail std.Malformed { at:0 } }
+    let m = move idx.movie
+    let total = 0u64
+    for s in idx.video {
+        if s.at > data.len || s.size > data.len-s.at || s.size > data.len-total { fail std.Malformed { at:s.at } }
+        total += s.size
+        let packet = data[s.at..s.at+s.size]
+        m.packets.push(std.slice.to_vec(packet))
+    }
+    clip_y4m(m,h264)?
+}
+
+fn clip_component(v: i32) -> u8 {
+    if v < 0 { return 0 }
+    if v >= 255*256 { return 255 }
+    ((v+128)/256).to_u8()
+}
+
+/// Limited-range BT.601 with one chroma sample for each 2x2 luma block.
+fn clip_rgb(planes: [u8],w: u64,h: u64) -> image.Image {
+    let pixels = Vec.zeroed_u8(w*h*4)
+    for y in 0..h {
+        for x in 0..w {
+            let at = y*w+x
+            let uv = w*h+(y/2)*(w/2)+x/2
+            let luma = 298*(planes[at].to_i32()-16)
+            let u = planes[uv].to_i32()-128
+            let v = planes[uv+w*h/4].to_i32()-128
+            pixels[4*at] = clip_component(luma+409*v)
+            pixels[4*at+1] = clip_component(luma-100*u-208*v)
+            pixels[4*at+2] = clip_component(luma+516*u)
+            pixels[4*at+3] = 255
+        }
+    }
+    image.Image { w:w.to_u32(),h:h.to_u32(),pixels:move pixels }
+}
+
+@derive(std.Json)
+struct ClipManifest { width:u64,height:u64,fps_num:u64,fps_den:u64,frames:Vec<FrameEntry> }
+
+fn export_clip(b: [u8],dst: str,selected: u64) -> Vec<u8>
+    fails { image.Error,zip.Error,ffv1.Error,SelectionError,std.Malformed } {
+    let m = y4m_header(b)?
+    let w = m.size.width
+    let h = m.size.height
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || (w|h)%2 != 0 { fail std.Malformed { at:0 } }
+    let (stride,n) = raw_frames(b,m)?
+    if selected > n { fail SelectionError { available:n } }
+    if n > 4095 { fail std.Malformed { at:n } }
+    if selected != 0 || dst == "png" || dst == "jpeg" {
+        let pos = m.start+(std.num.max(1,selected)-1)*stride
+        let img = clip_rgb(b[pos+6..pos+stride],w,h)
+        if dst == "webp" { return image.webp_encode(img)? }
+        if dst == "jpeg" { return image.jpeg_encode(img,90)? }
+        return image.png_encode(img)?
+    }
+    let web = WebpWriter { frames:std.bytes.Bytes.new() }
+    let png = ApngWriter { frames:std.bytes.Bytes.new() }
+    let book = PngBook.new()
+    let frames: Vec<FrameEntry> = []
+    for i in 0..n {
+        let pos = m.start+i*stride
+        let img = clip_rgb(b[pos+6..pos+stride],w,h)
+        let ms = m.rate.time(i+1,1000)-m.rate.time(i,1000)
+        if dst == "webp" { web.add(img,ms)? }
+        else if dst == "apng" { png.add(img,ms.to_u32())? }
+        else {
+            let name = book.add(img,"frame",i+1)?
+            frames.push(FrameEntry { file:move name,delay_ms:ms.to_u32() })
+        }
+    }
+    if dst == "webp" { return web.finish(w,h,1,true)? }
+    if dst == "apng" { return png.finish(w.to_u32(),h.to_u32(),1)? }
+    book.finish(std.json.encode(ClipManifest { width:w,height:h,fps_num:m.rate.num,fps_den:m.rate.den,frames:move frames }))?
+}
+
+fn video_frames(data: [u8],src: str,dst: str,selected: u64) -> Vec<u8> needs { std.tasks.Tasks }
+    fails { av1dec.Error,webm.Error,vp8dec.Error,vp9dec.Error,mp4read.Error,mkvread.Error,avc.Error,hevcdec.Error,
+        image.Error,zip.Error,ffv1.Error,SelectionError,std.Malformed } {
+    if src == "y4m" { return export_clip(data,dst,selected)? }
+    let raw = match src {
+        "mp4" | "mov" => clip_y4m(mp4read.video_only(data)?,true)?,
+        "mkv" => matroska_clip(data)?,
+        "hevc" => hevc_decode(data)?,
+        "webm" => ivf_y4m(webm.to_ivf_without_audio(data)?.view_of())?,
+        "ivf" => ivf_y4m(data)?,
+        _ => fail std.Malformed { at:0 },
+    }
+    export_clip(raw.view_of(),dst,selected)?
+}

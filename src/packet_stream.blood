@@ -78,7 +78,7 @@ fn adts_index(input: std.os.Fd, length: u64) -> (mp4read.Audio,Vec<mp4read.Span>
 }
 
 fn stream_aac(input: std.os.Fd, output: std.os.Fd, length: u64, src: str, dst: str)
-    needs { std.sys.Fs } fails { std.sys.IoError, mp4read.Error, mp4write.Error, aac.Error, flac.Error, std.Malformed } {
+    needs { std.sys.Fs } fails { std.sys.IoError, mp4read.Error, mp4write.Error, aac.Error, flac.Error, opus.Error, std.Malformed } {
     let (a,spans) = if src == "aac" { adts_index(input,length)? }
     else {
         let idx = movie_index(input,length,false)?
@@ -90,7 +90,7 @@ fn stream_aac(input: std.os.Fd, output: std.os.Fd, length: u64, src: str, dst: s
 
 /// Decode or copy AAC from an index without holding the video or the PCM.
 fn indexed_aac(input: std.os.Fd,output: std.os.Fd,a: mp4read.Audio,spans: [mp4read.Span],dst: str)
-    needs { std.sys.Fs } fails { std.sys.IoError,mp4read.Error,mp4write.Error,aac.Error,flac.Error,std.Malformed } {
+    needs { std.sys.Fs } fails { std.sys.IoError,mp4read.Error,mp4write.Error,aac.Error,flac.Error,opus.Error,std.Malformed } {
     if spans.is_empty() || a.wait_ns != 0 || a.times_ms.len() != spans.len() { fail std.Malformed { at: 0 } }
     if dst == "m4a" {
         let sizes = [s.size for s in spans]
@@ -124,6 +124,9 @@ fn indexed_aac(input: std.os.Fd,output: std.os.Fd,a: mp4read.Audio,spans: [mp4re
     let skip = trim_samples(a.delay_ns,hz)?
     let trim = trim_samples(a.padding_ns,hz)?
     if skip+trim >= total || total*ch*2 > PCM_LIMIT { fail std.Malformed { at: 0 } }
+    if dst == "opus" && (total*ch*2 > 67108864 || (hz != 44100 && hz != 48000)) {
+        fail opus.Error { reason:"AAC to Opus requires 44.1 or 48 kHz and at most 64 MiB decoded PCM." }
+    }
     let s = pcm_span(hz.to_u32(),ch.to_u16(),16,0,(total-skip-trim)*ch*2)?
     let encoder = flac.Encoder.new(flac.Format { sample_rate: s.hz,channels: ch.to_u8(),bits_per_sample: 16 })?
     let header = std.bytes.Bytes.new()
@@ -132,7 +135,7 @@ fn indexed_aac(input: std.os.Fd,output: std.os.Fd,a: mp4read.Audio,spans: [mp4re
     let offset = 0u64
     if dst == "mp3" { std.sys.Fs.write_all(output,header.view_of())? }
     else if dst == "flac" { std.sys.Fs.write_all(output,encoder.stream_header())? }
-    else {
+    else if dst != "opus" {
         let container = pcm_header(s,dst)?
         std.sys.Fs.write_all(output,container.view_of())?
     }
@@ -152,11 +155,17 @@ fn indexed_aac(input: std.os.Fd,output: std.os.Fd,a: mp4read.Audio,spans: [mp4re
         let hi = std.num.min(total-trim,start+decoder.samples())
         if hi > lo {
             for j in (lo-start)*ch..(hi-start)*ch {
-                if dst == "wav" || dst == "flac" || dst == "mp3" { pcm.push_u16_le(samples[j].to_u16()) }
+                if dst == "wav" || dst == "flac" || dst == "mp3" || dst == "opus" { pcm.push_u16_le(samples[j].to_u16()) }
                 else { pcm.push_u16_be(samples[j].to_u16()) }
             }
         }
-        if mp3 is .Some(plan) {
+        if dst == "opus" {
+            pending.push_bytes(pcm.view_of())
+            if i+1 == spans.len() {
+                let encoded = opus_from_pcm(pending.view_of(),s.hz,s.channels,16,false)?
+                std.sys.Fs.write_all(output,encoded.view_of())?
+            }
+        } else if mp3 is .Some(plan) {
             pending.push_bytes(pcm.view_of())
             let end = offset+pending.len()/(ch*2)
             let last = i+1 == spans.len()

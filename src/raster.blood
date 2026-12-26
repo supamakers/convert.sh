@@ -37,6 +37,7 @@ fn raster(img: image.Image, dst: str) -> Vec<u8> {
 struct SelectionError { available: u64 }
 
 fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { SelectionError, std.compress.deflate.Error, zip.Error, image.Error, xml.Error, svg.Error, std.Malformed } {
+    if dst == "gif" && (src == "apng" || src == "webp") && frame == 0 { return to_gif(data,src)? }
     if dst == "apng" { return to_apng(data,src,frame)? }
     if src == "apng" && dst == "webp" && frame == 0 { return apng_webp(data)? }
     if src == "gif" && dst == "webp" && frame == 0 { return gif_webp(data)? }
