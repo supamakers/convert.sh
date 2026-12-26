@@ -1,0 +1,76 @@
+namespace convertsh
+
+/// Column-major 3×4 affine transform. Nodes use either a matrix or T · R · S.
+struct GlbTransform { a: MeshPoint, b: MeshPoint, c: MeshPoint, p: MeshPoint }
+
+fn mesh_zero() -> MeshPoint { MeshPoint { x:0.0,y:0.0,z:0.0 } }
+
+fn MeshPoint.times(v: MeshPoint,k: f64) -> MeshPoint {
+    MeshPoint { x:v.x*k,y:v.y*k,z:v.z*k }
+}
+
+fn MeshPoint.plus(v: MeshPoint,w: MeshPoint) -> MeshPoint {
+    MeshPoint { x:v.x+w.x,y:v.y+w.y,z:v.z+w.z }
+}
+
+fn MeshPoint.finite(v: MeshPoint) -> bool {
+    std.f32.is_finite(v.x.to_f32()) && std.f32.is_finite(v.y.to_f32()) && std.f32.is_finite(v.z.to_f32())
+}
+
+fn glb_identity() -> GlbTransform {
+    GlbTransform { a:MeshPoint { x:1.0,y:0.0,z:0.0 }, b:MeshPoint { x:0.0,y:1.0,z:0.0 },
+        c:MeshPoint { x:0.0,y:0.0,z:1.0 }, p:mesh_zero() }
+}
+
+fn GlbTransform.vector(t: GlbTransform,x: MeshPoint) -> MeshPoint {
+    t.a.times(x.x).plus(t.b.times(x.y)).plus(t.c.times(x.z))
+}
+
+fn GlbTransform.point(t: GlbTransform,x: MeshPoint) -> MeshPoint fails { std.Malformed } {
+    let p = t.vector(x).plus(t.p)
+    if !p.finite() { fail std.Malformed { at:0 } }
+    p
+}
+
+fn GlbTransform.det(t: GlbTransform) -> f64 { t.a.dot(t.b.cross(t.c)) }
+
+/// Apply inverse transpose via cofactors and normalize after nonuniform scaling.
+fn GlbTransform.normal(t: GlbTransform,v: MeshPoint) -> MeshPoint fails { std.Malformed } {
+    let n = t.b.cross(t.c).times(v.x).plus(t.c.cross(t.a).times(v.y)).plus(t.a.cross(t.b).times(v.z))
+    let d = std.f64.sqrt(n.dot(n))
+    if d == 0.0 || !std.f64.is_finite(d) { fail std.Malformed { at:0 } }
+    n.times((if t.det() < 0.0 { -1.0 } else { 1.0 })/d)
+}
+
+fn glb_local(node: std.json.DocNode) -> GlbTransform fails { std.Malformed } {
+    if node.get("matrix").is_some() {
+        if node.get("translation").is_some() || node.get("scale").is_some() || node.get("rotation").is_some() {
+            fail std.Malformed { at:0 }
+        }
+        let m = glb_array(node,"matrix",Vec.filled<f64>(16,0.0))?
+        if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 { fail std.Malformed { at:0 } }
+        return GlbTransform { a:MeshPoint { x:m[0],y:m[1],z:m[2] },b:MeshPoint { x:m[4],y:m[5],z:m[6] },
+            c:MeshPoint { x:m[8],y:m[9],z:m[10] },p:MeshPoint { x:m[12],y:m[13],z:m[14] } }
+    }
+    let t = glb_array(node,"translation",[0.0,0.0,0.0])?
+    let s = glb_array(node,"scale",[1.0,1.0,1.0])?
+    let q = glb_array(node,"rotation",[0.0,0.0,0.0,1.0])?
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    let norm = x*x+y*y+z*z+w*w
+    if std.f64.abs(norm-1.0) > 0.001 { fail std.Malformed { at:0 } }
+    let k = 2.0/norm
+    let a = MeshPoint { x:1.0-k*(y*y+z*z),y:k*(x*y+z*w),z:k*(x*z-y*w) }
+    let b = MeshPoint { x:k*(x*y-z*w),y:1.0-k*(x*x+z*z),z:k*(y*z+x*w) }
+    let c = MeshPoint { x:k*(x*z+y*w),y:k*(y*z-x*w),z:1.0-k*(x*x+y*y) }
+    GlbTransform { a:a.times(s[0]),b:b.times(s[1]),c:c.times(s[2]),p:MeshPoint { x:t[0],y:t[1],z:t[2] } }
+}
+
+fn GlbTransform.compose(parent: GlbTransform,child: GlbTransform) -> GlbTransform fails { std.Malformed } {
+    let t = GlbTransform { a:parent.vector(child.a),b:parent.vector(child.b),
+        c:parent.vector(child.c),p:parent.point(child.p)? }
+    if !t.a.finite() || !t.b.finite() || !t.c.finite() { fail std.Malformed { at:0 } }
+    t
+}

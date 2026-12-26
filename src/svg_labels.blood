@@ -3,9 +3,9 @@ namespace convertsh
 /// Simple embedded CSS only. Resolve presentation attributes, selector groups of
 /// increasing specificity, then inline style. Reject unsupported selector syntax.
 struct SvgRule { rank: u64, key: str, body: str }
-struct SvgElement { tag: xml.Token, depth: u64, end: u64, label: str }
+struct SvgElement { tag: xml.Token, depth: u64, end: u64, runs: Vec<SvgRun> }
 @derive(Copy)
-struct SvgFont { size: f64, shift: f64, spacing: f64, bold: bool, italic: bool }
+struct SvgFont { size: f64, shift: f64, spacing: f64, bold: bool, italic: bool, rtl: bool }
 
 fn svg_rules(css: str, mut rules: Vec<SvgRule>) fails { std.Malformed } {
     if css.len() > 32768 { fail std.Malformed { at: 0 } }
@@ -74,6 +74,7 @@ fn svg_font(t: xml.Token, b: [u8], style: str, parent: SvgFont) -> SvgFont fails
     let weight = attr(t,b,"font-weight")
     let slant = attr(t,b,"font-style")
     let tracking = attr(t,b,"letter-spacing")
+    let direction = attr(t,b,"direction")
     for decl in style.split(";") {
         let pair = decl.split(":")
         if pair.len() != 2 { continue }
@@ -81,6 +82,7 @@ fn svg_font(t: xml.Token, b: [u8], style: str, parent: SvgFont) -> SvgFont fails
         if pair[0].trim() == "text-anchor" { anchor = pair[1].trim() }
         if pair[0].trim() == "font-weight" { weight = pair[1].trim() }
         if pair[0].trim() == "font-style" { slant = pair[1].trim() }
+        if pair[0].trim() == "direction" { direction = pair[1].trim() }
         if pair[0].trim() == "letter-spacing" { tracking = pair[1].trim() }
     }
     let scale = svg_px(size,parent.size)?
@@ -110,12 +112,18 @@ fn svg_font(t: xml.Token, b: [u8], style: str, parent: SvgFont) -> SvgFont fails
         _ => svg_px(tracking,0.0)?,
     }
     if spacing <= -scale*0.75 || spacing > 4096.0 { fail std.Malformed { at: t.start } }
-    SvgFont { size: scale, shift, spacing, bold, italic }
+    let rtl = match direction {
+        "" | "inherit" => parent.rtl,
+        "rtl" => true,
+        "ltr" => false,
+        _ => fail std.Malformed { at:t.start },
+    }
+    SvgFont { size: scale, shift, spacing, bold, italic, rtl }
 }
 
 /// Each 5×7 glyph has one byte per row, most significant row first.
 /// Keep lettering inside the SVG scene so transforms and paint order still apply.
-fn svg_label(t: xml.Token, b: [u8], font: SvgFont, value: str, mut out: std.bytes.Bytes) fails { std.Malformed } {
+fn svg_letters(t: xml.Token,b: [u8],codes: Vec<u64>) -> Vec<u64> fails { std.Malformed } {
     let glyphs: [u64;95] = [
         0x00000000000000,0x04040404040004,0x0a0a0a00000000,0x0a1f0a0a1f0a00,0x040f140e051e04,0x19190204081313,0x0c12140815120d,0x04040400000000,
         0x02040808080402,0x08040202020408,0x0004150e150400,0x0004041f040400,0x00000000000408,0x0000001f000000,0x00000000000004,0x01010204081010,
@@ -130,25 +138,41 @@ fn svg_label(t: xml.Token, b: [u8], font: SvgFont, value: str, mut out: std.byte
         0x00001e111e1010,0x00000f110f0101,0x00001619101010,0x00000f100e011e,0x08081c08080906,0x0000111111110f,0x00001111110a04,0x0000111115150a,
         0x0000110a040a11,0x000011110f010e,0x00001f0204081f,0x02040408040402,0x04040404040404,0x08040402040408,0x00000916000000
     ]
-    if value.len() > 4096 || t.attr(b,"rotate") is .Some(_) || t.attr(b,"textLength") is .Some(_) {
-        fail std.Malformed { at: t.start }
-    }
+    if t.attr(b,"rotate").is_some() || t.attr(b,"textLength").is_some() { fail std.Malformed { at:t.start } }
     let chars: Vec<u64> = []
-    let space = false
-    for scalar in value.chars() {
-        let c = scalar.to_u64()
-        if c == 32 || c == 10 || c == 13 || c == 9 { space = !chars.is_empty(); continue }
-        if space { chars.push(0); space = false }
-        if c == 160 { chars.push(0) }
-        else if c >= 32 && c <= 126 { chars.push(glyphs[c-32]) }
-        else { chars.push(svg_extra_glyph(c)?) }
+    let hebrew = false
+    let letters = false
+    for c in codes {
+        if c == 32 || c == 160 { chars.push(0) }
+        else if c >= 0x5d0 && c <= 0x5ea {
+            hebrew = true
+            chars.push(svg_hebrew(c))
+        } else {
+            if c >= 192 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { letters = true }
+            if c >= 32 && c <= 126 { chars.push(glyphs[c-32]) }
+            else { chars.push(svg_extra_glyph(c)?) }
+        }
     }
-    if chars.is_empty() { return }
+    if !hebrew { return move chars }
+    // A single unpointed Hebrew run, with decimal digit sequences left to right.
+    if letters { fail std.Malformed { at:t.start } }
+    let reversed: Vec<u64> = []
+    let end = codes.len()
+    while end > 0 {
+        let start = end-1
+        if codes[start] >= 48 && codes[start] <= 57 {
+            while start > 0 && codes[start-1] >= 48 && codes[start-1] <= 57 { start -= 1 }
+        }
+        for i in start..end { reversed.push(chars[i]) }
+        end = start
+    }
+    move reversed
+}
+
+fn svg_paint(font: SvgFont,chars: Vec<u64>,x: f64,baseline: f64,mut out: std.bytes.Bytes) {
     let scale = font.size/8.0
     let advance = scale*6.0+font.spacing
-    let width = advance*chars.len().to_f64()-font.spacing
-    let x = svg_px(attr(t,b,"x"),0.0)?+svg_px(attr(t,b,"dx"),0.0)?-font.shift*width
-    let y = svg_px(attr(t,b,"y"),0.0)?+svg_px(attr(t,b,"dy"),0.0)?-scale*7.0
+    let y = baseline-scale*7.0
     out.push_str("<path transform=\"translate($x $y) scale($scale)\" d=\"")
     for i in 0..chars.len() {
         let bits = chars[i]
@@ -171,7 +195,7 @@ fn svg_label(t: xml.Token, b: [u8], font: SvgFont, value: str, mut out: std.byte
 
 fn expand_svg(b: [u8], items: Vec<SvgElement>, rules: Vec<SvgRule>) -> Vec<u8> fails { std.Malformed } {
     let out = std.bytes.Bytes.new()
-    let fonts: [SvgFont;129] = [SvgFont { size: 16.0, shift: 0.0, spacing: 0.0, bold: false, italic: false };129]
+    let fonts: [SvgFont;129] = [SvgFont { size: 16.0, shift: 0.0, spacing: 0.0, bold: false, italic: false, rtl:false };129]
     let at = 0u64
     let total = 0u64
     for item in items {
@@ -182,24 +206,14 @@ fn expand_svg(b: [u8], items: Vec<SvgElement>, rules: Vec<SvgRule>) -> Vec<u8> f
         let style = svg_style(t,b,rules)?
         let text = t.named(b,"text")
         if text { out.push_str("<g") } else { out.push_bytes(b[t.start..t.name_end]) }
-        let attrs = t.attrs(b)
-        while attrs.next(b) is .Some(a) {
-            if a.named(b,"style") { continue }
-            out.push_byte(' ')
-            out.push_bytes(b[a.name_start..a.value_end+1])
-        }
-        if !style.is_empty() {
-            out.push_str(" style=\"")
-            xml.escape_attr(mut out,style)
-            out.push_byte('"')
-        }
+        svg_attributes(t,b,style,mut out)?
         let font = svg_font(t,b,style,fonts[item.depth])?
         if t.kind is .StartTag { fonts[item.depth+1] = font }
         if text {
-            total += item.label.len()
+            for run in item.runs { total += run.content.len() }
             if total > 16384 { fail std.Malformed { at: t.start } }
             out.push_str(">")
-            svg_label(t,b,font,item.label,mut out)?
+            svg_runs(item,b,rules,font,mut out)?
             out.push_str("</g>")
         } else {
             out.push_str(if t.kind is .EmptyTag { "/>" } else { ">" })

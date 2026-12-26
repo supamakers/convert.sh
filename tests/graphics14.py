@@ -129,7 +129,7 @@ def check(exe, exercise):
             assert alpha.crop((index * 12, 0, (index + 1) * 12, 18)).getbbox()
     for markup in [
         '<text x="2" y="18">字</text>',
-        '<text y="18"><tspan>X</tspan></text>',
+        '<text y="18"><textPath>X</textPath></text>',
         "<style>g rect {fill:red}</style>",
         '<style>.x {filter:url(#blur)}</style><rect class="x"/>',
         '<text x="1 2" y="18">AB</text>',

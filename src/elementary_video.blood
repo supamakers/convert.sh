@@ -1,0 +1,41 @@
+namespace convertsh
+
+/// Elementary MPEG video carries its own sequence clock. Decode in
+/// presentation order and reject fields or rate changes Y4M cannot express.
+fn mpeg_planes(data:[u8],src:str) -> Vec<u8> needs { std.tasks.Tasks } fails { mpeg2.Error,std.Malformed } {
+    let units = mpeg2.units(data)?
+    let n = units.len()
+    if n == 0 || n > 10000 { fail std.Malformed { at:n } }
+    let decoder = mpeg2.Decoder.new()
+    let out = std.bytes.Bytes.new()
+    let count = 0u64
+    let header = ""
+    for i in 0..n+1 {
+        let frames:Vec<mpeg2.Frame> = []
+        if i == n { decoder.flush(mut frames)? }
+        else {
+            let unit = units[i]
+            decoder.decode(data[unit.start..unit.end],.None,mut frames)?
+        }
+        let s = decoder.sequence
+        if s.width == 0 || s.height == 0 || s.width > 4096 || s.height > 4096 || (s.width|s.height)%2 != 0 ||
+            s.tall || s.mpeg2 != (src == "m2v") || s.rate == 0 || s.scale == 0 { fail std.Malformed { at:i } }
+        let rate = rate_for_duration((1000000000*s.scale+s.rate/2)/s.rate)?
+        let line = "YUV4MPEG2 W${s.width} H${s.height} F${rate.num}:${rate.den} Ip A1:1 C420jpeg\n"
+        if i == 0 {
+            if n*(6+s.width*s.height*3/2)+line.len() > 67108864 { fail std.Malformed { at:n } }
+            header = line.clone()
+            out.push_str(line)
+        } else if header != line { fail std.Malformed { at:i } }
+        for f in frames {
+            if f.interlaced || f.fields != 2 || f.tall || f.pixels.len() != s.width*s.height*3/2 || count >= n {
+                fail std.Malformed { at:i }
+            }
+            out.push_str("FRAME\n")
+            out.push_bytes(f.pixels.view_of())
+            count += 1
+        }
+    }
+    if count != n { fail std.Malformed { at:count } }
+    out.into_vec()
+}

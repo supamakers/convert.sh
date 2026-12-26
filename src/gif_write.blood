@@ -1,10 +1,13 @@
 namespace convertsh
 
-/// Reuse Blood's exact GIF palette and LZW encoder for each composited
+/// Reuse Blood's native palette and LZW encoder for each composited
 /// canvas. Save the first packet until we know whether later frames need
 /// transparency. Subsequent packets use independent local color tables.
 struct GifWriter {
     first: Vec<u8> = []
+    count: u64 = 0
+    w: u32 = 0
+    h: u32 = 0
     first_delay: u16 = 0
     spare: bool = false
     hidden: Option<u32> = .None
@@ -35,11 +38,16 @@ fn GifWriter.add(mut writer: GifWriter,frame: view image.Image,ns: u64)
     fails { image.Error,std.Malformed } {
     // Round frame boundaries, carrying the fractional centisecond across
     // frames so a long sequence does not drift from the source clock.
+    writer.count += 1
+    if writer.count == 1 { writer.w = frame.w; writer.h = frame.h }
+    let size = frame.w.to_u64()*frame.h.to_u64()
+    if size > 16777216 || writer.count > 4095 || writer.count*size > 268435456 ||
+        frame.w != writer.w || frame.h != writer.h || ns > 655360000000 { fail image.Error.Unsupported }
     let total = writer.carry_ns+ns
     let ticks = total/10000000
     if ticks > 65535 { fail image.Error.Unsupported }
     writer.carry_ns = total%10000000
-    let packet = image.gif_encode(frame)?
+    let packet = gif_still_encode(frame)?
     let b = packet.view_of()
     if b.len < 26 || !std.bytes.eq(b[..6],"GIF89a") || b[10]&128 == 0 || b[b.len-1] != 59 {
         fail std.Malformed { at:0 }
@@ -56,11 +64,18 @@ fn GifWriter.add(mut writer: GifWriter,frame: view image.Image,ns: u64)
         if !std.bytes.eq(b[end..end+4],b"\x21\xf9\x04\x01") || index.to_u64() >= entries {
             fail std.Malformed { at:end }
         }
-        // All transparent pixels expose the same cleared canvas. Preserve
-        // hidden RGB exactly or decline the animation.
-        let rgb = std.bytes.load_u32_le(b,13+index.to_u64()*3)&0xffffff
-        if writer.hidden.unwrap_or(rgb) != rgb { fail image.Error.Unsupported }
-        writer.hidden = .Some(rgb)
+        // All transparent pixels expose the first cleared canvas. Invisible
+        // RGB can therefore change when frames disagree about the color.
+        if writer.hidden.is_none() {
+            writer.hidden = .Some(std.bytes.load_u32_le(b,13+index.to_u64()*3)&0xffffff)
+            if !writer.first.is_empty() && !writer.spare && (writer.first[10]&7) == 7 {
+                // Preserve all 256 colors in fully opaque sequences. Only
+                // reserve the first transparent slot once we actually need it.
+                let first = image.decode(writer.first.view_of(),image.Caps { max_pixels:16777216 })?
+                writer.first = gif_reduce(first,255)?
+                writer.spare = true
+            }
+        }
     }
     if writer.first.is_empty() {
         writer.first_delay = ticks.to_u16()
@@ -126,7 +141,7 @@ fn to_gif(data: [u8],src: str) -> Vec<u8> fails { image.Error,std.Malformed } {
     let writer = GifWriter { frames:std.bytes.Bytes.new() }
     if src == "webp" {
         let r = WebpCursor.open(data)?
-        if r.pos == 0 { return image.gif_encode(r.canvas)? }
+        if r.pos == 0 { return gif_still_encode(r.canvas)? }
         while r.next(data)? is .Some(delay) {
             writer.add(r.canvas,delay.to_u64()*1000000)?
         }

@@ -1,0 +1,186 @@
+namespace convertsh
+
+/// Aggregate the 5 high bits of each RGB channel. Use the full-resolution
+/// sums for the representative colors, including very dark gradients.
+@derive(Copy)
+struct GifBin {
+    count: u64 = 0
+    sums: [u64; 3] = [0u64;3]
+}
+
+@derive(Copy)
+struct GifBox {
+    lo: u64, hi: u64
+    axis: u64 = 0
+    cut: u64 = 0
+    score: u64 = 0
+    color: [u64; 3] = [0u64;3]
+}
+
+fn gif_bin(pixels: [u8],at: u64) -> u64 {
+    ((pixels[at].to_u64() >> 3) << 10) | ((pixels[at+1].to_u64() >> 3) << 5) | (pixels[at+2].to_u64() >> 3)
+}
+
+/// Split along the most variable channel at its weighted mean. Under
+/// the canvas cap (2^24 pixels) each channel sum fits in 32 bits.
+fn gif_box(bins: Vec<GifBin>,order: Vec<u64>,lo: u64,hi: u64) -> GifBox {
+    let box = GifBox { lo,hi }
+    let sum = GifBin {}
+    let squares = [0u64;3]
+    for i in lo..hi {
+        let cell = bins[order[i]]
+        sum.count += cell.count
+        for c in 0u64..3 {
+            let v = cell.sums[c]
+            sum.sums[c] += v*cell.count
+            squares[c] += v*v*cell.count
+        }
+    }
+    let weights = [3u64,4,2]
+    for c in 0u64..3 {
+        let v = sum.sums[c]
+        box.color[c] = (v+sum.count/2)/sum.count
+        let score = (squares[c]-v*v/sum.count)*weights[c]
+        if score > box.score {
+            box.axis = c
+            box.score = score
+            box.cut = v/sum.count
+        }
+    }
+    box
+}
+
+fn gif_centers(bins: Vec<GifBin>,mut order: Vec<u64>,budget: u64) -> Vec<GifBox> {
+    let boxes: Vec<GifBox> = []
+    boxes.push(gif_box(bins,order,0,order.len()))
+    while boxes.len() < budget {
+        let index = 0u64
+        for j in 1u64..boxes.len() {
+            if boxes[j].score > boxes[index].score { index = j }
+        }
+        let box = boxes[index]
+        if box.score == 0 { break }
+        let mid = box.lo
+        for i in box.lo..box.hi {
+            if bins[order[i]].sums[box.axis] <= box.cut {
+                let swap = order[mid]
+                order[mid] = order[i]
+                order[i] = swap
+                mid += 1
+            }
+        }
+        if mid == box.lo || mid == box.hi { break }
+        boxes[index] = gif_box(bins,order,box.lo,mid)
+        boxes.push(gif_box(bins,order,mid,box.hi))
+    }
+    move boxes
+}
+
+/// Two weighted Lloyd refinements assign neighboring bins to the nearest
+/// actual palette color. No spatial noise or frame-to-frame random seed.
+fn gif_refine(bins: Vec<GifBin>,order: Vec<u64>,mut boxes: Vec<GifBox>) -> Vec<u8> {
+    let index = Vec.zeroed_u8(32768)
+    for pass in 0u64..2 {
+        let totals = Vec.filled<GifBin>(boxes.len(),GifBin {})
+        for key in order {
+            let cell = bins[key]
+            let best = 0u64
+            let distance = 1000000i32
+            for j in 0..boxes.len() {
+                let r = boxes[j].color[0].to_i32()-cell.sums[0].to_i32()
+                let g = boxes[j].color[1].to_i32()-cell.sums[1].to_i32()
+                let b = boxes[j].color[2].to_i32()-cell.sums[2].to_i32()
+                let d = 3*r*r+4*g*g+2*b*b
+                if d < distance {
+                    best = j
+                    distance = d
+                    if d == 0 { break }
+                }
+            }
+            index[key] = best.to_u8()
+            totals[best].count += cell.count
+            for c in 0u64..3 { totals[best].sums[c] += cell.sums[c]*cell.count }
+        }
+        for j in 0..boxes.len() {
+            let sum = totals[j]
+            if sum.count > 0 {
+                for c in 0u64..3 { boxes[j].color[c] = (sum.sums[c]+sum.count/2)/sum.count }
+            }
+        }
+    }
+    move index
+}
+
+/// Keep exact 24-bit representatives for sparse artwork. In particular
+/// a 257-color gradient should lose one shade, not most of its levels.
+/// Bound the lookup table and use RGB555 buckets for photographic input.
+fn gif_sparse(img: image.Image) -> Option<Map<u32,u64>> {
+    let lookup: Map<u32,u64> = Map.new()
+    let pixels = img.pixels.view_of()
+    for i in 0..pixels.len/4 {
+        if pixels[4*i+3] == 0 { continue }
+        let key = std.bytes.load_u32_le(pixels,4*i)
+        if !lookup.contains(key) {
+            let n = lookup.len()
+            if n == 4096 { return .None }
+            lookup.insert(key,n)
+        }
+    }
+    .Some(move lookup)
+}
+
+fn gif_key(pixels: [u8],at: u64,sparse: Option<Map<u32,u64>>) -> u64 {
+    if sparse is .Some(lookup) { return lookup.lookup(std.bytes.load_u32_le(pixels,at)) ?? 0 }
+    gif_bin(pixels,at)
+}
+
+fn gif_reduce(frame: view image.Image,limit: u64) -> Vec<u8> fails { image.Error } {
+    let img = frame.to_owned()
+    let transparent = false
+    for i in 0..img.pixels.len()/4 {
+        let at = 4*i
+        if img.pixels[at+3] < 128 {
+            transparent = true
+            for c in 0u64..4 { img.pixels[at+c] = 0 }
+        } else { img.pixels[at+3] = 255 }
+    }
+    if limit == 256 {
+        // Binary-alpha normalization alone can restore an exact palette.
+        let normalized = try { image.gif_encode(img)? } catch { image.Error.Unsupported => [], _ => ? }
+        if !normalized.is_empty() { return move normalized }
+    }
+    let sparse = gif_sparse(img)
+    let bins = Vec.filled<GifBin>(if sparse.is_some() { 4096 } else { 32768 },GifBin {})
+    let order: Vec<u64> = []
+    for i in 0..img.pixels.len()/4 {
+        let at = 4*i
+        if img.pixels[at+3] == 0 { continue }
+        let k = gif_key(img.pixels.view_of(),at,sparse)
+        if bins[k].count == 0 { order.push(k) }
+        bins[k].count += 1
+        for c in 0u64..3 { bins[k].sums[c] += img.pixels[at+c].to_u64() }
+    }
+    if order.is_empty() { return image.gif_encode(img)? }
+    for key in order {
+        let n = bins[key].count
+        for c in 0u64..3 { bins[key].sums[c] = (bins[key].sums[c]+n/2)/n }
+    }
+    let budget = if transparent { limit-1 } else { limit }
+    let boxes = gif_centers(bins,mut order,budget)
+    let index = gif_refine(bins,order,mut boxes)
+    for i in 0..img.pixels.len()/4 {
+        let at = 4*i
+        if img.pixels[at+3] == 0 { continue }
+        let k = gif_key(img.pixels.view_of(),at,sparse)
+        let color = boxes[index[k].to_u64()].color
+        for c in 0u64..3 { img.pixels[at+c] = color[c].to_u8() }
+    }
+    image.gif_encode(img)?
+}
+
+fn gif_still_encode(img: view image.Image) -> Vec<u8> fails { image.Error } {
+    try { image.gif_encode(img)? } catch {
+        image.Error.Unsupported => gif_reduce(img,256)?,
+        _ => ?,
+    }
+}

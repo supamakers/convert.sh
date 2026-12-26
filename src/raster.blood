@@ -89,7 +89,7 @@ fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { Selecti
         "png" => image.png_encode(img)?,
         "bmp" => image.bmp_encode(img)?,
         "qoi" => image.qoi_encode(img)?,
-        "gif" => image.gif_encode(img)?,
+        "gif" => gif_still_encode(img)?,
         "ppm" => image.ppm_encode(img)?,
         "webp" => image.webp_encode(img)?,
         _ => raster(img, dst),

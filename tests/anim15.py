@@ -153,12 +153,14 @@ def check(exe, exercise, convert, ff):
         "-",
     ) == b"".join(pixels(src))
 
-    for a, b, plays in [
-        (colors(256), blank, 1),
-        (opaque, colors(257), 1),
-        (opaque, Image.new("RGBA", opaque.size, (0, 100, 20, 128)), 1),
-        (opaque, blank, 65537),
-    ]:
+    for idx, (a, b, plays) in enumerate(
+        [
+            (colors(256), blank, 1),
+            (opaque, colors(257), 1),
+            (opaque, Image.new("RGBA", opaque.size, (0, 100, 20, 128)), 1),
+            (opaque, blank, 65537),
+        ]
+    ):
         a.save(
             "unsupported15.apng",
             save_all=True,
@@ -166,7 +168,12 @@ def check(exe, exercise, convert, ff):
             loop=plays,
             duration=80,
         )
-        reject("unsupported15.apng")
+        if plays > 65536:
+            reject("unsupported15.apng")
+        else:
+            output = f"adapted15-{idx}.gif"
+            exercise("unsupported15.apng", output)
+            assert len(pixels(output)) == 2
     frames[0].save(
         "partial15.webp",
         save_all=True,
@@ -174,7 +181,10 @@ def check(exe, exercise, convert, ff):
         append_images=[Image.new("RGBA", size, (250, 22, 100, 150))],
         duration=100,
     )
-    reject("partial15.webp")
+    exercise("partial15.webp", "partial15.gif")
+    assert pixels("partial15.gif")[1] == bytes((250, 22, 100, 255)) * (
+        size[0] * size[1]
+    )
     selected("partial15.webp", 1)
     frames[0].save("static15.webp", lossless=True)
     exercise("static15.webp", "static15.gif")

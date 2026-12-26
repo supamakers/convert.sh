@@ -1,0 +1,160 @@
+namespace convertsh
+
+/// Tokenize the declarative subset shared by ToUnicode maps and page streams.
+/// Strings stay byte slices. No PostScript or PDF commands are executed.
+@derive(Copy)
+struct PdfTokens { pos: u64,start: u64,end: u64 }
+
+fn PdfTokens.new() -> PdfTokens { PdfTokens { pos:0,start:0,end:0 } }
+
+fn pdf_space(c: u8) -> bool {
+    c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32
+}
+
+fn PdfTokens.next(mut lex: PdfTokens,b: [u8]) -> str fails { std.Malformed } {
+    while lex.pos < b.len {
+        if pdf_space(b[lex.pos]) { lex.pos += 1; continue }
+        if b[lex.pos] != '%' { break }
+        while lex.pos < b.len && b[lex.pos] != '\r' && b[lex.pos] != '\n' { lex.pos += 1 }
+    }
+    if lex.pos >= b.len { return "" }
+    let first = lex.pos
+    let c = b[first]
+    lex.pos += 1
+    lex.start = lex.pos
+    if (c == '<' || c == '>') && lex.pos < b.len && b[lex.pos] == c {
+        lex.pos += 1
+    } else if c == '<' {
+        while lex.pos < b.len && b[lex.pos] != '>' { lex.pos += 1 }
+        if lex.pos >= b.len { fail std.Malformed { at:first } }
+        lex.end = lex.pos
+        lex.pos += 1
+        return "<>"
+    } else if c == '(' {
+        let depth = 1u64
+        while lex.pos < b.len {
+            let d = b[lex.pos]
+            lex.pos += 1
+            if d == '\\' { lex.pos += 1; continue }
+            if d == '(' { depth += 1 }
+            if d == ')' { depth -= 1 }
+            if depth == 0 { lex.end = lex.pos-1; return "()" }
+        }
+        fail std.Malformed { at:first }
+    } else if c != '[' && c != ']' && c != '>' && c != ')' {
+        while lex.pos < b.len {
+            let d = b[lex.pos]
+            if pdf_space(d) || d == '[' || d == ']' || d == '(' || d == ')' ||
+                d == '<' || d == '>' || d == '/' || d == '%' { break }
+            lex.pos += 1
+        }
+    }
+    if lex.pos-first > 512 { fail std.Malformed { at:first } }
+    std.text.from_utf8_slice(b[first..lex.pos])?
+}
+
+fn cmap_hex(c: u8) -> u32 fails { std.Malformed } {
+    if c >= '0' && c <= '9' { return (c-'0').to_u32() }
+    if c >= 'a' && c <= 'f' { return (c-'a').to_u32()+10 }
+    if c >= 'A' && c <= 'F' { return (c-'A').to_u32()+10 }
+    fail std.Malformed { at:0 }
+}
+
+fn cmap_number(raw: [u8]) -> u32 fails { std.Malformed } {
+    let value = 0u32
+    for i in 0..raw.len { value = value*16+cmap_hex(raw[i])? }
+    value
+}
+
+fn PdfTokens.code(mut lex: PdfTokens,b: [u8],width: u64) -> u64 fails { std.Malformed } {
+    if lex.next(b)? != "<>" || lex.end-lex.start != 2*width { fail std.Malformed { at:lex.pos } }
+    cmap_number(b[lex.start..lex.end])?.to_u64()
+}
+
+/// Decode a UTF-16BE CMap destination, including surrogate pairs and ligatures.
+/// A sequential bfrange increments the last UTF-16 unit.
+fn cmap_target(raw: [u8],delta: u32) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    // Some MuPDF writers emit supplementary scalars directly in their maps.
+    if raw.len == 5 || raw.len == 6 {
+        let cp = cmap_number(raw)?
+        if cp <= 0xffff || cp+delta > 0x10ffff { fail std.Malformed { at:0 } }
+        let _ = out.push_scalar(cp+delta)
+        return out.to_str()?
+    }
+    if raw.len == 0 || raw.len%4 != 0 || raw.len > 64 { fail std.Malformed { at:0 } }
+    let i = 0u64
+    while i < raw.len {
+        let cp = cmap_number(raw[i..i+4])?
+        i += 4
+        if i == raw.len { cp += delta }
+        if cp >= 0xd800 && cp <= 0xdbff {
+            if i+4 > raw.len { fail std.Malformed { at:i } }
+            let low = cmap_number(raw[i..i+4])?
+            i += 4
+            if i == raw.len { low += delta }
+            if low < 0xdc00 || low > 0xdfff { fail std.Malformed { at:i } }
+            cp = 0x10000+(cp-0xd800)*1024+(low-0xdc00)
+        } else if cp > 0xffff || (cp >= 0xdc00 && cp <= 0xdfff) { fail std.Malformed { at:i } }
+        if cp < 32 && cp != 9 { fail std.Malformed { at:i } }
+        let _ = out.push_scalar(cp)
+    }
+    out.to_str()?
+}
+
+struct UnicodeMap { width: u64, values: Map<u64,str> }
+
+fn parse_cmap(b: [u8],mut budget: u64) -> UnicodeMap fails { std.Malformed } {
+    let lex = PdfTokens.new()
+    let result = UnicodeMap { width:0,values:Map.new() }
+    let lower = 0u64
+    let upper = 0u64
+    let previous = ""
+    let started = false
+    let finished = false
+    loop {
+        let op = lex.next(b)?
+        if op.is_empty() { break }
+        if op == "begincmap" {
+            if started { fail std.Malformed { at:lex.pos } }
+            started = true
+        }
+        if op == "endcmap" { finished = true }
+        if op == "usecmap" || op == "begincidchar" || op == "begincidrange" { fail std.Malformed { at:lex.pos } }
+        if op == "begincodespacerange" {
+            if !started || finished || result.width != 0 || previous != "1" || lex.next(b)? != "<>" { fail std.Malformed { at:lex.pos } }
+            let n = lex.end-lex.start
+            if n != 2 && n != 4 { fail std.Malformed { at:lex.pos } }
+            result.width = n/2
+            lower = cmap_number(b[lex.start..lex.end])?.to_u64()
+            upper = lex.code(b,result.width)?
+            if lower > upper || lex.next(b)? != "endcodespacerange" { fail std.Malformed { at:lex.pos } }
+        } else if op == "beginbfchar" || op == "beginbfrange" {
+            let count = decimal(previous)?
+            let range = op == "beginbfrange"
+            if count > 65536 || result.width == 0 || finished { fail std.Malformed { at:lex.pos } }
+            for _ in 0..count {
+                let first = lex.code(b,result.width)?
+                let last = if range { lex.code(b,result.width)? } else { first }
+                if last < first || first < lower || last > upper || last-first+1 > budget { fail std.Malformed { at:lex.pos } }
+                budget -= last-first+1
+                let token = lex.next(b)?
+                let array = range && token == "["
+                if !array && token != "<>" { fail std.Malformed { at:lex.pos } }
+                for code in first..=last {
+                    if array && lex.next(b)? != "<>" { fail std.Malformed { at:lex.pos } }
+                    if result.values.contains(code) { fail std.Malformed { at:lex.pos } }
+                    let delta = if array { 0u32 } else { (code-first).to_u32() }
+                    let value = cmap_target(b[lex.start..lex.end],delta)?
+                    result.values.insert(code,move value)
+                }
+                if array && lex.next(b)? != "]" { fail std.Malformed { at:lex.pos } }
+            }
+            let end = if range { "endbfrange" } else { "endbfchar" }
+            if lex.next(b)? != end { fail std.Malformed { at:lex.pos } }
+        }
+        previous = op.clone()
+    }
+    if !finished || result.width == 0 { fail std.Malformed { at:lex.pos } }
+    result
+}

@@ -1,68 +1,6 @@
 namespace convertsh
 
-fn frame_source(src: str) -> bool { has(["y4m","ivf","webm","hevc","mp4","mov","mkv"],src) }
-
-/// Keep video frames in presentation order. AVC packets arrive in decode
-/// order. The same timestamp permutation is checked by the streaming writer.
-fn clip_y4m(m: mp4read.Movie,h264: bool) -> Vec<u8>
-    fails { avc.Error,ffv1.Error,std.Malformed } {
-    let rate = rate_for_duration(m.frame_ns)?
-    let n = m.packets.len()
-    let w = m.width
-    let h = m.height
-    if n == 0 || n > 4095 || m.times_ms.len() != n || m.hevc_tag != "" || w < 16 || h < 16 ||
-        w > 4096 || h > 4096 || (w|h)%2 != 0 { fail std.Malformed { at:0 } }
-    let slots = display_slots(m,rate)?
-    let width = if m.rotation%180 == 0 { w } else { h }
-    let height = if m.rotation%180 == 0 { h } else { w }
-    let line = "YUV4MPEG2 W$width H$height F${rate.num}:${rate.den} Ip A1:1 C420jpeg\n"
-    let stride = 6+w*h*3/2
-    if stride*n+line.len() > 67108864 { fail std.Malformed { at:n } }
-    let output = Vec.zeroed_u8(line.len()+n*stride)
-    for i in 0..line.len() { output[i] = line.byte(i) }
-    if h264 {
-        let decoder = avc.Decoder.new(m.config.view_of(),w,h)?
-        let fmt = decoder.format()
-        if fmt.depth != 8 || fmt.chroma != 1 { fail std.Malformed { at:0 } }
-        for i in 0..n {
-            let raw = decoder.decode(m.packets[i].view_of())?
-            place_video_frame(mut output,line.len()+slots[i]*stride,stride,orient(move raw,w,h,1,m.rotation)?)?
-        }
-    } else {
-        let decoder = ffv1.Decoder.new(ffv1.Size { width:w,height:h },m.config.view_of())?
-        for i in 0..n {
-            if slots[i] != i { fail std.Malformed { at:i } }
-            let raw = decoder.decode(m.packets[i].view_of())?
-            place_video_frame(mut output,line.len()+i*stride,stride,orient(move raw,w,h,1,m.rotation)?)?
-        }
-    }
-    move output
-}
-
-fn place_video_frame(mut output: Vec<u8>,pos: u64,stride: u64,frame: Vec<u8>) fails { std.Malformed } {
-    if frame.len()+6 != stride { fail std.Malformed { at:pos } }
-    for j in 0u64..6 { output[pos+j] = "FRAME\n".byte(j) }
-    for j in 0..frame.len() { output[pos+6+j] = frame[j] }
-}
-
-fn matroska_clip(data: [u8]) -> Vec<u8> fails { mkvread.Error,avc.Error,ffv1.Error,std.Malformed } {
-    let scan = mkvread.VideoScan.new()
-    while scan.at < data.len {
-        let end = scan.at+std.num.min(data.len-scan.at,scan.want)
-        scan.step(data[scan.at..end],data.len)?
-    }
-    let (h264,idx) = mkvread.finish_video(move scan)?
-    if idx.video.len() > 4095 || idx.movie.hevc_tag != "" { fail std.Malformed { at:0 } }
-    let m = move idx.movie
-    let total = 0u64
-    for s in idx.video {
-        if s.at > data.len || s.size > data.len-s.at || s.size > data.len-total { fail std.Malformed { at:s.at } }
-        total += s.size
-        let packet = data[s.at..s.at+s.size]
-        m.packets.push(std.slice.to_vec(packet))
-    }
-    clip_y4m(m,h264)?
-}
+fn frame_source(src: str) -> bool { has(["m1v","m2v","y4m","ivf","webm","hevc","mp4","mov","mkv"],src) }
 
 fn clip_component(v: i32) -> u8 {
     if v < 0 { return 0 }
@@ -92,53 +30,217 @@ fn clip_rgb(planes: [u8],w: u64,h: u64) -> image.Image {
 @derive(std.Json)
 struct ClipManifest { width:u64,height:u64,fps_num:u64,fps_den:u64,frames:Vec<FrameEntry> }
 
-fn export_clip(b: [u8],dst: str,selected: u64) -> Vec<u8>
-    fails { image.Error,zip.Error,ffv1.Error,SelectionError,std.Malformed } {
-    let m = y4m_header(b)?
-    let w = m.size.width
-    let h = m.size.height
-    if w == 0 || h == 0 || w > 4096 || h > 4096 || (w|h)%2 != 0 { fail std.Malformed { at:0 } }
-    let (stride,n) = raw_frames(b,m)?
-    if selected > n { fail SelectionError { available:n } }
-    if n > 4095 { fail std.Malformed { at:n } }
-    if selected != 0 || dst == "png" || dst == "jpeg" {
-        let pos = m.start+(std.num.max(1,selected)-1)*stride
-        let img = clip_rgb(b[pos+6..pos+stride],w,h)
-        if dst == "webp" { return image.webp_encode(img)? }
-        if dst == "jpeg" { return image.jpeg_encode(img,90)? }
-        return image.png_encode(img)?
+/// Sequence outputs retain encoded data. The decoder may drop each raw
+/// frame once it reaches presentation order. Stills require only one image.
+struct ClipWriter {
+    w:u64
+    h:u64
+    rate:Rate
+    target:u64
+    dst:str
+    shown:u64 = 0
+    still:Vec<u8> = []
+    web:WebpWriter
+    png:ApngWriter
+    gif:GifWriter
+    book:PngBook
+    frames:Vec<FrameEntry> = []
+}
+
+fn ClipWriter.new(w:u64,h:u64,rate:Rate,dst:str,selected:u64,n:u64) -> ClipWriter fails { SelectionError,std.Malformed } {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || (w|h)%2 != 0 || n == 0 || n > 1000000 {
+        fail std.Malformed { at:0 }
     }
-    let web = WebpWriter { frames:std.bytes.Bytes.new() }
-    let png = ApngWriter { frames:std.bytes.Bytes.new() }
-    let book = PngBook.new()
-    let frames: Vec<FrameEntry> = []
-    for i in 0..n {
-        let pos = m.start+i*stride
-        let img = clip_rgb(b[pos+6..pos+stride],w,h)
-        let ms = m.rate.time(i+1,1000)-m.rate.time(i,1000)
-        if dst == "webp" { web.add(img,ms)? }
-        else if dst == "apng" { png.add(img,ms.to_u32())? }
+    if selected > n { fail SelectionError { available:n } }
+    let target = if dst == "png" || dst == "jpeg" { std.num.max(1,selected) } else { selected }
+    if target == 0 && (n > 4095 || n*w*h > 268435456) { fail std.Malformed { at:n } }
+    ClipWriter { w,h,rate,target,dst:dst.clone(),web:WebpWriter { frames:std.bytes.Bytes.new() },
+        png:ApngWriter { frames:std.bytes.Bytes.new() },gif:GifWriter { frames:std.bytes.Bytes.new() },book:PngBook.new() }
+}
+
+fn ClipWriter.add(mut c:ClipWriter,planes:[u8]) fails { image.Error,zip.Error,std.Malformed } {
+    if planes.len != c.w*c.h*3/2 { fail std.Malformed { at:c.shown } }
+    let img = clip_rgb(planes,c.w,c.h)
+    if c.target > 0 {
+        c.still = match c.dst {
+            "webp" => image.webp_encode(img)?,
+            "jpeg" => image.jpeg_encode(img,90)?,
+            "gif" => gif_still_encode(img)?,
+            _ => image.png_encode(img)?,
+        }
+    } else {
+        let i = c.shown
+        let ms = c.rate.time(i+1,1000)-c.rate.time(i,1000)
+        if c.dst == "webp" { c.web.add(img,ms)? }
+        else if c.dst == "apng" { c.png.add(img,ms.to_u32())? }
+        else if c.dst == "gif" { c.gif.add(img,c.rate.time(i+1,1000000000)-c.rate.time(i,1000000000))? }
         else {
-            let name = book.add(img,"frame",i+1)?
-            frames.push(FrameEntry { file:move name,delay_ms:ms.to_u32() })
+            let name = c.book.add(img,"frame",i+1)?
+            c.frames.push(FrameEntry { file:move name,delay_ms:ms.to_u32() })
         }
     }
-    if dst == "webp" { return web.finish(w,h,1,true)? }
-    if dst == "apng" { return png.finish(w.to_u32(),h.to_u32(),1)? }
-    book.finish(std.json.encode(ClipManifest { width:w,height:h,fps_num:m.rate.num,fps_den:m.rate.den,frames:move frames }))?
+    c.shown += 1
+}
+
+fn ClipWriter.finish(move c:ClipWriter,n:u64) -> Vec<u8> fails { image.Error,zip.Error,std.Malformed } {
+    if c.target > 0 && !c.still.is_empty() { return move c.still }
+    if c.shown != n || c.target > 0 { fail std.Malformed { at:c.shown } }
+    if c.dst == "webp" { return c.web.finish(c.w,c.h,1,true)? }
+    if c.dst == "apng" { return c.png.finish(c.w.to_u32(),c.h.to_u32(),1)? }
+    if c.dst == "gif" { return c.gif.finish(1)? }
+    c.book.finish(std.json.encode(ClipManifest { width:c.w,height:c.h,fps_num:c.rate.num,fps_den:c.rate.den,frames:move c.frames }))?
+}
+
+fn export_clip(b:[u8],dst:str,selected:u64) -> Vec<u8>
+    fails { image.Error,zip.Error,ffv1.Error,SelectionError,std.Malformed } {
+    let m = y4m_header(b)?
+    let (stride,n) = raw_frames(b,m)?
+    let c = ClipWriter.new(m.size.width,m.size.height,m.rate,dst,selected,n)?
+    for i in 0..n {
+        if c.target != 0 && c.target != i+1 { continue }
+        let pos = m.start+i*stride
+        c.add(b[pos+6..pos+stride])?
+    }
+    c.finish(n)?
 }
 
 fn video_frames(data: [u8],src: str,dst: str,selected: u64) -> Vec<u8> needs { std.tasks.Tasks }
-    fails { av1dec.Error,webm.Error,vp8dec.Error,vp9dec.Error,mp4read.Error,mkvread.Error,avc.Error,hevcdec.Error,
+    fails { av1dec.Error,webm.Error,vp8dec.Error,vp9dec.Error,hevcdec.Error,mpeg2.Error,
         image.Error,zip.Error,ffv1.Error,SelectionError,std.Malformed } {
-    if src == "y4m" { return export_clip(data,dst,selected)? }
     let raw = match src {
-        "mp4" | "mov" => clip_y4m(mp4read.video_only(data)?,true)?,
-        "mkv" => matroska_clip(data)?,
+        "m1v" | "m2v" => mpeg_planes(data,src)?,
         "hevc" => hevc_decode(data)?,
         "webm" => ivf_y4m(webm.to_ivf_without_audio(data)?.view_of())?,
         "ivf" => ivf_y4m(data)?,
         _ => fail std.Malformed { at:0 },
     }
     export_clip(raw.view_of(),dst,selected)?
+}
+
+fn file_frames(src:str) -> bool { has(["y4m","mp4","mov","mkv"],src) }
+
+fn raw_stills(input:std.os.Fd,length:u64,dst:str,selected:u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError,image.Error,zip.Error,ffv1.Error,SelectionError,std.Malformed } {
+    let head = std.sys.Fs.read_exact_at(input,0,std.num.min(length,1024))?
+    let m = y4m_header(head.view_of())?
+    let stride = m.size.byte_len()?+6
+    let n = (length-m.start)/stride
+    if (length-m.start)%stride != 0 { fail std.Malformed { at:m.start } }
+    let c = ClipWriter.new(m.size.width,m.size.height,m.rate,dst,selected,n)?
+    let start = std.num.max(1,c.target)-1
+    let end = if c.target == 0 { n } else { c.target }
+    let frame = std.bytes.Bytes.new()
+    for i in start..end {
+        let off = m.start+i*stride
+        read_block(input,off,stride,mut frame)?
+        let data = frame.view_of()
+        if !std.bytes.eq(data[..6],"FRAME\n") { fail std.Malformed { at:off } }
+        c.add(data[6..])?
+    }
+    c.finish(n)?
+}
+
+fn clip_index(input:std.os.Fd,length:u64,src:str) -> (bool,mp4read.PacketIndex)
+    needs { std.sys.Fs } fails { std.sys.IoError,mkvread.Error,mp4read.Error,std.Malformed } {
+    if src != "mkv" { return (true,track_index(input,length,.Video)?) }
+    let scan = mkvread.VideoScan.new()
+    let buf = std.bytes.Bytes.new()
+    while scan.at < length {
+        read_block(input,scan.at,std.num.min(length-scan.at,scan.want),mut buf)?
+        scan.step(buf.view_of(),length)?
+    }
+    mkvread.finish_video(move scan)?
+}
+
+fn indexed_stills(input:std.os.Fd,length:u64,src:str,dst:str,selected:u64) -> Vec<u8>
+    needs { std.sys.Fs,std.tasks.Tasks }
+    fails { std.sys.IoError,mkvread.Error,mp4read.Error,mp4write.Error,hevcdec.Error,avc.Error,
+        image.Error,zip.Error,ffv1.Error,SelectionError,std.Malformed } {
+    if src == "y4m" { return raw_stills(input,length,dst,selected)? }
+    let (h264,idx) = clip_index(input,length,src)?
+    let n = idx.video.len()
+    let w = idx.movie.width
+    let h = idx.movie.height
+    let angle = idx.movie.rotation
+    let rate = rate_for_duration(idx.movie.frame_ns)?
+    if n != idx.movie.times_ms.len() || w < 16 || h < 16 { fail std.Malformed { at:n } }
+    let slots = display_slots(idx.movie,rate)?
+    let c = ClipWriter.new(if angle%180 == 0 { w } else { h },if angle%180 == 0 { h } else { w },rate,dst,selected,n)?
+    let config = idx.movie.config.view_of()
+    if idx.movie.hevc_tag != "" {
+        let prefix = mp4write.hevc_prefix(config)?
+        let decoder = hevcdec.Decoder.new()
+        let shown = 0u64
+        for i in 0..n+1 {
+            if i == n { decoder.finish()? }
+            else { feed_hevc(input,input,idx,i,prefix,false,mut decoder)? }
+            while decoder.take() is .Some(p) {
+                if p.tag >= n || slots[p.tag] != shown || p.width != w || p.height != h || p.full_range {
+                    fail std.Malformed { at:i }
+                }
+                shown += 1
+                if c.target == 0 || shown == c.target {
+                    let pixels = orient(p.take_8bit(),w,h,1,angle)?
+                    c.add(pixels.view_of())?
+                    if c.target > 0 { return c.finish(n)? }
+                }
+                decoder.reuse(move p)
+            }
+        }
+    } else if h264 {
+        let decoder = avc.Decoder.new(config,w,h)?
+        let fmt = decoder.format()
+        if fmt.depth != 8 || fmt.chroma != 1 { fail std.Malformed { at:0 } }
+        // A permutation maps decode order to display order. Retain only
+        // pictures waiting on an earlier B-frame, with a strict byte budget.
+        let pending:Vec<Vec<u8>> = Vec.filled(if c.target == 0 { n } else { 0 },[])
+        let queued = 0u64
+        for i in 0..n {
+            let span = idx.video[i]
+            let data = std.sys.Fs.read_exact_at(input,span.at,span.size)?
+            mp4read.check_video_packet(data.view_of(),config)?
+            let pixels = decoder.decode(data.view_of())?
+            if c.target != 0 && c.target != slots[i]+1 { continue }
+            let frame = orient(move pixels,w,h,1,angle)?
+            if c.target != 0 { c.add(frame.view_of())?; break }
+            queued += frame.len()
+            if queued > 134217728 { fail std.Malformed { at:i } }
+            pending[slots[i]] = move frame
+            while c.shown < n && !pending[c.shown].is_empty() {
+                let raw = std.mem.replace(mut pending[c.shown],[])
+                queued -= raw.len()
+                c.add(raw.view_of())?
+            }
+        }
+    } else {
+        let decoder = ffv1.Decoder.new(ffv1.Size { width:w,height:h },config)?
+        for i in 0..n {
+            if slots[i] != i { fail std.Malformed { at:i } }
+            let span = idx.video[i]
+            let data = std.sys.Fs.read_exact_at(input,span.at,span.size)?
+            let pixels = decoder.decode(data.view_of())?
+            if c.target != 0 && c.target != i+1 { continue }
+            let frame = orient(move pixels,w,h,1,angle)?
+            c.add(frame.view_of())?
+            if c.target > 0 { break }
+        }
+    }
+    c.finish(n)?
+}
+
+fn frame_file(path:str,expected:std.sys.Stat,src:str,dst:str,selected:u64) -> Vec<u8>
+    needs { std.sys.Fs,std.tasks.Tasks }
+    fails { std.sys.IoError,mkvread.Error,mp4read.Error,mp4write.Error,hevcdec.Error,avc.Error,
+        image.Error,zip.Error,ffv1.Error,SelectionError,std.Malformed } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    let result = try {
+        if std.sys.Fs.stat_fd(fd)? != expected { fail std.sys.io(.Invalid,path) }
+        let frames = indexed_stills(fd,expected.len,src,dst,selected)?
+        if std.sys.Fs.stat_fd(fd)? != expected { fail std.sys.io(.Invalid,path) }
+        move frames
+    } catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e },
+    }
+    std.sys.Fs.close(move fd)?
+    move result
 }

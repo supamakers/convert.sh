@@ -1,0 +1,37 @@
+namespace convertsh
+
+/// Rebuild a FictionBook 2 document with a stable source-derived ID.
+/// Unknown metadata stays explicit. The date field has no inferred value.
+fn fb2_header(mut out: std.bytes.Bytes,src: [u8],assets: BookAssets) fails { std.Malformed,SheetError } {
+    let id = std.enc.hex_str(std.crypto.sha256(src))
+    out.push_str("<FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\"><description><title-info><genre>unrecognised</genre><author><nickname>")
+    literal(mut out,if assets.creator.is_empty() { "Unknown" } else { assets.creator },false)?
+    out.push_str("</nickname></author><book-title>")
+    literal(mut out,if assets.title.is_empty() { "Converted book" } else { assets.title },false)?
+    out.push_str("</book-title><lang>")
+    literal(mut out,if assets.language.is_empty() { "und" } else { assets.language },false)?
+    out.push_str("</lang></title-info><document-info><author><nickname>convert.sh</nickname></author><program-used>convert.sh</program-used><date/><id>$id</id><version>1.0</version></document-info></description><body>")
+}
+
+fn write_text_fb2(b: [u8]) -> Vec<u8> fails { std.Malformed,SheetError } {
+    let text = std.text.from_utf8_slice(b)?.replace("\r\n","\n").replace("\r","\n")
+    if text.trim().is_empty() { return [] }
+    let out = std.bytes.Bytes.new()
+    fb2_header(mut out,b,BookAssets.new())?
+    out.push_str("<section>")
+    let start = 0u64
+    for i in 0..=text.len() {
+        if i == text.len() && i == start { break }
+        if i < text.len() && text.byte(i) != '\n' { continue }
+        if i == start { out.push_str("<empty-line/>") }
+        else {
+            out.push_str("<p>")
+            literal(mut out,text[start..i],false)?
+            out.push_str("</p>")
+        }
+        if out.len() > 8388500 { fail SheetError.Limit }
+        start = i+1
+    }
+    out.push_str("</section></body></FictionBook>")
+    out.into_vec()
+}

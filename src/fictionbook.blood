@@ -1,12 +1,14 @@
 namespace convertsh
 
 /// Read uncompressed UTF-8 FictionBook bodies in document order. Follow
-/// neither image references nor hyperlinks. The part scanner rejects DTDs,
+/// no external resources. The part scanner rejects DTDs,
 /// mismatched XML, extra roots and more than 128 levels of nesting.
-fn read_fb2(data: [u8],dst: str) -> Vec<u8> fails { xml.Error,std.Malformed,SheetError } {
+fn read_fb2(data: [u8],dst: str) -> Vec<u8> fails { zip.Error,xml.Error,std.Malformed,SheetError } {
     if !std.bytes.is_valid_utf8(data) { fail std.Malformed { at:0 } }
-    let scan = xml.Scanner.new()
     let bom = if data.len >= 3 && std.bytes.eq(data[..3],b"\xef\xbb\xbf") { 3u64 } else { 0u64 }
+    let assets = BookAssets.new()
+    if dst == "html" { fb2_images(data[bom..],mut assets)? }
+    let scan = xml.Scanner.new()
     scan.try_push(data[bom..])?
     scan.finish()
     let p = Part { scan:move scan,stack:[],root:"FictionBook",started:false }
@@ -49,6 +51,10 @@ fn read_fb2(data: [u8],dst: str) -> Vec<u8> fails { xml.Error,std.Malformed,Shee
             continue
         }
         let tag = std.text.from_utf8_slice(t.local(b))?
+        if html && tag == "image" && !close && !t.attr(b,"hidden").is_some() {
+            let href = attr(t,b,"href")
+            if href.starts_with("#") && assets.render(href[1..],attr(t,b,"alt"),mut out)? { usable = true }
+        }
         if open && (tag == "binary" || tag == "image" || tag == "script" || tag == "stylesheet" ||
             tag == "svg" || tag == "object" || tag == "iframe" || t.attr(b,"hidden").is_some()) {
             skip = depth
@@ -87,7 +93,10 @@ fn read_fb2(data: [u8],dst: str) -> Vec<u8> fails { xml.Error,std.Malformed,Shee
                 let text = line.to_str()?
                 if !text.trim().is_empty() { usable = true }
                 if html { out.push_str(if level == 0 { "</p>" } else { "</h$level>" }) }
-                else { paragraph(mut out,text.trim(),dst == "md",level) }
+                else {
+                    let heading = if dst == "epub" && section > 0 && level > 0 { level-1 } else { level }
+                    paragraph(mut out,text.trim(),dst == "md" || dst == "epub",heading)
+                }
                 line.clear()
                 block = 0
             }
@@ -109,5 +118,7 @@ fn read_fb2(data: [u8],dst: str) -> Vec<u8> fails { xml.Error,std.Malformed,Shee
     if !found { fail std.Malformed { at:0 } }
     if !usable { return [] }
     if html { out.push_str("</body></html>") }
+    if dst == "docx" { return write_docx(out)? }
+    if dst == "epub" { return write_epub(out,true)? }
     out.into_vec()
 }

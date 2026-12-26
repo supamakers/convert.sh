@@ -24,9 +24,16 @@ fn render_svg(data: [u8]) -> image.Image fails { svg.Error, xml.Error, std.Malfo
             }
         }
         let depth = if t.kind is .StartTag { p.stack.len()-1 } else { p.stack.len() }
-        let label = ""
+        let runs: Vec<SvgRun> = []
         let end = t.end
-        if t.named(b,"text") || t.named(b,"style") {
+        if t.named(b,"text") {
+            rewrite = true
+            if t.kind is .StartTag {
+                let (parts,pos) = svg_read_runs(mut p,t)?
+                runs = move parts
+                end = pos
+            }
+        } else if t.named(b,"style") {
             rewrite = true
             let content = std.bytes.Bytes.new()
             if t.kind is .StartTag {
@@ -36,11 +43,10 @@ fn render_svg(data: [u8]) -> image.Image fails { svg.Error, xml.Error, std.Malfo
                     text_token(child,p.scan.buffer(),mut content)
                 }
             }
-            label = content.to_str()?
-            if t.named(doc,"style") { svg_rules(label,mut rules)? }
+            svg_rules(content.to_str()?,mut rules)?
         }
         if items.len() >= 100000 { fail std.Malformed { at: t.start } }
-        items.push(SvgElement { tag: t, depth, end, label: move label })
+        items.push(SvgElement { tag: t, depth, end, runs: move runs })
     }
     let vp = svg.probe_svg_viewport(doc,0,0)?
     if vp.width == 0 || vp.height == 0 || vp.width > 16777216/vp.height { fail std.Malformed { at: 0 } }

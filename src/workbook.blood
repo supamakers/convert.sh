@@ -160,39 +160,91 @@ fn grid_output(grid: Grid, dst: str, mut out: std.bytes.Bytes) fails { SheetErro
             if j > 0 { out.push_byte(opts.delimiter) }
             if dst == "json" { out.push_str(std.json.encode(value)) }
             else if grid.width == 1 && value.is_empty() { out.push_str("\"\"") }
-            else { csv.write_field(mut out,value,opts) }
+            else if i == 0 && j == 0 && value.len() >= 3 && value.byte(0) == 239 && value.byte(1) == 187 && value.byte(2) == 191 {
+                out.push_byte('"')
+                out.push_str(value.replace("\"","\"\""))
+                out.push_byte('"')
+            } else { csv.write_field(mut out,value,opts) }
             if out.len() > 67108864 { fail SheetError.Limit }
         }
         if dst == "json" { out.push_str("]") } else { out.push_str("\n") }
     }
 }
 
-fn read_xlsx(data: [u8], dst: str, sheet: u64) -> Vec<u8> fails { zip.Error, xml.Error, csv.Error, std.Malformed, SheetError, SelectionError } {
+fn begin_workbook(mut out: std.bytes.Bytes,dst: str) {
+    if dst == "json" { out.push_str("{\"sheets\":[") }
+    if dst == "html" { document_html_start(mut out,"Workbook") }
+}
+
+fn emit_worksheet(mut out: std.bytes.Bytes,grid: Grid,name: str,dst: str,first: bool)
+    fails { std.Malformed,SheetError } {
+    if dst == "html" {
+        out.push_str("<section><h1>")
+        xml.escape_text(mut out,name)
+        out.push_str("</h1><table>\n")
+        for i in 0..grid.rows.len() {
+            out.push_str("<tr>")
+            for j in 0..grid.width {
+                out.push_str("<td style=\"white-space:pre-wrap\">")
+                if j < grid.rows[i].len() { xml.escape_text(mut out,grid.rows[i][j]) }
+                out.push_str("</td>")
+                if out.len() > 67108864 { fail SheetError.Limit }
+            }
+            out.push_str("</tr>\n")
+        }
+        out.push_str("</table></section>\n")
+    } else {
+        if dst == "json" {
+            if !first { out.push_str(",") }
+            out.push_str("{\"name\":")
+            out.push_str(std.json.encode(name))
+            out.push_str(",\"rows\":[")
+        } else if grid.width == 0 { fail std.Malformed { at:0 } }
+        grid_output(grid,dst,mut out)?
+        if dst == "json" { out.push_str("]}") }
+    }
+    if out.len() > 67108864 { fail SheetError.Limit }
+}
+
+fn finish_workbook(mut out: std.bytes.Bytes,dst: str) fails { SheetError } {
+    if dst == "json" { out.push_str("]}\n") }
+    if dst == "html" { out.push_str("</body></html>\n") }
+    if out.len() > 67108864 { fail SheetError.Limit }
+}
+
+fn workbook_convert(file: std.bytes.Bytes,src: str,dst: str,sheet: u64) -> Vec<u8>
+    fails { zip.Error,xml.Error,csv.Error,std.Malformed,std.json.Bad,SheetError,SelectionError } {
+    if src == "csv" || src == "tsv" { return write_ods(file.view_of(),src)? }
+    if src == "json" || src == "jsonl" {
+        let rows = object_table(file,src,"csv")?
+        return write_ods(rows.view_of(),"csv")?
+    }
+    let result = if src == "ods" { read_ods(file.view_of(),dst,sheet)? }
+        else { read_xlsx(file.view_of(),dst,sheet)? }
+    if dst == "ods" { return write_ods(result.view_of(),"csv")? }
+    if dst == "xlsx" { return write_xlsx(result.view_of(),"csv")? }
+    if dst == "jsonl" { return table(result.view_of(),"csv","jsonl")? }
+    result
+}
+
+fn read_xlsx(data: [u8], dst: str, sheet: u64) -> Vec<u8> fails { zip.Error, xml.Error,  std.Malformed, SheetError, SelectionError } {
     let book = zip.Archive.from_bytes_with(data,office_limits())?
     let sheets = members(book,false)?
     if sheet > sheets.len() { fail SelectionError { available: sheets.len() } }
-    if sheet == 0 && dst != "json" && sheets.len() > 1 { fail SheetError.Multiple }
+    if sheet == 0 && !has(["json","html"],dst) && sheets.len() > 1 { fail SheetError.Multiple }
     // Select in workbook order, including hidden worksheets. Skip unrelated cells
     // so a formula with no cached value elsewhere does not block this export.
     let first = if sheet == 0 { 0u64 } else { sheet-1 }
     let end = if sheet == 0 { sheets.len() } else { sheet }
     let shared = shared_strings(book)?
     let out = std.bytes.Bytes.new()
-    if dst == "json" { out.push_str("{\"sheets\":[") }
+    begin_workbook(mut out,dst)
     for i in first..end {
         let p = part(book,sheets[i].path,"worksheet")?
         let grid = sheet_grid(mut p,shared)?
-        if dst == "json" {
-            if i > first { out.push_str(",") }
-            out.push_str("{\"name\":")
-            out.push_str(std.json.encode(sheets[i].name))
-            out.push_str(",\"rows\":[")
-        } else if grid.width == 0 { fail std.Malformed { at: 0 } }
-        grid_output(grid,dst,mut out)?
-        if dst == "json" { out.push_str("]}") }
+        emit_worksheet(mut out,grid,sheets[i].name,dst,i == first)?
     }
-    if dst == "json" { out.push_str("]}\n") }
-    if dst == "jsonl" { return table(out.view_of(),"csv","jsonl")? }
+    finish_workbook(mut out,dst)?
     out.into_vec()
 }
 

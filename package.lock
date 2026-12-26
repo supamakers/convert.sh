@@ -26,6 +26,24 @@ Lock {
       path: "aacvlc"
     }
     LockedDep {
+      name: "ac3"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:4e604a2b6256f32e50d467120710e2cb66a00faae07db641ffdc1e1f30821513"
+      path: "ac3"
+      deps: ["aacfilter"]
+    }
+    LockedDep {
+      name: "ac3enc"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:21e610df8477400fbfd4093744e35644f4fc7857badae0f93c4909bb631a8b31"
+      path: "ac3enc"
+      deps: ["aacfilter", "ac3"]
+    }
+    LockedDep {
       name: "ansi"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -188,6 +206,14 @@ Lock {
       path: "intrapred"
     }
     LockedDep {
+      name: "jpeg"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:1e78015ee6806bd0cb3bc2a75484253af3e64c44dcd64eada6c989056bf34be8"
+      path: "jpeg"
+    }
+    LockedDep {
       name: "md"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -206,6 +232,15 @@ Lock {
       path: "mp2dec"
     }
     LockedDep {
+      name: "mp2enc"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:1ace3af367e563aa2b197742b2b38c7bd6012b744710f378f102d9c30d09de84"
+      path: "mp2enc"
+      deps: ["mp2dec"]
+    }
+    LockedDep {
       name: "mp3dec"
       url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
       version: "0.1.0"
@@ -213,6 +248,16 @@ Lock {
       hash: "blake3:ae1c0839a3551526c79600e8828e4a63498a0140622826aafd6ab367068ae4af"
       path: "mp3dec"
       deps: ["mp2dec"]
+    }
+    LockedDep {
+      name: "mpeg2"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:4850e195f59fca8ec69f07a09882e9794e8c7adac83d3077ef81d8a984f617e2"
+      path: "mpeg2"
+      deps: ["jpeg"]
+      caps: [.Scheduler]
     }
     LockedDep {
       name: "pdf"

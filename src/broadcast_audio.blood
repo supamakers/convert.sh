@@ -1,0 +1,133 @@
+namespace convertsh
+
+fn broadcast_input(src: str) -> bool { has(["mp1","mp2","ac3","eac3"],src) }
+fn broadcast_output(dst: str) -> bool { dst == "mp2" || dst == "ac3" }
+fn broadcast_stream(src: str,dst: str) -> bool {
+    broadcast_output(dst) && has(["wav","aiff","au"],src)
+}
+
+/// Keep only complete packets of a single program. Unlike a media player
+/// we refuse truncation, discontinuities and concealed decoding errors.
+struct RadioPcm { rate:u64 = 0, channels:u64 = 0, pcm:std.bytes.Bytes }
+
+fn RadioPcm.append(mut audio: RadioPcm,rate:u64,ch:u64,count:u64,samples:[f32]) fails { std.Malformed } {
+    if ch == 0 || ch > 2 || samples.len != count*ch ||
+        (audio.rate != 0 && (audio.rate != rate || audio.channels != ch)) ||
+        audio.pcm.len()+samples.len*2 > 67108864 { fail std.Malformed { at:audio.pcm.len() } }
+    audio.rate = rate
+    audio.channels = ch
+    for sample in samples {
+        let v = std.f64.clamp(std.f64.round_ties_even(sample.to_f64()*32768.0),-32768.0,32767.0)
+        audio.pcm.push_u16_le(v.to_i16().to_u16())
+    }
+}
+
+fn broadcast_decode(data:[u8],src:str) -> RadioPcm fails { std.Malformed,ac3.Error } {
+    let pcm = RadioPcm { pcm:std.bytes.Bytes.new() }
+    let at = 0u64
+    if src == "ac3" || src == "eac3" {
+        let decoder = ac3.Decoder.new()
+        while at < data.len {
+            let h = ac3.read_head(data[at..])?
+            if h.size < 7 || h.size > data.len-at || h.enhanced != (src == "eac3") ||
+                h.channels > 2 || h.program != 0 || h.dependent { fail std.Malformed { at } }
+            let samples = decoder.decode(data[at..at+h.size])?
+            pcm.append(h.rate,h.channels,h.samples,samples.view_of())?
+            at += h.size
+        }
+    } else {
+        let decoder = mp2dec.Decoder.new()
+        let layer = if src == "mp1" { 1u64 } else { 2u64 }
+        let samples: Vec<f32> = []
+        while at < data.len {
+            let .Some(h) = mp2dec.read_head(data,at) else { fail std.Malformed { at } }
+            samples.clear()
+            if h.layer != layer || h.size < h.body || h.size > data.len-at ||
+                !decoder.frame(h,data[at..at+h.size],mut samples) { fail std.Malformed { at } }
+            pcm.append(h.rate,h.channels,h.samples(),samples.view_of())?
+            at += h.size
+        }
+    }
+    if pcm.rate == 0 { fail std.Malformed { at:0 } }
+    move pcm
+}
+
+/// Feed full frames, padding the tail including filter delay so the last
+/// samples survive even when the input length is exactly a frame multiple.
+struct RadioEncoder {
+    layer:Vec<mp2enc.Encoder> = []
+    dolby:Vec<ac3enc.Encoder> = []
+    block:u64
+    tail:u64
+}
+
+fn RadioEncoder.new(rate:u64,ch:u64,dst:str) -> RadioEncoder fails { ac3enc.Error,mp2enc.Error } {
+    if dst == "mp2" {
+        let enc = mp2enc.Encoder.new(mp2enc.Settings { rate,channels:ch,bitrate:0 })?
+        return RadioEncoder { layer:[move enc],block:mp2enc.FRAME*ch,tail:mp2enc.DELAY*ch }
+    }
+    let enc = ac3enc.Encoder.new(ac3enc.Settings { rate,channels:ch,mask:0,bitrate:0,dialnorm:31 })?
+    RadioEncoder { dolby:[move enc],block:ac3enc.FRAME*ch,tail:ac3enc.DELAY*ch }
+}
+
+fn RadioEncoder.packet(mut encoder:RadioEncoder,pcm:[u8]) -> Vec<u8> fails { ac3enc.Error,mp2enc.Error,std.Malformed } {
+    let samples = Vec.filled<f32>(encoder.block,0.0)
+    for i in 0..pcm.len/2 {
+        samples[i] = std.bytes.load_u16_le(pcm,i*2).to_i16().to_f32()/32768.0f32
+    }
+    if !encoder.layer.is_empty() { return encoder.layer[0].frame(samples.view_of())? }
+    if !encoder.dolby.is_empty() { return encoder.dolby[0].frame(samples.view_of())? }
+    fail std.Malformed { at:0 }
+}
+
+fn broadcast_from_pcm(input:std.os.Fd,output:std.os.Fd,s:Pcm,big:bool,dst:str)
+    needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,ac3enc.Error,mp2enc.Error } {
+    let encoder = RadioEncoder.new(s.hz.to_u64(),s.channels.to_u64(),dst)?
+    let step = s.bits.to_u64()/8
+    let raw = std.bytes.Bytes.new()
+    let pcm = std.bytes.Bytes.new()
+    let n = s.size/step
+    let at = 0u64
+    while at < n+encoder.tail {
+        pcm.clear()
+        if at < n {
+            read_block(input,s.start+at*step,std.num.min(encoder.block,n-at)*step,mut raw)?
+            little_pcm16(raw.view_of(),s.bits,big,mut pcm)
+        }
+        let packet = encoder.packet(pcm.view_of())?
+        std.sys.Fs.write_all(output,packet.view_of())?
+        at += encoder.block
+    }
+}
+
+fn broadcast_audio(b:[u8],src:str,dst:str) -> Vec<u8>
+    fails { std.Malformed,mp3file.Error,ac3.Error,ac3enc.Error,mp2enc.Error,flac.Error,opus.Error,aacenc.Error,mp4read.Error,mp4write.Error } {
+    let track = if src == "flac" {
+        let samples: Vec<u8> = []
+        let f = flac.decode_into(b,67108864,mut samples)?
+        let pcm = std.bytes.Bytes.new()
+        let _ = frame_bytes(f.sample_rate,f.channels.to_u16(),f.bits_per_sample.to_u16())?
+        little_pcm16(samples.view_of(),f.bits_per_sample.to_u16(),false,mut pcm)
+        RadioPcm { rate:f.sample_rate.to_u64(),channels:f.channels.to_u64(),pcm:move pcm }
+    } else if src == "mp3" {
+        let audio = mp3file.decode(b)?
+        let pcm = std.bytes.Bytes.new()
+        pcm.push_bytes(audio.pcm.view_of())
+        RadioPcm { rate:audio.rate.to_u64(),channels:audio.channels.to_u64(),pcm:move pcm }
+    } else { broadcast_decode(b,src)? }
+    let data = track.pcm.view_of()
+    if data.len == 0 || data.len > 67108864 { fail std.Malformed { at:0 } }
+    if broadcast_output(dst) {
+        let encoder = RadioEncoder.new(track.rate,track.channels,dst)?
+        let out = std.bytes.Bytes.new()
+        let at = 0u64
+        while at < data.len+encoder.tail*2 {
+            let packet = encoder.packet(data[std.num.min(at,data.len)..std.num.min(data.len,at+encoder.block*2)])?
+            out.push_bytes(packet.view_of())
+            at += encoder.block*2
+        }
+        return out.into_vec()
+    }
+    if dst == "opus" { return opus_from_pcm(data,track.rate.to_u32(),track.channels.to_u16(),16,false)? }
+    render_s16(data,track.rate.to_u32(),track.channels.to_u16(),dst)?
+}

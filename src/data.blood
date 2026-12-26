@@ -33,6 +33,7 @@ fn dialect(ext: str) -> csv.Options {
 
 /// Keep text fields as strings. Reject duplicate column names and ragged tables.
 fn table(data: [u8], src: str, dst: str) -> Vec<u8> fails { csv.Error, std.Malformed } {
+    if dst == "html" || dst == "md" { return display_table(data,src,dst == "html")? }
     let input = dialect(src)
     let output = dialect(dst)
     let cursor = csv.Cursor.new(csv.bom_len(data), 1)

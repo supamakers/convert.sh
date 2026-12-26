@@ -1,0 +1,190 @@
+namespace convertsh
+
+fn glb_extra(root: std.json.DocNode,b: [u8],attrs: std.json.DocNode,key: str,count: u64)
+    -> Option<GlbLayout> fails { std.Malformed } {
+    let .Some(index) = attrs.get(key) else { return .None }
+    let a = glb_layout(root,b.len,glb_index(index)?,key)?
+    if a.count != count { fail std.Malformed { at:index.as_u64() ?? 0 } }
+    .Some(a)
+}
+
+fn glb_faces(prim: std.json.DocNode,root: std.json.DocNode,b: [u8],base: u64,vertices: u64,mirrored: bool,
+    mut m: SurfaceMesh) fails { std.Malformed } {
+    let mode = glb_uint(prim,"mode",4)?
+    let order: Vec<u64> = []
+    if prim.get("indices") is .Some(index) {
+        let layout = glb_layout(root,b.len,glb_index(index)?,"indices")?
+        m.index_count += layout.count
+        if m.index_count > 1200000 { fail std.Malformed { at:base } }
+        for i in 0..layout.count {
+            let v = layout.integer(b,i,0)
+            if v >= vertices || v == (1u64 << (8*layout.width))-1 { fail std.Malformed { at:i } }
+            order.push(base+v)
+        }
+    } else {
+        for i in 0..vertices { order.push(base+i) }
+    }
+    if order.len() < 3 || mode < 4 || mode > 6 || (mode == 4 && order.len()%3 != 0) { fail std.Malformed { at:base } }
+    let n = if mode == 4 { order.len()/3 } else { order.len()-2 }
+    let before = m.faces.len()
+    for i in 0..n {
+        let j = if mode == 4 { i*3 } else { i }
+        let a = if mode == 6 { order[0] } else { order[j] }
+        let b1 = order[j+1]
+        let c = order[j+2]
+        // Triangle strips may deliberately repeat indices to bridge runs.
+        if mode == 5 && (a == b1 || a == c || b1 == c) { continue }
+        if m.faces.len() >= 200000 { fail std.Malformed { at:i } }
+        if mirrored != (mode == 5 && i%2 != 0) {
+            m.faces.push(MeshFace { a,b:c,c:b1 })
+        } else {
+            m.faces.push(MeshFace { a,b:b1,c })
+        }
+    }
+    if m.faces.len() == before { fail std.Malformed { at:base } }
+}
+
+fn glb_mesh(root: std.json.DocNode,b: [u8],id: u64,world: GlbTransform,mut m: SurfaceMesh) fails { std.Malformed } {
+    let meshes = glb_get(root,"meshes")?
+    let mesh = glb_item(meshes,id)?
+    let primitives = glb_get(mesh,"primitives")?
+    if !primitives.is_array() || primitives.len() == 0 || world.det() == 0.0 { fail std.Malformed { at:id } }
+    let it = primitives.elems()
+    while it.next(primitives) is .Some(prim) {
+        if prim.get("targets").is_some() { fail std.Malformed { at:id } }
+        if prim.get("extensions") is .Some(ext) {
+            if ext.get("KHR_draco_mesh_compression").is_some() { fail std.Malformed { at:id } }
+        }
+        let attrs = glb_get(prim,"attributes")?
+        let position = glb_layout(root,b.len,glb_index(glb_get(attrs,"POSITION")?)?,"POSITION")?
+        let base = m.points.len()
+        if base+position.count > 600000 || position.count < 3 { fail std.Malformed { at:base } }
+        let colors = glb_extra(root,b,attrs,"COLOR_0",position.count)?
+        let normals = glb_extra(root,b,attrs,"NORMAL",position.count)?
+        let uv = glb_extra(root,b,attrs,"TEXCOORD_0",position.count)?
+        let tint = glb_tint(root,prim)?
+        let shaded = tint.is_some() || colors.is_some() || !m.colors.is_empty()
+        let factor = tint ?? mesh_white()
+        for i in 0..position.count {
+            if shaded {
+                let color = factor
+                if colors is .Some(c) {
+                    let value = MeshColor { r:c.component(b,i,0)?,g:c.component(b,i,1)?,b:c.component(b,i,2)?,a:c.component(b,i,3)? }
+                    let _ = value.checked()?
+                    color.r *= value.r
+                    color.g *= value.g
+                    color.b *= value.b
+                    color.a *= value.a
+                }
+                m.color(color)
+            }
+            if normals is .Some(normal) {
+                if m.normals.len() == base+i { m.normals.push(world.normal(normal.vec3(b,i)?)?) }
+            }
+            if uv is .Some(tex) {
+                if m.uv.len() == base+i {
+                    m.uv.push(MeshPoint { x:tex.component(b,i,0)?,y:1.0-tex.component(b,i,1)?,z:0.0 })
+                }
+            }
+            m.points.push(world.point(position.vec3(b,i)?)?)
+        }
+        glb_faces(prim,root,b,base,position.count,world.det() < 0.0,mut m)?
+    }
+}
+
+@derive(Copy)
+struct GlbVisit { index: u64, parent: u64 }
+
+fn glb_queue(ids: std.json.DocNode,parent: u64,mut seen: Vec<bool>,mut visits: Vec<GlbVisit>) fails { std.Malformed } {
+    if !ids.is_array() { fail std.Malformed { at:0 } }
+    let it = ids.elems()
+    while it.next(ids) is .Some(index) {
+        let id = glb_index(index)?
+        if id >= seen.len() || seen[id] { fail std.Malformed { at:id } }
+        seen[id] = true
+        visits.push(GlbVisit { index:id,parent })
+    }
+}
+
+/// Flatten the default scene iteratively. Instances may share a mesh, but a
+/// node cannot be visited twice. This also bounds cycles and deep hierarchies.
+fn glb_scene(root: std.json.DocNode,b: [u8],mut m: SurfaceMesh) fails { std.Malformed } {
+    let worlds: Vec<GlbTransform> = [glb_identity()]
+    let nodes = glb_get(root,"nodes")?
+    if !nodes.is_array() || nodes.len() == 0 || nodes.len() > 8192 { fail std.Malformed { at:0 } }
+    let visits: Vec<GlbVisit> = []
+    let seen = Vec.filled<bool>(nodes.len(),false)
+    let implicit = !root.get("scenes").is_some()
+    if !implicit {
+        let scenes = glb_get(root,"scenes")?
+        let scene = glb_item(scenes,glb_uint(root,"scene",0)?)?
+        glb_queue(glb_get(scene,"nodes")?,0,mut seen,mut visits)?
+    } else {
+        if root.get("scene").is_some() { fail std.Malformed { at:0 } }
+        let child = Vec.filled<bool>(nodes.len(),false)
+        let it = nodes.elems()
+        while it.next(nodes) is .Some(node) {
+            if node.get("children") is .Some(children) {
+                if !children.is_array() { fail std.Malformed { at:0 } }
+                let ids = children.elems()
+                while ids.next(children) is .Some(index) {
+                    let id = glb_index(index)?
+                    if id >= nodes.len() || child[id] { fail std.Malformed { at:id } }
+                    child[id] = true
+                }
+            }
+        }
+        for id in 0..nodes.len() {
+            if !child[id] {
+                seen[id] = true
+                visits.push(GlbVisit { index:id,parent:0 })
+            }
+        }
+    }
+    let i = 0u64
+    while i < visits.len() {
+        let visit = visits[i]
+        i += 1
+        let node = glb_item(nodes,visit.index)?
+        if node.get("skin").is_some() { fail std.Malformed { at:visit.index } }
+        if node.get("extensions") is .Some(extensions) {
+            if extensions.get("EXT_mesh_gpu_instancing").is_some() { fail std.Malformed { at:visit.index } }
+        }
+        let t = worlds[visit.parent].compose(glb_local(node)?)?
+        if node.get("mesh") is .Some(mesh) { glb_mesh(root,b,glb_index(mesh)?,t,mut m)? }
+        if node.get("children") is .Some(ids) {
+            glb_queue(ids,worlds.len(),mut seen,mut visits)?
+            worlds.push(move t)
+        }
+    }
+    if implicit && visits.len() != nodes.len() { fail std.Malformed { at:0 } }
+}
+
+fn read_glb(data: [u8],mut m: SurfaceMesh) fails { std.Malformed } {
+    if data.len < 32 || !std.bytes.eq(data[..8],b"glTF\x02\x00\x00\x00") ||
+        std.bytes.load_u32_le(data,8).to_u64() != data.len || !std.bytes.eq(data[16..20],"JSON") {
+        fail std.Malformed { at:0 }
+    }
+    let end = 20+std.bytes.load_u32_le(data,12).to_u64()
+    if end%4 != 0 || end+8 > data.len || !std.bytes.eq(data[end+4..end+8],b"BIN\x00") {
+        fail std.Malformed { at:12 }
+    }
+    let size = std.bytes.load_u32_le(data,end).to_u64()
+    if size%4 != 0 || end+8+size != data.len { fail std.Malformed { at:end } }
+    let doc = std.json.Doc.parse_bytes_with(data[20..end],std.json.ParseOptions { surrogates:.Reject }) ?? fail std.Malformed { at:20 }
+    let root = doc.root()
+    let asset = glb_get(root,"asset")?
+    if (glb_get(asset,"version")?.as_str() ?? "") != "2.0" { fail std.Malformed { at:20 } }
+    if root.get("extensionsRequired") is .Some(required) {
+        if !required.is_array() { fail std.Malformed { at:20 } }
+        let it = required.elems()
+        while it.next(required) is .Some(ext) {
+            if (ext.as_str() ?? "") != "KHR_materials_unlit" { fail std.Malformed { at:20 } }
+        }
+    }
+    let buffers = glb_get(root,"buffers")?
+    let bin = glb_item(buffers,0)?
+    let n = glb_index(glb_get(bin,"byteLength")?)?
+    if buffers.len() != 1 || bin.get("uri").is_some() || n > size || size-n > 3 { fail std.Malformed { at:end } }
+    glb_scene(root,data[end+8..end+8+n],mut m)?
+}

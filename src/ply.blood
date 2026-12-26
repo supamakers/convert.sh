@@ -117,16 +117,33 @@ fn PlyRow.number(mut row: PlyRow, mut r: MeshLines, b: [u8], layout: PlyLayout, 
 fn read_ply(b: [u8], mut m: SurfaceMesh) fails { std.Malformed } {
     let r = MeshLines { pos: 0 }
     let layout = ply_header(mut r,b)?
+    let channels = 0u64
+    let alpha = false
+    for f in layout.vertex {
+        if f.kind.real || (!f.kind.signed && f.kind.width <= 2) {
+            if has(["red","green","blue"],f.name) { channels += 1 }
+            if f.name == "alpha" { alpha = true }
+        }
+    }
     for i in 0..layout.nv+layout.nf {
         let row = PlyRow { words: if layout.ascii { r.row(b)? } else { [] }, col: 0 }
         if i < layout.nv {
             let point = MeshPoint { x: 0.0, y: 0.0, z: 0.0 }
+            let c = mesh_white()
             for f in layout.vertex {
                 let x = row.number(mut r,b,layout,f.kind)?
                 if f.name == "x" { point.x = x }
                 if f.name == "y" { point.y = x }
                 if f.name == "z" { point.z = x }
+                if channels == 3 {
+                    let value = if f.kind.real { x } else if f.kind.width == 1 { x/255.0 } else { x/65535.0 }
+                    if f.name == "red" { c.r = value }
+                    if f.name == "green" { c.g = value }
+                    if f.name == "blue" { c.b = value }
+                    if f.name == "alpha" && alpha { c.a = value }
+                }
             }
+            if channels == 3 { m.color(c.linear()?) }
             m.points.push(point)
         } else {
             let indices: Vec<u64> = []
@@ -151,6 +168,11 @@ fn read_ply(b: [u8], mut m: SurfaceMesh) fails { std.Malformed } {
 
 fn ply_start(m: SurfaceMesh, mut out: std.bytes.Bytes) {
     out.push_str("ply\nformat binary_little_endian 1.0\nelement vertex ${m.points.len()}\n")
-    out.push_str("property float x\nproperty float y\nproperty float z\nelement face ${m.faces.len()}\n")
+    out.push_str("property float x\nproperty float y\nproperty float z\n")
+    if m.normals.len() == m.points.len() { out.push_str("property float nx\nproperty float ny\nproperty float nz\n") }
+    if !m.colors.is_empty() {
+        out.push_str("property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\n")
+    }
+    out.push_str("element face ${m.faces.len()}\n")
     out.push_str("property list uchar int vertex_indices\nend_header\n")
 }

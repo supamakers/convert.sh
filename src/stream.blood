@@ -67,7 +67,7 @@ fn discard_partial(path: str, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sy
 }
 
 fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: str) -> u64
-    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, mkvread.Error, avcenc.Error, opus.Error, avc.Error, hevcdec.Error, ffv1.Error, aacenc.Error, aac.Error, mp4read.Error, mp4write.Error, mkvwrite.TrackError, mp3file.Error, flac.Error, std.Malformed } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ac3enc.Error, mp2enc.Error, mkvread.Error, avcenc.Error, opus.Error, avc.Error, hevcdec.Error, ffv1.Error, aacenc.Error, aac.Error, mp4read.Error, mp4write.Error, mkvwrite.TrackError, mp3file.Error, flac.Error, std.Malformed } {
     let stat = std.sys.Fs.stat_fd(input)?
     if stat.kind != std.sys.FileKind.File || stat != expected || stat.len > PCM_LIMIT {
         fail std.sys.io(.Invalid,"")
@@ -87,7 +87,8 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
         else if src == "flac" { stream_decode(input,output,stat.len,dst)? }
         else {
             let s = read_pcm(input,stat.len,src)?
-            if dst == "opus" {
+            if broadcast_output(dst) { broadcast_from_pcm(input,output,s,src != "wav",dst)? }
+            else if dst == "opus" {
                 let data = std.sys.Fs.read_exact_at(input,s.start,s.size)?
                 let encoded = opus_from_pcm(data.view_of(),s.hz,s.channels,s.bits,src != "wav")?
                 std.sys.Fs.write_all(output,encoded.view_of())?
@@ -110,7 +111,7 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
 }
 
 fn stream_file(input: str, output: str, stat: std.sys.Stat, src: str, dst: str) -> u64
-    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, mkvread.Error, avcenc.Error, opus.Error, avc.Error, hevcdec.Error, ffv1.Error, aacenc.Error, aac.Error, mp4read.Error, mp4write.Error, mkvwrite.TrackError, mp3file.Error, flac.Error, std.Malformed } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ac3enc.Error, mp2enc.Error, mkvread.Error, avcenc.Error, opus.Error, avc.Error, hevcdec.Error, ffv1.Error, aacenc.Error, aac.Error, mp4read.Error, mp4write.Error, mkvwrite.TrackError, mp3file.Error, flac.Error, std.Malformed } {
     let fd = std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
     let n = try {
         transfer(fd,stat,output,src,dst)?

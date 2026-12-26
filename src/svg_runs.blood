@@ -1,0 +1,173 @@
+namespace convertsh
+
+/// Compose the combining pairs supported by this display font.
+fn svg_compose(base: u64,mark: u64) -> u64 fails { std.Malformed } {
+    match mark {
+        768 => match base {
+            65 => 192, 69 => 200, 73 => 204, 79 => 210, 85 => 217, 97 => 224, 101 => 232, 105 => 236, 111 => 242, 117 => 249,
+            _ => fail std.Malformed { at:0 },
+        },
+        769 => match base {
+            65 => 193, 69 => 201, 73 => 205, 79 => 211, 85 => 218, 89 => 221, 97 => 225, 101 => 233, 105 => 237, 111 => 243, 117 => 250, 121 => 253, 913 => 902, 917 => 904, 919 => 905, 921 => 906, 927 => 908, 933 => 910, 937 => 911, 945 => 940, 949 => 941, 951 => 942, 953 => 943, 959 => 972, 965 => 973, 969 => 974,
+            _ => fail std.Malformed { at:0 },
+        },
+        770 => match base {
+            65 => 194, 69 => 202, 73 => 206, 79 => 212, 85 => 219, 97 => 226, 101 => 234, 105 => 238, 111 => 244, 117 => 251,
+            _ => fail std.Malformed { at:0 },
+        },
+        771 => match base {
+            65 => 195, 78 => 209, 79 => 213, 97 => 227, 110 => 241, 111 => 245,
+            _ => fail std.Malformed { at:0 },
+        },
+        774 => match base {
+            1048 => 1049, 1080 => 1081,
+            _ => fail std.Malformed { at:0 },
+        },
+        776 => match base {
+            65 => 196, 69 => 203, 73 => 207, 79 => 214, 85 => 220, 97 => 228, 101 => 235, 105 => 239, 111 => 246, 117 => 252, 121 => 255, 921 => 938, 933 => 939, 953 => 970, 965 => 971, 1045 => 1025, 1077 => 1105,
+            _ => fail std.Malformed { at:0 },
+        },
+        778 => match base {
+            65 => 197, 97 => 229,
+            _ => fail std.Malformed { at:0 },
+        },
+        807 => match base {
+            67 => 199, 99 => 231,
+            _ => fail std.Malformed { at:0 },
+        },
+        _ => fail std.Malformed { at:0 },
+    }
+}
+
+fn svg_hebrew(c: u64) -> u64 {
+    let hebrew: [u64;27] = [
+        0x0011130a040a11,0x001e020202021f,0x00060202060a12,0x001f0202020202,
+        0x001f0101111111,0x00060202020202,0x000e0408040404,0x001f1111111111,
+        0x0013151111110e,0x00060202000000,0x001f0101010101,0x001e010101011e,
+        0x10101f01020408,0x001f111111111f,0x00160915151117,0x00060202020202,
+        0x0006020202020e,0x001f111111110e,0x000909090a0c10,0x001f1119010101,
+        0x001f111901011f,0x0011110a040202,0x0011110a04021f,0x001f0105090910,
+        0x001e0101010101,0x0015151911110e,0x000f0909090919
+    ]
+    hebrew[c-0x5d0]
+}
+
+struct SvgRun { tag: xml.Token, content: str }
+struct SvgSpan {
+    tag: xml.Token, style: str, font: SvgFont, chars: Vec<u64>,
+    x: str, y: str, dx: f64, dy: f64, width: f64,
+}
+
+fn svg_attributes(t: xml.Token,b: [u8],style: str,mut out: std.bytes.Bytes) fails { std.Malformed } {
+    let attrs = t.attrs(b)
+    while attrs.next(b) is .Some(a) {
+        if a.named(b,"style") { continue }
+        if a.named(b,"filter") || a.named(b,"mask") || a.named(b,"clip-path") ||
+            a.named(b,"stroke-dasharray") || (a.named(b,"href") && !a.value(b).starts_with("#")) {
+            fail std.Malformed { at:t.start }
+        }
+        out.push_byte(' ')
+        out.push_bytes(b[a.name_start..a.value_end+1])
+    }
+    if !style.is_empty() {
+        out.push_str(" style=\"")
+        xml.escape_attr(mut out,style)
+        out.push_byte('"')
+    }
+}
+
+fn svg_read_runs(mut p: Part,t: xml.Token) -> (Vec<SvgRun>,u64) fails { xml.Error,std.Malformed } {
+    let runs: Vec<SvgRun> = []
+    let tag = t
+    let content = std.bytes.Bytes.new()
+    let total = 0u64
+    while p.read()? is .Some(child) {
+        if child.kind is .Text || child.kind is .Cdata {
+            text_token(child,p.scan.buffer(),mut content)
+            continue
+        }
+        total += content.len()
+        if runs.len() >= 512 || total > 4096 { fail std.Malformed { at:child.start } }
+        if content.len() > 0 {
+            runs.push(SvgRun { tag,content:content.to_str()? })
+            content = std.bytes.Bytes.new()
+        }
+        if child.kind is .EndTag {
+            if tag.start == t.start { return (move runs,child.end) }
+            tag = t
+        } else {
+            if tag.start != t.start || !child.named(p.scan.buffer(),"tspan") { fail std.Malformed { at:child.start } }
+            if child.kind is .StartTag { tag = child }
+        }
+    }
+    fail std.Malformed { at:t.start }
+}
+
+fn svg_runs(item: SvgElement,b: [u8],rules: Vec<SvgRule>,parent: SvgFont,mut out: std.bytes.Bytes)
+    fails { std.Malformed } {
+    let t = item.tag
+    let x = svg_px(attr(t,b,"x"),0.0)?+svg_px(attr(t,b,"dx"),0.0)?
+    let y = svg_px(attr(t,b,"y"),0.0)?+svg_px(attr(t,b,"dy"),0.0)?
+    let spans: Vec<SvgSpan> = []
+    let space = false
+    if t.attr(b,"rotate").is_some() || t.attr(b,"textLength").is_some() { fail std.Malformed { at:t.start } }
+    for run in item.runs {
+        let tag = run.tag
+        let nested = tag.start != t.start
+        let style = if nested { svg_style(tag,b,rules)? } else { "" }
+        let font = if nested { svg_font(tag,b,style,parent)? } else { parent }
+        let sx = if nested { attr(tag,b,"x") } else { "" }
+        let sy = if nested { attr(tag,b,"y") } else { "" }
+        let dx = if nested { svg_px(attr(tag,b,"dx"),0.0)? } else { 0.0 }
+        let dy = if nested { svg_px(attr(tag,b,"dy"),0.0)? } else { 0.0 }
+        if !sx.is_empty() || !sy.is_empty() { space = false }
+        let codes: Vec<u64> = []
+        for scalar in run.content.chars() {
+            let c = scalar.to_u64()
+            if c == 32 || c == 10 || c == 13 || c == 9 {
+                space = !codes.is_empty() || (!spans.is_empty() && sx.is_empty() && sy.is_empty())
+                continue
+            }
+            if space { codes.push(32); space = false }
+            if c >= 0x300 && c <= 0x36f {
+                let last = codes.pop() ?? fail std.Malformed { at:tag.start }
+                codes.push(svg_compose(last,c)?)
+            } else { codes.push(c) }
+        }
+        if codes.is_empty() { continue }
+        let chars = svg_letters(tag,b,codes)?
+        let width = (font.size*0.75+font.spacing)*chars.len().to_f64()
+        spans.push(SvgSpan { tag,style:move style,font,chars:move chars,x:move sx,y:move sy,dx,dy,width })
+    }
+    let first = 0u64
+    while first < spans.len() {
+        let start = spans[first]
+        x = svg_px(start.x,x)?
+        y = svg_px(start.y,y)?
+        let end = first+1
+        let width = start.width
+        while end < spans.len() && spans[end].x.is_empty() && spans[end].y.is_empty() {
+            width += spans[end].width+spans[end].dx
+            end += 1
+        }
+        width -= spans[end-1].font.spacing
+        let anchor = if start.font.rtl { 1.0-start.font.shift } else { start.font.shift }
+        let pen = x-anchor*width
+        for i in first..end {
+            let span = spans[i]
+            let nested = span.tag.start != t.start
+            if nested {
+                out.push_str("<g")
+                svg_attributes(span.tag,b,span.style,mut out)?
+                out.push_str(">")
+            }
+            pen += span.dx
+            y += span.dy
+            svg_paint(span.font,span.chars,pen,y,mut out)
+            pen += span.width
+            if nested { out.push_str("</g>") }
+        }
+        x += width+start.dx
+        first = end
+    }
+}

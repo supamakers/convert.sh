@@ -2,7 +2,13 @@ namespace convertsh
 
 /// Only the metadata box is resident. All sample offsets refer to the
 /// already-open descriptor checked by transfer().
-fn movie_index(input: std.os.Fd, length: u64, video: bool) -> mp4read.PacketIndex
+fn movie_index(input: std.os.Fd,length: u64,video: bool) -> mp4read.PacketIndex
+    needs { std.sys.Fs } fails { std.sys.IoError, mp4read.Error, std.Malformed } {
+    track_index(input,length,if video { .Both } else { .Audio })?
+}
+
+/// Frame extraction must not require a decoder for an unrelated audio track.
+fn track_index(input: std.os.Fd, length: u64, tracks: mp4read.TrackSelection) -> mp4read.PacketIndex
     needs { std.sys.Fs } fails { std.sys.IoError, mp4read.Error, std.Malformed } {
     let at = 0u64
     let boxes = 0u64
@@ -37,7 +43,7 @@ fn movie_index(input: std.os.Fd, length: u64, video: bool) -> mp4read.PacketInde
         boxes += 1
     }
     if meta.is_empty() || start >= end { fail std.Malformed { at } }
-    let idx = mp4read.packet_index(meta.view_of(),base,start,end,video)?
+    let idx = mp4read.packet_index(meta.view_of(),base,start,end,tracks)?
     for s in idx.video { if s.size == 0 || s.size > 67108864 { fail std.Malformed { at: s.at } } }
     for s in idx.sound { if s.size == 0 || s.size > 1048576 { fail std.Malformed { at: s.at } } }
     move idx

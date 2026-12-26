@@ -1,6 +1,6 @@
 Package {
     name: "convertsh"
-    version: "0.1.0-alpha.15"
+    version: "0.1.0-alpha.16"
     entry: "convertsh.main"
     deps: [
         Dep { name: "hevcinfo", caps: [] }
@@ -28,6 +28,10 @@ Package {
         Dep { name: "avcenc", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "avcenc" }, caps: [] }
         Dep { name: "avc", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "avc" }, caps: [.Scheduler] }
         Dep { name: "mp2dec", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "mp2dec" }, caps: [] }
+        Dep { name: "mp2enc", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "mp2enc" }, caps: [] }
+        Dep { name: "ac3", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "ac3" }, caps: [] }
+        Dep { name: "ac3enc", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "ac3enc" }, caps: [] }
+        Dep { name: "mpeg2", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "mpeg2" }, caps: [.Scheduler] }
         Dep { name: "tar", source: .Blood, caps: [] }
         Dep { name: "svg", source: .Blood, caps: [] }
         Dep { name: "xz", source: .Blood, caps: [] }

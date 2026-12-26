@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 ./scripts/build.sh
 python3 tests/verify.py
+python3 tests/limits.py
 python3 tests/streaming.py
 version=$(dist/convert.sh --version | cut -d' ' -f2)
 name=convert-sh-$version-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)

@@ -1,0 +1,88 @@
+namespace convertsh
+
+/// Write the inverse of the transcript schema without coercing strings,
+/// floating point numbers, or unordered maps into timing values.
+fn cue_integer(raw: [u8]) -> u64 fails { std.Malformed } {
+    if raw.len == 0 || raw.len > 9 { fail std.Malformed { at:0 } }
+    let n = 0u64
+    for c in raw {
+        if c < '0' || c > '9' { fail std.Malformed { at:0 } }
+        n = n*10+(c-'0').to_u64()
+    }
+    if n >= 360000000 { fail std.Malformed { at:0 } }
+    n
+}
+
+fn cue_clock(mut out: std.bytes.Bytes,ms: u64,vtt: bool) {
+    let h = ms/3600000
+    let m = ms/60000%60
+    let s = ms/1000%60
+    let clock = [h,m,s]
+    for i in 0u64..3 {
+        if i > 0 { out.push_byte(58) }
+        let n = clock[i]
+        out.push_byte('0'+(n/10).to_u8())
+        out.push_byte('0'+(n%10).to_u8())
+    }
+    out.push_byte(if vtt { '.' } else { ',' })
+    out.push_byte('0'+(ms/100%10).to_u8())
+    out.push_byte('0'+(ms/10%10).to_u8())
+    out.push_byte('0'+(ms%10).to_u8())
+}
+
+fn timed_cues(input: str,src: str,dst: str) -> Vec<u8> fails { std.Malformed,std.json.Bad } {
+    let file = std.bytes.Bytes.new()
+    file.push_str(input)
+    let raw = if src == "jsonl" { records(file,"json")? } else { file.into_vec() }
+    let doc = std.json.Doc.parse_bytes_with(raw.view_of(),std.json.ParseOptions { surrogates:.Reject })?
+    let root = doc.root()
+    if !root.is_array() { fail std.Malformed { at:0 } }
+    let out = std.bytes.Bytes.new()
+    let vtt = dst == "vtt"
+    if vtt { out.push_str("WEBVTT\n\n") }
+    let it = root.elems()
+    let count = 0u64
+    while it.next(root) is .Some(item) {
+        count += 1
+        if !item.is_object() { fail std.Malformed { at:count } }
+        let fields = item.fields()
+        let seen: Set<str> = Set.new()
+        let start = 360000000u64
+        let stop = 0u64
+        let text = ""
+        while fields.next(item) is .Some(field) {
+            let key = field.key_str()
+            if !seen.insert(key.clone()) { fail std.Malformed { at:count } }
+            if key == "text" {
+                let .Some(s) = field.value.as_str() else { fail std.Malformed { at:count } }
+                text = s.replace("\r\n","\n").replace("\r","\n")
+            } else {
+                let scalar = std.bytes.Bytes.new()
+                field.value.encode_into(mut scalar)
+                let value = cue_integer(scalar.view_of())?
+                if key == "start_ms" { start = value }
+                else if key == "end_ms" { stop = value }
+                else if key != "cue" || value != count { fail std.Malformed { at:count } }
+            }
+        }
+        if start >= stop || text.is_empty() || text.contains("-->") || text.ends_with("\n") {
+            fail std.Malformed { at:count }
+        }
+        for c in text.chars() {
+            if c < 32 && c != 9 && c != 10 { fail std.Malformed { at:count } }
+        }
+        for line in text.lines() {
+            if line.trim().is_empty() { fail std.Malformed { at:count } }
+        }
+        if !vtt { out.push_str("$count\n") }
+        cue_clock(mut out,start,vtt)
+        out.push_str(" --> ")
+        cue_clock(mut out,stop,vtt)
+        out.push_byte(10)
+        out.push_str(text)
+        out.push_str("\n\n")
+        if out.len() > 67108864 { fail std.Malformed { at:count } }
+    }
+    if count == 0 { fail std.Malformed { at:0 } }
+    out.into_vec()
+}

@@ -1,0 +1,176 @@
+namespace convertsh
+
+/// Blank padding can extend to the bottom and right edge of a Calc sheet.
+/// Track logical positions first and materialize gaps only before real cells.
+fn ods_repeat(t: xml.Token,b: [u8],key: str,limit: u64) -> u64 fails { std.Malformed,SheetError } {
+    let .Some(a) = t.attr(b,key) else { return 1 }
+    let n = decimal(a.value(b))?
+    if n == 0 { fail std.Malformed { at:t.start } }
+    if n > limit { fail SheetError.Limit }
+    n
+}
+
+fn ods_text(mut p: Part) -> str fails { xml.Error,std.Malformed,SheetError } {
+    let depth = p.stack.len()
+    let raw = std.bytes.Bytes.new()
+    let active = false
+    let seen = false
+    let skip = 0u64
+    while p.read()? is .Some(t) {
+        if p.stack.len() < depth { break }
+        let b = p.scan.buffer()
+        if skip > 0 {
+            if p.stack.len() < skip { skip = 0 }
+            continue
+        }
+        if t.kind is .Text || t.kind is .Cdata {
+            if active { text_token(t,b,mut raw) }
+        } else if t.named(b,"p") {
+            if !(t.kind is .EndTag) {
+                if seen { raw.push_byte('\n') }
+                seen = true
+            }
+            active = t.kind is .StartTag
+        } else if t.kind is .StartTag || t.kind is .EmptyTag {
+            if t.named(b,"table") || t.named(b,"table-row") || t.named(b,"table-cell") { fail std.Malformed { at:t.start } }
+            if t.kind is .StartTag && (odf_skip(t,b) || t.named(b,"frame")) { skip = p.stack.len(); continue }
+            if active {
+                if t.named(b,"tab") { raw.push_byte('\t') }
+                if t.named(b,"line-break") { raw.push_byte('\n') }
+                if t.named(b,"s") {
+                    let n = ods_repeat(t,b,"c",4096)?
+                    for _ in 0..n { raw.push_byte(' ') }
+                }
+            }
+        }
+        if raw.len() > 16777216 { fail SheetError.Limit }
+    }
+    raw.to_str()?
+}
+
+/// Prefer typed cached values over formatted text. Never evaluate formulas.
+fn ods_value(kind: str,cached: Option<str>,display: str,formula: bool) -> str fails { std.Malformed,SheetError } {
+    if cached is .Some(value) {
+        if kind == "boolean" {
+            if value == "true" || value == "1" { return "TRUE" }
+            if value == "false" || value == "0" { return "FALSE" }
+            fail std.Malformed { at:0 }
+        }
+        if !value.is_empty() || kind == "string" { return value.clone() }
+    }
+    if formula && (kind != "string" || display.is_empty()) { fail SheetError.Uncached }
+    if !has(["","string","void"],kind) { fail std.Malformed { at:0 } }
+    display.clone()
+}
+
+fn ods_row(mut p: Part,repeat: u64,mut bytes: u64) -> Vec<str> fails { xml.Error,std.Malformed,SheetError } {
+    let depth = p.stack.len()
+    let col = 0u64
+    let row: Vec<str> = []
+    while p.read()? is .Some(t) {
+        if p.stack.len() < depth { break }
+        let b = p.scan.buffer()
+        if !(t.kind is .StartTag || t.kind is .EmptyTag) { continue }
+        if t.named(b,"table-row") { fail std.Malformed { at:t.start } }
+        let covered = t.named(b,"covered-table-cell")
+        if !covered && !t.named(b,"table-cell") { continue }
+        let n = ods_repeat(t,b,"number-columns-repeated",16384)?
+        if col+n > 16384 { fail SheetError.Limit }
+        let kind = attr(t,b,"value-type")
+        let key = match kind {
+            "boolean" => "boolean-value",
+            "date" => "date-value",
+            "time" => "time-value",
+            "float" | "percentage" | "currency" => "value",
+            "" | "string" | "void" => "string-value",
+            _ => fail std.Malformed { at:t.start },
+        }
+        let cached: Option<str> = if t.attr(b,key) is .Some(a) { .Some(a.value(b)) } else { .None }
+        let formula = t.attr(b,"formula").is_some()
+        let display = if t.kind is .StartTag { ods_text(mut p)? } else { "" }
+        let value = ods_value(kind,cached,display,formula)?
+        if !covered && (!value.is_empty() || kind == "string") {
+            if repeat > 100000 || repeat*(col+n) > 500000 { fail SheetError.Limit }
+            bytes += repeat*n*value.len()
+            if bytes > 16777216 { fail SheetError.Limit }
+            if row.len() < col {
+                row.reserve(col-row.len())
+                while row.len() < col { row.push("") }
+            }
+            for _ in 0..n { row.push(value.clone()) }
+        }
+        col += n
+    }
+    row
+}
+
+fn ods_grid(mut p: Part) -> Grid fails { xml.Error,std.Malformed,SheetError } {
+    let depth = p.stack.len()
+    let rows: Vec<Vec<str>> = []
+    let width = 0u64
+    let bytes = 0u64
+    let line = 0u64
+    while p.read()? is .Some(t) {
+        if p.stack.len() < depth { break }
+        let b = p.scan.buffer()
+        if !(t.kind is .StartTag || t.kind is .EmptyTag) { continue }
+        if t.named(b,"table") || t.named(b,"table-cell") { fail std.Malformed { at:t.start } }
+        if !t.named(b,"table-row") { continue }
+        let n = ods_repeat(t,b,"number-rows-repeated",1048576)?
+        if line+n > 1048576 { fail SheetError.Limit }
+        if t.kind is .StartTag {
+            let row = ods_row(mut p,n,mut bytes)?
+            if !row.is_empty() {
+                if row.len() > width { width = row.len() }
+                if line+n > 100000 || (line+n)*width > 500000 { fail SheetError.Limit }
+                if rows.len() < line {
+                    rows.reserve(line-rows.len())
+                    while rows.len() < line { rows.push([]) }
+                }
+                for _ in 1..n {
+                    let duplicate: Vec<str> = []
+                    for j in 0..row.len() { duplicate.push(row[j].clone()) }
+                    rows.push(move duplicate)
+                }
+                rows.push(move row)
+            }
+        }
+        line += n
+    }
+    Grid { rows: move rows,width }
+}
+
+fn read_ods(data: [u8],dst: str,sheet: u64) -> Vec<u8>
+    fails { zip.Error,xml.Error,std.Malformed,SheetError,SelectionError } {
+    let book = zip.Archive.from_bytes_with(data,office_limits())?
+    odf_package(book,"spreadsheet")?
+    let p = part(book,"content.xml","document-content")?
+    let out = std.bytes.Bytes.new()
+    let body = false
+    let spreadsheet = false
+    let count = 0u64
+    let names: Set<str> = Set.new()
+    begin_workbook(mut out,dst)
+    while p.read()? is .Some(t) {
+        let b = p.scan.buffer()
+        if t.kind is .Text || t.kind is .Cdata { continue }
+        let open = t.kind is .StartTag
+        let depth = p.stack.len()+if open { 0u64 } else { 1u64 }
+        if depth == 2 && t.named(b,"body") { body = open; continue }
+        if !body { continue }
+        if depth == 3 && t.named(b,"spreadsheet") { spreadsheet = open; continue }
+        if !spreadsheet || depth != 4 || !t.named(b,"table") || t.kind is .EndTag { continue }
+        let name = attr(t,b,"name")
+        if name.is_empty() || !names.insert(name.clone()) { fail std.Malformed { at:t.start } }
+        count += 1
+        if count > 4095 { fail SheetError.Limit }
+        if sheet != 0 && count != sheet { continue }
+        if sheet == 0 && count > 1 && !has(["json","html"],dst) { fail SheetError.Multiple }
+        let grid = if open { ods_grid(mut p)? } else { Grid { rows:[], width:0 } }
+        emit_worksheet(mut out,grid,name,dst,sheet != 0 || count == 1)?
+    }
+    if count == 0 { fail std.Malformed { at:0 } }
+    if sheet > count { fail SelectionError { available:count } }
+    finish_workbook(mut out,dst)?
+    out.into_vec()
+}

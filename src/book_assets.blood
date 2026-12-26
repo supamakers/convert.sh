@@ -1,0 +1,121 @@
+namespace convertsh
+
+struct BookAssets {
+    declared: Set<str>
+    encoded: Map<str,str>
+    title: str = ""
+    creator: str = ""
+    language: str = ""
+    pixels: u64 = 0
+    bytes: u64 = 0
+}
+
+fn BookAssets.new() -> BookAssets { BookAssets { declared:Set.new(),encoded:Map.new() } }
+
+/// Resolve only relative ZIP paths, including the common Text/../Images/
+/// layout. The result still needs to be listed in the OPF image manifest.
+fn asset_path(document: str,reference: str) -> str {
+    if reference.is_empty() || reference.len() > 4096 || document.len() > 4096 ||
+        reference.starts_with("/") || reference.contains(":") || reference.contains("\\") ||
+        reference.contains("?") || reference.contains("#") { return "" }
+    let path: Vec<str> = []
+    for item in document.split("/") { path.push(item.clone()) }
+    let _ = path.pop() ?? ""
+    for item in reference.split("/") {
+        if item.is_empty() { return "" }
+        if item == "." { continue }
+        if item == ".." {
+            if path.is_empty() { return "" }
+            let _ = path.pop() ?? ""
+        } else {
+            let component = item.replace("%20"," ")
+            if component.contains("%") { return "" }
+            path.push(move component)
+        }
+    }
+    let result = ""
+    for item in path {
+        if !result.is_empty() { result.push("/") }
+        result.push(item)
+    }
+    move result
+}
+
+/// Decode and re-encode as PNG. Source markup, URLs, profiles, tracking
+/// attributes and compressed file payloads never reach the exported page.
+fn book_png(data: [u8]) -> (u64,Vec<u8>) fails { image.Error,std.Malformed } {
+    if data.len < 12 { fail image.Error.Unsupported }
+    let jpeg = data[0] == 255 && data[1] == 216
+    if !jpeg && !std.bytes.eq(data[..8],b"\x89PNG\r\n\x1a\n") && !std.bytes.eq(data[..3],"GIF") &&
+        !std.bytes.eq(data[8..12],"WEBP") { fail image.Error.Unsupported }
+    let img = if jpeg { jpeg_upright(data)? } else if std.bytes.eq(data[8..12],"WEBP") {
+        let r = WebpCursor.open(data)?
+        if r.pos != 0 {
+            if r.next(data)? is .None { fail image.Error.Unsupported }
+        }
+        move r.canvas
+    } else { image.decode(data,image.Caps { max_pixels:16777216 })? }
+    (img.w.to_u64()*img.h.to_u64(),image.png_encode(img)?)
+}
+
+fn BookAssets.embed(mut assets: BookAssets,key: str,data: [u8]) fails { SheetError } {
+    if assets.encoded.len() >= 256 { fail SheetError.Limit }
+    let (count,png) = try { book_png(data)? } catch {
+        image.Error.Unsupported | image.Error.Malformed | image.Error.PixelLimit { .. } | std.Malformed { .. } =>
+            (0u64,Vec.zeroed_u8(0))
+    }
+    if count == 0 {
+        assets.encoded.insert(key.clone(),"")
+        return
+    }
+    assets.pixels += count
+    assets.bytes += png.len()
+    if assets.pixels > 33554432 || assets.bytes > 33554432 { fail SheetError.Limit }
+    assets.encoded.insert(key.clone(),std.enc.base64_str(png.view_of(),.Standard))
+}
+
+fn BookAssets.render(assets: BookAssets,key: str,alt: str,mut out: std.bytes.Bytes)
+    -> bool fails { SheetError } {
+    let .Some(data) = assets.encoded.lookup(key) else { return false }
+    if data.is_empty() { return false }
+    if out.len()+data.len() > 67108800 || alt.len() > 4096 { fail SheetError.Limit }
+    out.push_str("<img src=\"data:image/png;base64,")
+    out.push_str(data)
+    out.push_str("\" alt=\"")
+    xml.escape_attr(mut out,alt)
+    out.push_str("\"/>")
+    true
+}
+
+/// FB2 stores binary elements after the body. Read only top-level raster
+/// attachments, never opening a path or resolving an external href.
+fn fb2_images(data: [u8],mut assets: BookAssets) fails { xml.Error,std.Malformed,SheetError } {
+    let scan = xml.Scanner.new()
+    scan.try_push(data)?
+    scan.finish()
+    let p = Part { scan:move scan,stack:[],root:"FictionBook",started:false }
+    let key = ""
+    let packed = std.bytes.Bytes.new()
+    while p.read()? is .Some(t) {
+        let b = p.scan.buffer()
+        if key.is_empty() {
+            if t.kind is .StartTag && p.stack.len() == 2 && t.named(b,"binary") &&
+                has(["image/png","image/jpeg","image/gif","image/webp"],attr(t,b,"content-type")) {
+                key = attr(t,b,"id")
+                if key.len() > 4096 || !assets.declared.insert(key.clone()) { fail std.Malformed { at:t.start } }
+                packed.clear()
+            }
+            continue
+        }
+        if t.kind is .Text || t.kind is .Cdata {
+            for c in t.content(b) {
+                if c != 9 && c != 10 && c != 13 && c != 32 { packed.push_byte(c) }
+            }
+        } else if t.kind is .EndTag && p.stack.len() == 1 {
+            let bytes = try { std.enc.base64_decode_vec(packed.to_str()?,.Standard)? }
+                catch { std.Malformed { .. } => Vec.zeroed_u8(0) }
+            assets.embed(key,bytes.view_of())?
+            key = ""
+        } else { fail std.Malformed { at:t.start } }
+    }
+}

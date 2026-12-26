@@ -5,7 +5,8 @@ namespace convertsh
 fn glb_start(m: SurfaceMesh, mut out: std.bytes.Bytes) {
     let nv = m.points.len()
     let ni = m.faces.len()*3
-    let positions = nv*12
+    let colored = m.colors.len() == nv
+    let positions = nv*(if colored { 28u64 } else { 12u64 })
     let indices = ni*4
     let binary = positions+indices
     let lo = m.points[0].single()
@@ -22,11 +23,21 @@ fn glb_start(m: SurfaceMesh, mut out: std.bytes.Bytes) {
     let json = std.bytes.Bytes.new()
     json.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"convert.sh\"},")
     json.push_str("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],")
-    json.push_str("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"mode\":4}]}],")
+    if m.translucent { json.push_str("\"materials\":[{\"alphaMode\":\"BLEND\"}],") }
+    json.push_str("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0")
+    if colored { json.push_str(",\"COLOR_0\":2") }
+    json.push_str("},\"indices\":1,\"mode\":4")
+    if m.translucent { json.push_str(",\"material\":0") }
+    json.push_str("}]}],")
     json.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":$nv,\"type\":\"VEC3\",")
     json.push_str("\"min\":[${lo.x},${lo.y},${lo.z}],\"max\":[${hi.x},${hi.y},${hi.z}]},")
-    json.push_str("{\"bufferView\":1,\"componentType\":5125,\"count\":$ni,\"type\":\"SCALAR\"}],")
-    json.push_str("\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":$positions,\"target\":34962},")
+    json.push_str("{\"bufferView\":1,\"componentType\":5125,\"count\":$ni,\"type\":\"SCALAR\"}")
+    if colored {
+        json.push_str(",{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":$nv,\"type\":\"VEC4\"}")
+    }
+    json.push_str("],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":$positions,")
+    if colored { json.push_str("\"byteStride\":28,") }
+    json.push_str("\"target\":34962},")
     json.push_str("{\"buffer\":0,\"byteOffset\":$positions,\"byteLength\":$indices,\"target\":34963}],")
     json.push_str("\"buffers\":[{\"byteLength\":$binary}]}")
     while json.len()%4 != 0 { json.push_byte(32) }

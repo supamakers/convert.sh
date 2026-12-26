@@ -3,8 +3,8 @@ namespace convertsh
 /// Rebuild a small structural XHTML vocabulary for both exports and
 /// rendered Markdown. No source attributes, resource URLs, or markup
 /// copied verbatim. Keep the text inside links, including nested emphasis.
-fn ebook_markup(mut p: Part,mut out: std.bytes.Bytes,limit: u64) -> bool
-    fails { xml.Error,std.Malformed,SheetError } {
+fn ebook_markup(mut p: Part,mut out: std.bytes.Bytes,limit: u64,book: zip.Archive,document: str,mut assets: BookAssets) -> bool
+    fails { zip.Error,xml.Error,std.Malformed,SheetError } {
     let visible = false
     let body = false
     let skip = 0u64
@@ -38,6 +38,17 @@ fn ebook_markup(mut p: Part,mut out: std.bytes.Bytes,limit: u64) -> bool
                 continue
             }
         }
+        if tag == "img" && !document.is_empty() && !(t.kind is .EndTag) {
+            let key = asset_path(document,attr(t,b,"src"))
+            if assets.declared.contains(key) && book.find(key).is_some() {
+                if !assets.encoded.contains(key) {
+                    let bytes = book.bytes(key,office_limits())?
+                    assets.embed(key,bytes.view_of())?
+                }
+                if assets.render(key,attr(t,b,"alt"),mut out)? { visible = true }
+            }
+            continue
+        }
         match tag {
             "br" | "hr" => if !(t.kind is .EndTag) { out.push_str("<$tag/>") },
             "p" | "div" | "section" | "article" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" |
@@ -54,7 +65,7 @@ fn ebook_markup(mut p: Part,mut out: std.bytes.Bytes,limit: u64) -> bool
     visible
 }
 
-fn ebook_markdown(source: str,mut out: std.bytes.Bytes) fails { xml.Error,std.Malformed,SheetError } {
+fn ebook_markdown(source: str,mut out: std.bytes.Bytes) fails { zip.Error,xml.Error,std.Malformed,SheetError } {
     // CommonMark's XML-compatible void tags keep the generated fragment
     // parseable by the same bounded scanner as external chapter files.
     let html = md.to_html_with(source,md.Options.commonmark())
@@ -65,5 +76,6 @@ fn ebook_markdown(source: str,mut out: std.bytes.Bytes) fails { xml.Error,std.Ma
     scan.try_push(b"</body></html>")?
     scan.finish()
     let p = Part { scan:move scan,stack:[],root:"html",started:false }
-    let _ = ebook_markup(mut p,mut out,16777000)?
+    let assets = BookAssets.new()
+    let _ = ebook_markup(mut p,mut out,16777000,zip.Archive.new(),"",mut assets)?
 }

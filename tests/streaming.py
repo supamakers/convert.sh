@@ -161,6 +161,9 @@ def check(exe):
     import phase8
 
     phase8.large_media(call, decoded_hash)
+    import phase16
+
+    phase16.large_frames(call)
 
     src = Path("source.wav")
     checksum = large_wave(src)

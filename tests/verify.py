@@ -253,7 +253,7 @@ def all_images():
         convert("bad." + ext, "reject.png", 5)
         assert not Path("reject.png").exists()
     for doc in [
-        "<svg><text><tspan>Hello</tspan></text></svg>",
+        "<svg><text><textPath>Hello</textPath></text></svg>",
         "<svg><g></svg>",
         '<svg><image href="https://example.org/x"/></svg>',
         '<svg width="8192" height="8192"/>',
@@ -476,6 +476,16 @@ with tempfile.TemporaryDirectory() as d:
     odf15.check(exercise, convert)
     fb15.check(exercise, convert)
     phase15.check(exe, exercise, convert, ff)
+    import data16, phase16, anim16, docs16, ebooks16, graphics16
+
+    data16.check(exercise, convert)
+    phase16.inventory(exercise, convert)
+    phase16.audio(exercise, convert, ff)
+    phase16.video(exe, exercise, convert, ff)
+    docs16.check(exe, exercise, convert)
+    ebooks16.check(exercise, convert)
+    anim16.check(exe, exercise, convert, ff)
+    graphics16.check(exe, exercise)
     agent_flow()
     catalog = json.loads(subprocess.check_output([exe, "formats"]))
     declared = {

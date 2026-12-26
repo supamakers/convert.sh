@@ -1,0 +1,114 @@
+namespace convertsh
+
+/// The GLB reader only consumes the embedded BIN payload. Never resolve URIs.
+fn glb_get(o: std.json.DocNode,key: str) -> std.json.DocNode from { o } fails { std.Malformed } {
+    if !o.is_object() { fail std.Malformed { at:0 } }
+    o.get(key) ?? fail std.Malformed { at:0 }
+}
+
+fn glb_item(list: std.json.DocNode,i: u64) -> std.json.DocNode from { list } fails { std.Malformed } {
+    if !list.is_array() || i >= list.len() { fail std.Malformed { at:i } }
+    let entry = list.at(i) ?? fail std.Malformed { at:i }
+    if !entry.is_object() { fail std.Malformed { at:i } }
+    entry
+}
+
+fn glb_index(v: std.json.DocNode) -> u64 fails { std.Malformed } {
+    let n = v.as_u64() ?? fail std.Malformed { at:0 }
+    if n > 4294967295 { fail std.Malformed { at:0 } }
+    n
+}
+
+fn glb_uint(o: std.json.DocNode,key: str,fallback: u64) -> u64 fails { std.Malformed } {
+    if o.get(key) is .Some(v) { return glb_index(v)? }
+    fallback
+}
+
+fn glb_array(o: std.json.DocNode,key: str,move defaults: Vec<f64>) -> Vec<f64> fails { std.Malformed } {
+    let .Some(v) = o.get(key) else { return move defaults }
+    if !v.is_array() || v.len() != defaults.len() { fail std.Malformed { at:0 } }
+    let it = v.elems()
+    let i = 0u64
+    while it.next(v) is .Some(value) {
+        let x = value.as_f64() ?? fail std.Malformed { at:i }
+        if !std.f32.is_finite(x.to_f32()) { fail std.Malformed { at:i } }
+        defaults[i] = x
+        i += 1
+    }
+    move defaults
+}
+
+@derive(Copy)
+struct GlbLayout {
+    start: u64, step: u64, count: u64, width: u64, lanes: u64, floating: bool,
+}
+
+/// Accept compact and interleaved little-endian arrays. Limit relative offsets
+/// against each bufferView before permitting any pointer into BIN.
+fn glb_layout(root: std.json.DocNode,bytes: u64,index: u64,usage: str) -> GlbLayout fails { std.Malformed } {
+    let accessors = glb_get(root,"accessors")?
+    let a = glb_item(accessors,index)?
+    if a.get("sparse").is_some() { fail std.Malformed { at:index } }
+    let view_id = glb_index(glb_get(a,"bufferView")?)?
+    let views = glb_get(root,"bufferViews")?
+    let v = glb_item(views,view_id)?
+    if glb_index(glb_get(v,"buffer")?)? != 0 || v.get("extensions").is_some() { fail std.Malformed { at:index } }
+    let start = glb_uint(v,"byteOffset",0)?
+    let offset = glb_uint(a,"byteOffset",0)?
+    let length = glb_index(glb_get(v,"byteLength")?)?
+    let count = glb_index(glb_get(a,"count")?)?
+    if length == 0 || start+length > bytes || count == 0 || count > 600000 { fail std.Malformed { at:index } }
+    let component = glb_index(glb_get(a,"componentType")?)?
+    let width = match component {
+        5121 => 1u64,
+        5123 => 2u64,
+        5125 | 5126 => 4u64,
+        _ => fail std.Malformed { at:index },
+    }
+    let kind = glb_get(a,"type")?.as_str() ?? fail std.Malformed { at:index }
+    let lanes = match kind {
+        "SCALAR" => 1u64,
+        "VEC2" => 2u64,
+        "VEC3" => 3u64,
+        "VEC4" => 4u64,
+        _ => fail std.Malformed { at:index },
+    }
+    let normalized = if a.get("normalized") is .Some(n) { n.as_bool() ?? fail std.Malformed { at:index } } else { false }
+    let floating = component == 5126
+    let step = glb_uint(v,"byteStride",lanes*width)?
+    if step < lanes*width || step > 252 || (v.get("byteStride").is_some() && step%4 != 0) ||
+        offset%width != 0 || (start+offset)%width != 0 || offset+step*(count-1)+lanes*width > length {
+        fail std.Malformed { at:index }
+    }
+    if usage == "indices" {
+        if floating || normalized || lanes != 1 || v.get("byteStride").is_some() { fail std.Malformed { at:index } }
+    } else {
+        if floating == normalized || component == 5125 { fail std.Malformed { at:index } }
+        if usage == "COLOR_0" {
+            if lanes != 3 && lanes != 4 { fail std.Malformed { at:index } }
+        } else if usage == "TEXCOORD_0" {
+            if lanes != 2 { fail std.Malformed { at:index } }
+        } else if lanes != 3 || !floating { fail std.Malformed { at:index } }
+    }
+    GlbLayout { start:start+offset,step,count,width,lanes,floating }
+}
+
+fn GlbLayout.integer(a: GlbLayout,b: [u8],i: u64,k: u64) -> u64 {
+    let p = a.start+a.step*i+a.width*k
+    if a.width == 1 { return b[p].to_u64() }
+    if a.width == 2 { return std.bytes.load_u16_le(b,p).to_u64() }
+    std.bytes.load_u32_le(b,p).to_u64()
+}
+
+fn GlbLayout.component(a: GlbLayout,b: [u8],i: u64,k: u64) -> f64 fails { std.Malformed } {
+    if k >= a.lanes { return 1.0 }
+    let raw = a.integer(b,i,k)
+    if !a.floating { return raw.to_f64()/(if a.width == 1 { 255.0 } else { 65535.0 }) }
+    let x = std.f32.from_bits(raw.to_u32())
+    if !std.f32.is_finite(x) { fail std.Malformed { at:i } }
+    x.to_f64()
+}
+
+fn GlbLayout.vec3(a: GlbLayout,b: [u8],i: u64) -> MeshPoint fails { std.Malformed } {
+    MeshPoint { x:a.component(b,i,0)?,y:a.component(b,i,1)?,z:a.component(b,i,2)? }
+}

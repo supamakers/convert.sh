@@ -55,6 +55,37 @@ fn deliver_nal(output: std.os.Fd,mut decoder: hevcdec.Decoder,raw: bool,nal: [u8
     } else { decoder.unit(nal,tag)? }
 }
 
+fn feed_hevc(input:std.os.Fd,output:std.os.Fd,idx:mp4read.PacketIndex,i:u64,prefix:u64,raw:bool,mut decoder:hevcdec.Decoder)
+    needs { std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,hevcdec.Error,mp4write.Error,std.Malformed } {
+    let config = idx.movie.config.view_of()
+    let s = idx.video[i]
+    let packet = std.sys.Fs.read_exact_at(input,s.at,s.size)?
+    let b = packet.view_of()
+    let kinds = mp4write.hevc_kinds(b,prefix)?
+    if i == 0 {
+        if (kinds & 0x3F0000) == 0 { fail std.Malformed { at: s.at } }
+        mp4write.check_hevc_config(config,idx.movie.hevc_tag == "hvc1",kinds)?
+        let pos = 23u64
+        for _ in 0..config[22].to_u64() {
+            let count = std.bytes.load_u16_be(config,pos+1).to_u64()
+            pos += 3
+            for _ in 0..count {
+                let size = std.bytes.load_u16_be(config,pos).to_u64()
+                pos += 2
+                deliver_nal(output,mut decoder,raw,config[pos..pos+size],0)?
+                pos += size
+            }
+        }
+    }
+    let at = 0u64
+    while at < b.len {
+        let size = 0u64
+        for _ in 0..prefix { size = size*256+b[at].to_u64(); at += 1 }
+        deliver_nal(output,mut decoder,raw,b[at..at+size],i)?
+        at += size
+    }
+}
+
 fn stream_hevc(input: std.os.Fd,output: std.os.Fd,idx: mp4read.PacketIndex,raw: bool)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, hevcdec.Error, mp4write.Error, std.Malformed } {
     if raw && idx.movie.rotation != 0 {
@@ -73,32 +104,7 @@ fn stream_hevc(input: std.os.Fd,output: std.os.Fd,idx: mp4read.PacketIndex,raw: 
             if raw { break }
             decoder.finish()?
         } else {
-            let s = idx.video[i]
-            let packet = std.sys.Fs.read_exact_at(input,s.at,s.size)?
-            let b = packet.view_of()
-            let kinds = mp4write.hevc_kinds(b,prefix)?
-            if i == 0 {
-                if (kinds & 0x3F0000) == 0 { fail std.Malformed { at: s.at } }
-                mp4write.check_hevc_config(config,idx.movie.hevc_tag == "hvc1",kinds)?
-                let pos = 23u64
-                for _ in 0..config[22].to_u64() {
-                    let count = std.bytes.load_u16_be(config,pos+1).to_u64()
-                    pos += 3
-                    for _ in 0..count {
-                        let size = std.bytes.load_u16_be(config,pos).to_u64()
-                        pos += 2
-                        deliver_nal(output,mut decoder,raw,config[pos..pos+size],0)?
-                        pos += size
-                    }
-                }
-            }
-            let at = 0u64
-            while at < b.len {
-                let size = 0u64
-                for _ in 0..prefix { size = size*256+b[at].to_u64(); at += 1 }
-                deliver_nal(output,mut decoder,raw,b[at..at+size],i)?
-                at += size
-            }
+            feed_hevc(input,output,idx,i,prefix,raw,mut decoder)?
         }
         while decoder.take() is .Some(p) {
             let angle = idx.movie.rotation

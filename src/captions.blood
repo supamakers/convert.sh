@@ -25,7 +25,8 @@ fn cue_ms(clock: u64) -> u64 {
     (clock/10000000)*3600000 + ((clock/100000)%100)*60000 + clock%100000
 }
 
-fn captions(input: str, src: str, dst: str) -> Vec<u8> fails { std.Malformed } {
+fn captions(input: str, src: str, dst: str) -> Vec<u8> fails { std.Malformed,std.json.Bad } {
+    if src == "json" || src == "jsonl" { return timed_cues(input,src,dst)? }
     let doc = input.replace("\r\n","\n").trim()
     let parts = doc.split("\n\n")
     let out = std.bytes.Bytes.new()

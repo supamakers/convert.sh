@@ -1,0 +1,62 @@
+namespace convertsh
+
+const ODS_MIME: str = "application/vnd.oasis.opendocument.spreadsheet"
+
+/// Preserve whitespace explicitly, including leading/trailing spaces. Each
+/// entry is a literal string, even when it starts with a formula character.
+fn ods_string(mut out: std.bytes.Bytes,value: str) fails { std.Malformed,SheetError } {
+    let escaped = std.bytes.Bytes.new()
+    literal(mut escaped,value,true)?
+    let b = escaped.view_of()
+    out.push_str("<table:table-cell office:value-type=\"string\"><text:p>")
+    let i = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c == ' ' {
+            let first = i
+            while i < b.len && b[i] == ' ' && i-first < 4096 { i += 1 }
+            let n = i-first
+            if n == 1 { out.push_str("<text:s/>") } else { out.push_str("<text:s text:c=\"$n\"/>") }
+            continue
+        }
+        if c == '\t' { out.push_str("<text:tab/>") }
+        else if c == '\n' || c == '\r' {
+            if c == '\r' && i+1 < b.len && b[i+1] == '\n' { i += 1 }
+            out.push_str("<text:line-break/>")
+        } else { out.push_byte(c) }
+        i += 1
+    }
+    out.push_str("</text:p></table:table-cell>")
+    if out.len() > 16777000 { fail SheetError.Limit }
+}
+
+fn write_ods(data: [u8],src: str) -> Vec<u8> fails { zip.Error,csv.Error,std.Malformed,SheetError } {
+    let opts = dialect(src)
+    let cursor = csv.Cursor.new(csv.bom_len(data),1)
+    let record = csv.OwnedRecord.new()
+    let sheet = std.bytes.Bytes.new()
+    sheet.push_str("<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" office:version=\"1.3\"><office:body><office:spreadsheet><table:table table:name=\"Sheet1\">")
+    let number = 0u64
+    let width = 0u64
+    while cursor.next_record(data,opts,mut record)? is .Some(row) {
+        number += 1
+        if number == 1 {
+            width = row.fields
+            sheet.push_str("<table:table-column table:number-columns-repeated=\"$width\"/>")
+        }
+        if width == 0 || row.fields != width { fail std.Malformed { at:row.line } }
+        if number > 100000 || width > 16384 || number*width > 500000 { fail SheetError.Limit }
+        sheet.push_str("<table:table-row>")
+        for i in 0..width { ods_string(mut sheet,std.text.from_utf8_slice(record.field(i))?)? }
+        sheet.push_str("</table:table-row>")
+    }
+    if number == 0 { fail std.Malformed { at:0 } }
+    sheet.push_str("</table:table></office:spreadsheet></office:body></office:document-content>")
+    let book = zip.Archive.new()
+    book.put("mimetype",ODS_MIME,.Stored)?
+    package_xml(mut book,"META-INF/manifest.xml","<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.3\"><manifest:file-entry manifest:full-path=\"/\" manifest:version=\"1.3\" manifest:media-type=\"$ODS_MIME\"/><manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/></manifest:manifest>")?
+    book.put("content.xml",sheet.view_of(),.Deflated)?
+    let result = book.to_bytes()
+    if result.len() > 8388608 { fail SheetError.Limit }
+    result
+}

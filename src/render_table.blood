@@ -1,0 +1,56 @@
+namespace convertsh
+
+/// A header row and rectangular records. Empty or repeated header cells
+/// are text here, unlike object keys in the CSV-to-JSON conversion.
+fn display_table(data: [u8],src: str,html: bool) -> Vec<u8> fails { csv.Error,std.Malformed } {
+    let opts = dialect(src)
+    let cursor = csv.Cursor.new(csv.bom_len(data),1)
+    let rec = csv.OwnedRecord.new()
+    let out = std.bytes.Bytes.new()
+    let cols = 0u64
+    let rows = 0u64
+    if html {
+        out.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"/><title>Table</title></head><body><table><thead>")
+    }
+    while cursor.next_record(data,opts,mut rec)? is .Some(row) {
+        if rows == 0 { cols = row.fields }
+        if row.fields != cols || cols == 0 || cols > 16384 { fail std.Malformed { at:row.line } }
+        let tag = if rows == 0 { "th" } else { "td" }
+        if html { out.push_str("<tr>") }
+        for i in 0..cols {
+            let s = std.text.from_utf8_slice(rec.field(i))?.replace("\r\n","\n").replace("\r","\n")
+            for c in s.chars() {
+                if (c < 32 && c != 9 && c != 10) || c == 65534 || c == 65535 { fail std.Malformed { at:row.line } }
+            }
+            if html {
+                out.push_str("<$tag>")
+                let start = 0u64
+                for at in 0..=s.len() {
+                    if at < s.len() && s.byte(at) != 10 { continue }
+                    if start > 0 { out.push_str("<br/>") }
+                    xml.escape_text(mut out,s[start..at])
+                    start = at+1
+                }
+                out.push_str("</$tag>")
+            } else {
+                out.push_str(if i == 0 { "| " } else { " | " })
+                markdown_text(mut out,s,true)
+            }
+        }
+        if html {
+            out.push_str("</tr>")
+            if rows == 0 { out.push_str("</thead><tbody>") }
+        } else {
+            out.push_str(" |\n")
+            if rows == 0 {
+                for _ in 0..cols { out.push_str("| --- ") }
+                out.push_str("|\n")
+            }
+        }
+        if out.len() > 67108800 { fail std.Malformed { at:row.line } }
+        rows += 1
+    }
+    if rows == 0 { fail std.Malformed { at:0 } }
+    if html { out.push_str("</tbody></table></body></html>") }
+    out.into_vec()
+}

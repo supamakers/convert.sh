@@ -134,7 +134,7 @@ fn ebook_path(base: str, href: str) -> str fails { std.Malformed } {
 
 /// Resolve the OPF declared in the container, then follow spine order. Reject
 /// repeated entries so shared resources cannot amplify the archive budget.
-fn chapter_paths(book: zip.Archive) -> Vec<str> fails { zip.Error, xml.Error, std.Malformed } {
+fn chapter_paths(book: zip.Archive,mut assets: BookAssets) -> Vec<str> fails { zip.Error, xml.Error, std.Malformed } {
     if book.find("META-INF/encryption.xml").is_some() { fail std.Malformed { at: 0 } }
     let mime = book.bytes("mimetype",office_limits())?
     if !std.bytes.eq(mime.view_of(),EPUB_MIME) { fail std.Malformed { at: 0 } }
@@ -156,11 +156,31 @@ fn chapter_paths(book: zip.Archive) -> Vec<str> fails { zip.Error, xml.Error, st
     let seen: Set<str> = Set.new()
     let manifest = false
     let spine = false
+    let metadata = false
+    let field = ""
+    let value = std.bytes.Bytes.new()
     while opf.read()? is .Some(t) {
         let b = opf.scan.buffer()
+        if t.named(b,"metadata") { metadata = t.kind is .StartTag }
+        if metadata {
+            if t.kind is .StartTag && opf.stack.len() == 3 {
+                field = std.text.from_utf8_slice(t.local(b))?
+                value.clear()
+            }
+            if t.kind is .Text || t.kind is .Cdata { text_token(t,b,mut value) }
+            if t.kind is .EndTag && opf.stack.len() == 2 && value.len() <= 4096 {
+                if field == "title" && assets.title.is_empty() { assets.title = value.to_str()?.trim().clone() }
+                if field == "language" && assets.language.is_empty() { assets.language = value.to_str()?.trim().clone() }
+                if field == "creator" && assets.creator.is_empty() { assets.creator = value.to_str()?.trim().clone() }
+            }
+        }
         if t.named(b,"manifest") { manifest = t.kind is .StartTag }
         if t.named(b,"spine") { spine = t.kind is .StartTag }
         if !(t.kind is .StartTag || t.kind is .EmptyTag) { continue }
+        if manifest && t.named(b,"item") && has(["image/png","image/jpeg","image/gif","image/webp"],attr(t,b,"media-type")) {
+            let key = asset_path(root,attr(t,b,"href"))
+            if !key.is_empty() { let _ = assets.declared.insert(move key) }
+        }
         if manifest && t.named(b,"item") && attr(t,b,"media-type") == "application/xhtml+xml" {
             let id = attr(t,b,"id")
             if id.is_empty() || items.contains(id) { fail std.Malformed { at: t.start } }
@@ -176,7 +196,7 @@ fn chapter_paths(book: zip.Archive) -> Vec<str> fails { zip.Error, xml.Error, st
     move paths
 }
 
-fn chapter(mut p: Part, markdown: bool) -> str fails { xml.Error, std.Malformed } {
+fn chapter(mut p: Part, dst: str) -> str fails { xml.Error, std.Malformed,SheetError } {
     let body = false
     let ignore = 0u64
     let level = 0u64
@@ -198,7 +218,19 @@ fn chapter(mut p: Part, markdown: bool) -> str fails { xml.Error, std.Malformed 
         if heading != 0 || t.named(b,"p") || t.named(b,"li") || t.named(b,"div") || t.named(b,"br") ||
             t.named(b,"body") || t.named(b,"section") || t.named(b,"td") || t.named(b,"pre") || t.named(b,"blockquote") {
             let text = line.to_str()?.trim()
-            paragraph(mut out,text,markdown,level)
+            if dst == "fb2" && !text.is_empty() {
+                if level > 0 && out.len() == 0 {
+                    out.push_str("<title><p>")
+                    literal(mut out,text,false)?
+                    out.push_str("</p></title>")
+                } else {
+                    let tag = if level > 0 { "subtitle" } else { "p" }
+                    out.push_str("<$tag>")
+                    literal(mut out,text,false)?
+                    out.push_str("</$tag>")
+                }
+                if out.len() > 8388608 { fail SheetError.Limit }
+            } else { paragraph(mut out,text,dst == "md",level) }
             line.clear()
             level = if t.kind is .StartTag { heading } else { 0u64 }
             if t.named(b,"body") && t.kind is .EndTag { body = false }
@@ -212,9 +244,11 @@ struct Chapter { chapter: u64, path: str, text: str }
 
 fn read_epub(b: [u8], dst: str) -> Vec<u8> fails { zip.Error, xml.Error, std.Malformed, SheetError } {
     let book = zip.Archive.from_bytes_with(b,office_limits())?
-    let paths = chapter_paths(book)?
+    let assets = BookAssets.new()
+    let paths = chapter_paths(book,mut assets)?
     let out = std.bytes.Bytes.new()
     let usable = false
+    if dst == "fb2" { fb2_header(mut out,b,assets)? }
     if dst == "html" {
         out.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"/><title>Converted book</title></head><body>")
     }
@@ -223,13 +257,21 @@ fn read_epub(b: [u8], dst: str) -> Vec<u8> fails { zip.Error, xml.Error, std.Mal
         let p = part(book,paths[i],"html")?
         if dst == "html" {
             out.push_str("<section>")
-            if ebook_markup(mut p,mut out,67108832)? { usable = true }
+            if ebook_markup(mut p,mut out,67108832,book,paths[i],mut assets)? { usable = true }
             out.push_str("</section>")
             continue
         }
-        let value = chapter(mut p,dst == "md")?
+        let value = chapter(mut p,dst)?
         if !value.trim().is_empty() { usable = true }
-        if dst == "json" || dst == "jsonl" {
+        if dst == "fb2" {
+            if !value.is_empty() {
+                out.push_str("<section>")
+                out.push_str(value)
+                if value.ends_with("</title>") { out.push_str("<empty-line/>") }
+                out.push_str("</section>")
+            }
+            if out.len() > 8388500 { fail SheetError.Limit }
+        } else if dst == "json" || dst == "jsonl" {
             if dst == "json" && i > 0 { out.push_str(",") }
             out.push_str(std.json.encode(Chapter { chapter: i+1,path: paths[i].clone(),text: value.clone() }))
             if dst == "jsonl" { out.push_str("\n") }
@@ -237,6 +279,7 @@ fn read_epub(b: [u8], dst: str) -> Vec<u8> fails { zip.Error, xml.Error, std.Mal
         if out.len() > 67108864 { fail SheetError.Limit }
     }
     if !usable { return [] }
+    if dst == "fb2" { out.push_str("</body></FictionBook>") }
     if dst == "html" { out.push_str("</body></html>") }
     if dst == "json" { out.push_str("]") }
     if dst == "docx" { return write_docx(out)? }

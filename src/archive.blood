@@ -81,7 +81,7 @@ struct ArchiveMember { path:str, bytes:u64, directory:bool }
 
 /// Inspect a validated TAR representation so inspection follows exactly the
 /// same path, decompression and file-type restrictions as a repack.
-fn archive_listing(data: [u8]) -> Vec<u8> fails { tar.Error,std.Malformed } {
+fn archive_listing(data: [u8],dst:str) -> Vec<u8> fails { tar.Error,std.Malformed } {
     let reader = tar.Reader.with_options(tar.Options.extract())
     reader.push(data)
     let members: Vec<ArchiveMember> = []
@@ -93,6 +93,26 @@ fn archive_listing(data: [u8]) -> Vec<u8> fails { tar.Error,std.Malformed } {
         }
     }
     reader.expect_end()?
+    if dst != "json" {
+        let out = std.bytes.Bytes.new()
+        let opts = dialect(dst)
+        if dst != "jsonl" {
+            out.push_str(if dst == "csv" { "path,bytes,directory\n" } else { "path\tbytes\tdirectory\n" })
+        }
+        for m in members {
+            if dst == "jsonl" { out.push_str(std.json.encode(m)) }
+            else {
+                csv.write_field(mut out,m.path,opts)
+                out.push_byte(opts.delimiter)
+                out.push_str("${m.bytes}")
+                out.push_byte(opts.delimiter)
+                out.push_str(if m.directory { "true" } else { "false" })
+            }
+            out.push_byte('\n')
+            if out.len() > ARCHIVE_CAP { fail std.Malformed { at:0 } }
+        }
+        return out.into_vec()
+    }
     let text = std.json.encode(members)
     if text.len() > ARCHIVE_CAP { fail std.Malformed { at:0 } }
     std.bytes.of_str(text)
@@ -112,7 +132,7 @@ fn archive(b: [u8], src: str, dst: str) -> Vec<u8>
             repack_tar(decoded.view_of(),dst == "zip")?
         }
     if rebuilt.len() > ARCHIVE_CAP { fail std.Malformed { at: rebuilt.len() } }
-    if dst == "json" { return archive_listing(rebuilt.view_of())? }
+    if has(["json","jsonl","csv","tsv"],dst) { return archive_listing(rebuilt.view_of(),dst)? }
     let result = match dst {
         "tgz" => std.compress.gzip.compress(rebuilt.view_of()),
         "tzst" => std.compress.zstd.compress(rebuilt.view_of()),

@@ -22,10 +22,12 @@ The project prioritizes trusted local files, a consistent JSON interface and nat
 
 5. **Agent exports and document fidelity · alpha.15** — 67 canonical labels and 508 conversion directions. Added 35 short-video frame routes, six compressed-audio to Opus routes, animated GIF output, subtitle transcripts, JSON tables, XZ input, archive listings, PLY, GLB, multilingual SVG labels, OpenDocument and FictionBook reading, document HTML, richer EPUB structure and single-font PDF glyph overrides. The 69 larger streaming routes remain unchanged.
 
+6. **Larger frame exports and interchange · alpha.16** — 74 formats and 620 directions. 99 routes accept 2 GiB inputs. Added adaptive GIF palettes, video → GIF, indexed frame extraction, HEVC container frames, MPEG-1/2 elementary video and broadcast audio. Added GLB import and vertex attributes, styled SVG spans and Hebrew labels, ODS interchange, workbook HTML, single-font PDF ToUnicode maps, ebook artwork in HTML, timed JSON → captions, table rendering and tabular archive listings.
+
 ## What remains open
 
-- **Fidelity** — GIF palette quantization, complex-script SVG shaping, automatic Office pagination, multi-column PDF reading order, custom ToUnicode maps, embedded ebook images and linked resources.
-- **Breadth** — GLB import, texture and material interchange, OpenDocument spreadsheets and larger video frame exports remain open. Most scene formats, specialist document types and many media codecs still need native readers or writers.
+- **Fidelity** — Full bidirectional and complex-script SVG shaping, automatic Office pagination, multi-column PDF reading order, mixed-font ToUnicode maps, workbook styling and ebook artwork across book formats.
+- **Breadth** — Texture and material interchange, multi-program or surround audio, MPEG program and transport streams, variable-rate video, longer animation exports and larger WebM/IVF inputs remain open. Most scene formats, specialist document types and many media codecs still need native readers or writers.
 - **Portability** — Repeat the full catalog and streaming checks on each release platform. Linux container tests do not establish compatibility with every CPU, system runtime or distribution.
 
 ## How to count support

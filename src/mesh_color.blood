@@ -1,0 +1,46 @@
+namespace convertsh
+
+/// Internal colors and GLB factors are linear RGBA. PLY and the common OBJ
+/// vertex-color extension use sRGB for display, alpha remains linear.
+@derive(Copy)
+struct MeshColor { r: f64, g: f64, b: f64, a: f64 }
+
+fn mesh_white() -> MeshColor { MeshColor { r:1.0,g:1.0,b:1.0,a:1.0 } }
+
+fn MeshColor.checked(c: MeshColor) -> MeshColor fails { std.Malformed } {
+    for v in [c.r,c.g,c.b,c.a] { if v < 0.0 || v > 1.0 { fail std.Malformed { at:0 } } }
+    c
+}
+
+fn mesh_linear(c: f64) -> f64 {
+    if c <= 0.04045 { return c/12.92 }
+    std.f64.pow((c+0.055)/1.055,2.4)
+}
+
+fn MeshColor.linear(c: MeshColor) -> MeshColor fails { std.Malformed } {
+    let _ = c.checked()?
+    MeshColor { r:mesh_linear(c.r),g:mesh_linear(c.g),b:mesh_linear(c.b),a:c.a }
+}
+
+fn mesh_srgb(c: f64) -> f64 {
+    if c == 1.0 { return 1.0 }
+    if c <= 0.0031308 { return 12.92*c }
+    1.055*std.f64.pow(c,1.0/2.4)-0.055
+}
+
+fn SurfaceMesh.color(mut m: SurfaceMesh,c: MeshColor) {
+    if c.a < 1.0 { m.translucent = true }
+    while m.colors.len() < m.points.len() { m.colors.push(mesh_white()) }
+    m.colors.push(c)
+}
+
+fn glb_tint(root: std.json.DocNode,primitive: std.json.DocNode) -> Option<MeshColor> fails { std.Malformed } {
+    let .Some(index) = primitive.get("material") else { return .None }
+    let materials = glb_get(root,"materials")?
+    let material = glb_item(materials,glb_index(index)?)?
+    let .Some(pbr) = material.get("pbrMetallicRoughness") else { return .None }
+    if !pbr.is_object() { fail std.Malformed { at:0 } }
+    if !pbr.get("baseColorFactor").is_some() { return .None }
+    let f = glb_array(pbr,"baseColorFactor",[1.0,1.0,1.0,1.0])?
+    .Some(MeshColor { r:f[0],g:f[1],b:f[2],a:f[3] }.checked()?)
+}
