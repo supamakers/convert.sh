@@ -1,0 +1,45 @@
+name: Core conversions
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: core-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - name: Install the pinned Blood toolchain and test readers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 ffmpeg unzip
+          python -m pip install -r tests/requirements.txt
+          cd "$RUNNER_TEMP"
+          mkdir blood-bin
+          curl --fail --location --retry 3 --output blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          echo '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood.tar.gz' | sha256sum -c -
+          tar xzf blood.tar.gz -C blood-bin
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Build from source and verify the dependency lock
+        env:
+          CC: clang-18
+        run: |
+          ./scripts/build.sh
+          git diff --exit-code -- package.lock
+      - name: Test compatibility, agent installation and output safety
+        run: |
+          ./scripts/demo.sh
+          python tests/core.py
+          python tests/installer.py
+          python tests/limits.py
