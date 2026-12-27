@@ -10,6 +10,16 @@ Give an agent a file and it can **discover available outputs, plan a conversion 
 
 **Alpha 0.1.0-alpha.19** has 30 core conversions and 1,034 experimental directions across 93 format labels. A direction means one input and one output. Some labels represent byte encodings. Support depends on the file contents, codec and layout. Use trusted files only. The CLI has no sandbox.
 
+## Install with your agent
+
+Paste this into Codex or Claude Code on a supported computer.
+
+> Install convert.sh for this agent using https://convert.sh/install.md and verify it with a test conversion.
+
+The [setup guide](install.md) lets the agent choose the correct package, check its SHA-256 digest and install the CLI and its skill. You can include a conversion in the same request. Your agent may ask for permission to download or write files.
+
+Then try “Turn clip.mp4 into a GIF and keep the original.” If the agent hasn't discovered the skill yet, ask it to use convert.sh or start a new session. You don't need to type a special command.
+
 ## Try it in 30 seconds
 
 Start with [CSV to JSON](https://convert.sh/csv-to-json) and select **Try a sample file**. Check the first station ID in the result. The leading zeros in `0004` survive because the converter treats CSV fields as strings.
@@ -80,7 +90,7 @@ The installer leaves existing files and skills untouched. To upgrade or change t
 | `--claude` | `~/.claude/skills/convert-sh` or `$CLAUDE_CONFIG_DIR/skills/convert-sh` |
 | `--skill-dir /absolute/skills` | `/absolute/skills/convert-sh` |
 
-Start a new session. Invoke `$convert-sh` in Codex or `/convert-sh` in Claude Code. Other shell-capable agents can follow [SKILL.md](skills/convert-sh/SKILL.md).
+Ask for conversions in plain English. Optional shortcuts are `$convert-sh` in Codex and `/convert-sh` in Claude Code. Other shell-capable agents can follow [SKILL.md](skills/convert-sh/SKILL.md).
 
 > Convert cities.csv to JSON in the same folder. Plan it first and use a core route. Check that both city codes still have four digits. Leave the original alone.
 
