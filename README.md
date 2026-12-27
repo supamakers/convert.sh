@@ -12,6 +12,8 @@ Give an agent a file and it can **discover available outputs, plan a conversion 
 
 **Alpha 0.1.0-alpha.19** has 30 core conversions and 1,034 experimental directions across 93 format labels. A direction means one input and one output. Some labels represent byte encodings. Support depends on the file contents, codec and layout. Use trusted files only. The CLI has no sandbox.
 
+The [browser edition](https://convert.sh/#tools) offers 100 conversions with downloadable input and output examples. [Compare the browser and CLI](https://convert.sh/compare/browser-vs-cli) for a single file or a batch.
+
 ## Install with your agent
 
 Paste this into Codex or Claude Code on a supported computer.
@@ -111,5 +113,11 @@ Use `convert.sh formats --core` for this set or `convert.sh formats` for the ent
 ## How it works
 
 [The registry](src/registry.blood) maps extensions to engines. [The CLI](src/main.blood) checks paths, selects a bounded or streaming implementation and returns structured results. The project uses Blood packages and adapted [Bloodmpeg components](vendor/README.md). Independent software including FFmpeg and Pillow reads test outputs to check interoperability.
+
+### Reproduce an example
+
+- [Run the same CSV through native Blood and WebAssembly](https://convert.sh/blog/blood-native-and-webassembly) and compare the output bytes.
+- [Give Claude Code or Codex a conversion task](https://convert.sh/blog/claude-code-codex-file-conversion) and check the plan, result and overwrite protection.
+- [Investigate an MP4 that tripped the GIF pixel limit](https://convert.sh/blog/blood-file-converter) with an eight-second test clip.
 
 See the [reproducible benchmarks](docs/benchmarks.md), [roadmap](ROADMAP.md), [contribution guide](CONTRIBUTING.md) and [security policy](SECURITY.md). Licensed under [MIT](LICENSE) with [third-party notices](notices/).
