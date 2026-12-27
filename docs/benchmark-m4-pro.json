@@ -1,0 +1,95 @@
+{
+  "platform": "macOS-27.3-arm64-arm-64bit",
+  "binary_bytes": 9974743,
+  "binary_sha256": "401dad348a528e0bdc76e83470e006194e21c624516aa0148922e9fdb112f0ca",
+  "runs": 11,
+  "doctor": {
+    "version": "0.1.0-alpha.19",
+    "native": true,
+    "formats": 93,
+    "pairs": 1064,
+    "core_pairs": 30
+  },
+  "measurements": [
+    {
+      "source": "orders.csv",
+      "target": "json",
+      "input_bytes": 250012,
+      "output_bytes": 490002,
+      "median_ms": 4.754,
+      "ms": [
+        4.754,
+        5.064,
+        5.338,
+        4.703,
+        4.27,
+        4.53,
+        4.762,
+        4.08,
+        4.491,
+        5.114,
+        4.922
+      ]
+    },
+    {
+      "source": "report.pdf",
+      "target": "txt",
+      "input_bytes": 22752,
+      "output_bytes": 50550,
+      "median_ms": 3.436,
+      "ms": [
+        3.458,
+        3.321,
+        3.436,
+        3.43,
+        3.201,
+        3.92,
+        4.189,
+        4.334,
+        3.722,
+        3.223,
+        3.036
+      ]
+    },
+    {
+      "source": "notes.md",
+      "target": "docx",
+      "input_bytes": 5307,
+      "output_bytes": 1990,
+      "median_ms": 4.088,
+      "ms": [
+        4.196,
+        3.892,
+        3.948,
+        4.276,
+        4.15,
+        3.483,
+        2.894,
+        4.088,
+        4.061,
+        4.797,
+        4.38
+      ]
+    },
+    {
+      "source": "chart.png",
+      "target": "webp",
+      "input_bytes": 281856,
+      "output_bytes": 473512,
+      "median_ms": 23.755,
+      "ms": [
+        24.224,
+        23.669,
+        23.753,
+        23.916,
+        24.07,
+        23.54,
+        23.755,
+        23.849,
+        23.872,
+        23.692,
+        23.09
+      ]
+    }
+  ]
+}
