@@ -1,6 +1,6 @@
 Package {
     name: "convertsh"
-    version: "0.1.0-alpha.18"
+    version: "0.1.0-alpha.19"
     entry: "convertsh.main"
     deps: [
         Dep { name: "vorbis", caps: [] }

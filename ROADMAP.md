@@ -28,6 +28,12 @@ The project prioritizes trusted local files, a consistent JSON interface and nat
 
 8. **Publishing, containers and batch conversion · alpha.18** — 93 canonical formats and 1,064 directions. 103 routes accept 2 GiB input. Added QuickTime and MPEG program stream writers, AVI, FLV, ASF stream copying, variable-timing MP4/MOV exports, synchronized WebM, Vorbis, ALAC, single-picture AVIF and HEIC, legacy Office readers, BIFF8 writing, flat OpenDocument text, Pandoc JSON, MOBI 6 output, editable decks, PDF creation and simple page previews, ebook and rich text interchange, structured data and ordered batch results.
 
+9. **Core pilot · alpha.19** — Freeze the catalog at 1,064 directions and prioritize 30 for first use. The CLI reports tiers. The core suite verifies content, planning, overwrite refusal and malformed files. A checksum-pinned installer supports Codex, Claude Code and custom skill directories.
+
+## Public alpha criteria
+
+Invite five testers to try three supported tasks each on trusted files. Aim for five independent installs and at least 14 usable outputs from 15 supported tasks. Resolve any crash, overwritten input or silent corruption before publishing. Test the actual download on a clean Mac and a native x86-64 Linux machine, or flag unverified builds as experimental. Review notices, history and issue intake before changing visibility. No new conversion categories are needed for this pilot.
+
 ## What remains open
 
 - **Media** — Native WMV and WMA decoding and encoding, JPEG XL, gridded HEIC, alpha and HDR, additional program stream codecs, variable-rate WebM input and explicit final frame duration. Extend AVI beyond the current classic subset.

@@ -1,34 +1,61 @@
 # convert.sh
 
-A local file converter for AI agents, written in Blood.
+A local file converter for AI agents, written in Blood. Convert trusted files offline with a single executable. No accounts, API keys, external conversion commands or server.
 
 ```sh
-convert.sh formats --from csv
-convert.sh plan "sales.csv" --to jsonl
-convert.sh "sales.csv" --to jsonl
+convert.sh formats --core --from csv
+convert.sh plan "sales.csv" --to json
+convert.sh "sales.csv" --to json
 ```
 
-One JSON result per file. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.18 supports **93 canonical formats and 1,064 directed pairs**, including byte encodings. The release checks exercise each listed pair on macOS arm64 and Linux ARM64 and x86-64. Linux x86-64 runs under emulation in the development environment.
+**0.1.0-alpha.19** focuses on 30 core directions. The other 1,034 directions are experimental and remain available through `convert.sh formats`. The complete catalog covers 93 canonical labels, including byte encodings. A direction counts one input and one output. Successful examples do not guarantee support for every document, codec or layout.
 
-## Try the alpha
+## Try it without installing
 
-Each platform distribution contains a compiled binary named `convert.sh`. Run it directly. The installer and build scripts are shell scripts.
+Use a trusted distribution for your operating system and CPU. Builds target Apple Silicon and Ubuntu 24.04 ARM64 or x86-64 v3. The Linux x86-64 suite runs under emulation. The macOS build lacks distribution signing and notarization. Use trusted inputs only. The program has no sandbox.
+
+Extract the ZIP, open a terminal in the extracted folder and run the bundled demo. It prints a fresh temporary directory with generated files and checks the text and leading zeroes after conversion.
 
 ```sh
 ./dist/convert.sh doctor
-./dist/convert.sh formats --from png
-./dist/convert.sh plan "photo.png" "photo.webp"
-./dist/convert.sh "photo.png" "photo.webp"
+./scripts/demo.sh
 ```
 
-To install from an extracted distribution, choose one command.
+## Install for an agent
 
-| Command | Scope |
+For the private pilot, keep the trusted standalone installer and matching ZIP in the same directory. Run this command from that directory. Choose the agent flags you need or omit both for just the CLI.
+
+```sh
+sh convert-sh-0.1.0-alpha.19-install.sh --codex --claude
+```
+
+The installer selects your platform and verifies the archive against an embedded SHA-256 before extraction. It needs `unzip` and either `shasum` or `sha256sum`. Set `CONVERT_SH_ARCHIVE_DIR` to an absolute directory for strictly offline installation. Without a local ZIP it tries the matching versioned GitHub release using curl. The remote path requires published release assets. There is no live public installer URL for this private pilot.
+
+From a trusted extracted distribution or a local build, use `./install.sh` with the same options. The installer does not edit your shell configuration. It puts the executable in `~/.local/bin/convert.sh` unless you set an absolute `PREFIX`. If the directory is absent from PATH, use the absolute path.
+
+| Option | Skill location |
 |---|---|
-| `./install.sh` | Installs the CLI at `~/.local/bin/convert.sh` |
-| `./install.sh --codex` | Installs the CLI and the [convert-sh agent skill](skills/convert-sh/SKILL.md) under `$CODEX_HOME/skills`, defaulting to `~/.codex/skills` |
+| `--codex` | `~/.agents/skills/convert-sh` or `$CODEX_HOME/skills/convert-sh` when set |
+| `--claude` | `~/.claude/skills/convert-sh` or `$CLAUDE_CONFIG_DIR/skills/convert-sh` when set |
+| `--skill-dir /absolute/skills` | The `convert-sh` folder under the specified skill root |
 
-Run an installer only once. It refuses existing paths. For a custom location set an absolute `PREFIX`. Use the absolute binary path if the target bin directory is absent from PATH. The skill uses a link to the installed executable. Other agents can read the same instructions and use the CLI. For removal, delete only the installed binary and the installed `convert-sh` skill folder.
+Open a fresh agent session. In Codex mention `$convert-sh`. In Claude Code use `/convert-sh`. Try “Convert sales.csv to JSON in the same directory and verify that the row count and identifiers are intact.” Other shell-capable agents can read [the instructions](skills/convert-sh/SKILL.md) and invoke the binary directly. See [Codex skills](https://developers.openai.com/codex/skills/) and [Claude Code skills](https://code.claude.com/docs/en/skills) for agent-specific discovery.
+
+**Update or remove.** Existing files and skills are left untouched. For upgrades, move your old binary and installed skill directories aside before running the installer. Alpha.18 used `~/.codex/skills/convert-sh` by default. Verify `convert.sh doctor` and the demo with the new binary before removing backups. To uninstall, remove only the installed skill directories and binary. Preserve any local edits.
+
+## The 30 core directions
+
+| Workflow | Count | Directions and limits |
+|---|---:|---|
+| Images | 8 | JPG ↔ PNG, JPG ↔ WebP, PNG ↔ WebP, JPG or PNG → PDF. JPEG needs opaque pixels. Image PDFs contain one page. |
+| Text extraction | 6 | PDF, DOCX or PPTX → Markdown or TXT. Readable text only. Check layout and order. No OCR. |
+| Document generation | 4 | Markdown → PDF, DOCX or HTML. HTML → Markdown. Basic styles and limited PDF glyphs. |
+| Tables | 6 | CSV ↔ XLSX, CSV ↔ JSON, JSON ↔ JSONL. Use rectangular records, unique headings and one selected sheet. |
+| Media | 6 | MOV → MP4, MP4 → MP3, GIF or JPG, WAV or M4A → MP3. Check supported codecs. GIF drops audio. |
+
+`convert.sh doctor` reports `core_pairs`. `formats --core` returns the launch subset. Add `--from EXT` for a single source. A recognized format with no core destinations returns zero pairs in that filtered view. Omit `--core` for the full catalog. Successful conversions and plans label each direction as `core` or `experimental` in the JSON `tier` field. Error reports leave that field empty.
+
+**Before reporting an issue**, record the version, operating system, input and output extensions, exit code and the JSON status and note. Check for sensitive paths and data before sharing. Include a small non-sensitive reproduction if possible. Never upload private originals.
 
 ## Agent interface
 
@@ -36,7 +63,7 @@ Run an installer only once. It refuses existing paths. For a custom location set
 - `plan INPUT OUTPUT` checks the extension pair, input type and size, and destination availability. It never decodes or writes the file. It does not check free space or promise a successful conversion.
 - `INPUT OUTPUT` writes a new file. `INPUT --to EXT` replaces the final extension in the destination name. Recognized compound TAR suffixes are replaced as a unit. Paths are case-sensitive on systems that support it. Format labels are case-insensitive.
 - JSON is the default for all operational commands. A trailing `--json` is accepted. `--help` and `--version` return text.
-- A conversion returns `status`, `engine`, `output`, `bytes` and `note`. Read the note before accepting lossy output. For multiple inputs, use `convert.sh plan batch a.docx b.odt --to pdf`, then `convert.sh batch a.docx b.odt --to pdf`. Duplicate destination strings stop the batch before writing. Otherwise results are JSON Lines in input order. The CLI continues after individual failures and exits with the first nonzero code. Successful files remain in place.
+- A conversion returns `status`, `engine`, `output`, `bytes`, `tier` and `note`. Read the note before accepting lossy output. For multiple inputs, use `convert.sh plan batch a.docx b.odt --to pdf`, then `convert.sh batch a.docx b.odt --to pdf`. Duplicate destination strings stop the batch before writing. Otherwise results are JSON Lines in input order. The CLI continues after individual failures and exits with the first nonzero code. Successful files remain in place.
 
 | Exit | Meaning |
 |---:|---|
@@ -92,7 +119,7 @@ Run an installer only once. It refuses existing paths. For a custom location set
 
 Aliases include fodt for flat text documents, asf and wma for the WMV container reader, oga, yml, azw, xhtml, heif, aif, snd, jpg, tif, b64, markdown, htm, ndjson, gzip, zstd, webvtt, farbfeld, ec3, h265, 265, avc, mts, m2ts, mpeg and vob. Use bin for unstructured bytes. There is no automatic file upload or fallback installation.
 
-## New workflows in alpha.18
+## Publishing, books and structured data
 
 **PDF and slides.** Use `convert.sh report.docx report.pdf` for reflowed text or `convert.sh deck.ppt deck.pptx` for editable slide text. Use `--sheet N` to publish one sheet. HTML, RTF and Markdown can preserve some heading sizes and emphasis in PDF. The text writer supports printable WinAnsi and limited Greek and Russian through embedded bitmap glyphs. Unsupported characters such as CJK cause an error. Original pagination, graphics, themes and complex layout can be lost. Image inputs produce a single RGB page over white.
 
@@ -424,9 +451,14 @@ export PATH="/opt/homebrew/opt/llvm@20/bin:$PATH"
 export CC=/opt/homebrew/opt/llvm@20/bin/clang
 ./scripts/build.sh
 python3 -m pip install -r tests/requirements.txt  # in a test virtual environment
+python3 tests/core.py
+python3 tests/installer.py
 python3 tests/verify.py
+python3 tests/limits.py
 python3 tests/streaming.py
 ```
+
+The 30-direction suite uses PyMuPDF, Pillow, Office libraries and FFmpeg as independent test tools. Run `python3 tests/core.py /absolute/path/to/convert.sh` to validate an installed binary. The three release ZIPs and their SHA-256 files go in `dist/`. Run `./scripts/make-installer.sh` after verifying all three. Run `python3 tests/installer.py dist/convert-sh-0.1.0-alpha.19-install.sh` to check local installation and tamper rejection. The generated installer expects the ZIP files as release assets tagged `v0.1.0-alpha.19` for future remote downloads.
 
 The build runs type checking, lint and Blood tests. Optional external checks use Pandoc 3 with JSON API 1.23, xlrd, libmobi, heif-convert, odfpy and Poppler when available. The independent test harness uses Python 3, the Office libraries in `tests/requirements.txt`, FFmpeg (with libx264, libx265, libvpx, libaom-av1, libvorbis, libopus and libmp3lame), FFprobe and zstd for fixtures and reference decoding. It runs the converter with an empty executable search path, compares actual coverage to the CLI registry and tests installation under a temporary prefix. The separate POSIX streaming suite needs about 3 GiB of temporary storage. It compares a six-minute variable-bitrate MP3 with independent decoding, checks AAC trimming and packet copies, compares large video frames and packet hashes, verifies sample hashes across large conversions and tests cleanup after a write failure. The archive includes the [upstream notices](notices/).
 

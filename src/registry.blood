@@ -1,6 +1,6 @@
 namespace convertsh
 
-pub const VERSION: str = "0.1.0-alpha.18"
+pub const VERSION: str = "0.1.0-alpha.19"
 
 fn images() -> Vec<str> { ["png","jpeg","webp","bmp","qoi","gif","ppm","ff","ico","tga","tiff","pgm","pbm","pam"] }
 fn audio_formats() -> Vec<str> { ["wav","flac","aiff","au"] }
@@ -355,7 +355,27 @@ struct Capabilities { version: str, native: bool, routes: Vec<Family>, pairs: u6
 @derive(std.Json)
 struct Family { source: str, targets: Vec<str> }
 
-fn catalog(filter: str) -> Capabilities {
+// Only mark directions in the launch test suite. Always intersect this
+// selection with engine_for so a tier cannot enable an unsupported pair.
+fn core_route(src:str,dst:str) -> bool {
+    if src == dst { return false }
+    match src {
+        "jpeg" | "png" => has(["jpeg","png","webp","pdf"],dst),
+        "webp" => dst == "jpeg" || dst == "png",
+        "docx" | "pptx" | "pdf" => dst == "txt" || dst == "md",
+        "md" => has(["docx","pdf","html"],dst),
+        "html" => dst == "md",
+        "xlsx" | "json" => dst == "csv" || (src == "json" && dst == "jsonl"),
+        "csv" => dst == "xlsx" || dst == "json",
+        "jsonl" => dst == "json",
+        "mov" => dst == "mp4",
+        "mp4" => has(["mp3","gif","jpeg"],dst),
+        "m4a" | "wav" => dst == "mp3",
+        _ => false,
+    }
+}
+
+fn catalog(filter: str, core: bool) -> Capabilities {
     let rows: Vec<Family> = Vec.new()
     let count = 0u64
     let names = formats()
@@ -363,11 +383,12 @@ fn catalog(filter: str) -> Capabilities {
         if !filter.is_empty() && filter != source { continue }
         let targets: Vec<str> = Vec.new()
         for target in names {
-            if !engine_for(source, target).is_empty() {
+            if (!core || core_route(source,target)) && !engine_for(source, target).is_empty() {
                 targets.push(target.clone())
                 count = count + 1
             }
         }
+        if core && filter.is_empty() && targets.is_empty() { continue }
         rows.push(Family { source: source.clone(), targets: move targets })
     }
     Capabilities { version: VERSION, native: true, routes: move rows, pairs: count }
@@ -380,5 +401,8 @@ test "aliases are canonical and unsupported pairs are absent" {
     assert engine_for("png","png").is_empty()
     assert engine_for("wav","alac") == "blood.alac"
     assert engine_for("wav","ogg") == "blood.vorbis"
-    assert catalog("wav").pairs == 11
+    assert catalog("wav",false).pairs == 11
+    assert catalog("wav",true).pairs == 1
+    assert catalog("",true).pairs == 30
+    assert !core_route("png","png")
 }
