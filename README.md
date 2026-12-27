@@ -1,5 +1,7 @@
 # convert.sh
 
+[![Listed on blood.so](https://blood.so/badges/supamakers--convert.sh.svg)](https://blood.so/project/supamakers--convert.sh/?utm_source=github&utm_medium=badge)
+
 **A local file converter for AI agents and people who use a terminal.** Written in [Blood](https://github.com/anomalyco/blood). One executable handles the conversion. It runs offline without launching FFmpeg, LibreOffice or a conversion server.
 
 [Try it in your browser](https://convert.sh) · [Download the alpha](https://github.com/supamakers/convert.sh/releases/tag/v0.1.0-alpha.19) · [Format reference](docs/formats.md) · [Build from source](CONTRIBUTING.md#build-from-source)
