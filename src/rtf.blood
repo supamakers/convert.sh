@@ -1,0 +1,198 @@
+namespace convertsh
+
+/// ANSI RTF 1.x. Character formatting, destinations and the Unicode
+/// replacement count are scoped by groups. Parse binary lengths even
+/// inside ignored destinations so braces in pictures cannot leak text.
+@derive(Copy)
+struct RtfState {
+    style:u8 = 0
+    skip:bool = false
+    hidden:bool = false
+    uc:u64 = 1
+    mac:bool = false
+}
+
+fn rtf_hex(c:u8) -> u32 fails { std.Malformed } {
+    if c >= '0' && c <= '9' { return (c-48).to_u32() }
+    if c >= 'A' && c <= 'F' { return (c-55).to_u32() }
+    if c >= 'a' && c <= 'f' { return (c-87).to_u32() }
+    fail std.Malformed { at:0 }
+}
+
+fn rtf_ansi(c:u32,mac:bool) -> u32 {
+    if c >= 128 && mac { return MAC_ROMAN[c.to_u64()-128] }
+    if c >= 128 && c < 160 { return WIN_ANSI[c.to_u64()-127] }
+    c
+}
+
+fn rtf_skip(word:str) -> bool {
+    match word {
+        "fonttbl" | "filetbl" | "colortbl" | "stylesheet" | "listtable" | "listoverridetable" |
+        "revtbl" | "rsidtbl" | "generator" | "info" | "pict" | "object" | "objdata" | "datafield" |
+        "fldinst" | "header" | "footer" | "headerf" | "headerl" | "headerr" | "footerf" | "footerl" |
+        "footerr" | "footnote" | "annotation" | "shp" | "shppict" | "nonshppict" | "themedata" |
+        "xmlnstbl" | "colorschememapping" | "latentstyles" | "datastore" | "docvar" | "pn" => true,
+        _ => false,
+    }
+}
+
+fn read_rtf(mut d:RichDoc,b:[u8]) fails { std.Malformed,SheetError } {
+    if b.len < 8 || !std.bytes.eq(b[0..6],"{\\rtf1") || (b[6] >= '0' && b[6] <= '9') {
+        fail std.Malformed { at:0 }
+    }
+    let state = RtfState {}
+    let stack:Vec<RtfState> = []
+    let fallback = 0u64
+    let high = 0u32
+    let at = 6u64
+    while at < b.len {
+        let c = b[at]
+        at += 1
+        if c == '\n' || c == '\r' { continue }
+        if c == '{' || c == '}' {
+            fallback = 0
+            if c == '{' {
+                if stack.len() >= 128 { fail SheetError.Limit }
+                stack.push(state)
+            } else {
+                if stack.is_empty() {
+                    for v in b[at..] { if !rich_space(v) { fail std.Malformed { at } } }
+                    if high != 0 { fail std.Malformed { at } }
+                    return
+                }
+                state = stack.pop() ?? fail std.Malformed { at }
+            }
+            continue
+        }
+        let cp = rtf_ansi(c.to_u32(),state.mac)
+        let unicode = false
+        if c == '\\' {
+            if at >= b.len { fail std.Malformed { at } }
+            let sym = b[at]
+            at += 1
+            if sym == '\'' {
+                if at+2 > b.len { fail std.Malformed { at } }
+                cp = rtf_ansi(16*rtf_hex(b[at])?+rtf_hex(b[at+1])?,state.mac)
+                at += 2
+            } else if rich_alpha(sym) {
+                let start = at-1
+                while at < b.len && rich_alpha(b[at]) { at += 1 }
+                if at-start > 64 { fail std.Malformed { at } }
+                let word = std.text.from_utf8_slice(b[start..at])?
+                let neg = at < b.len && b[at] == '-'
+                if neg { at += 1 }
+                let arg = at
+                let n = 0u64
+                while at < b.len && b[at] >= '0' && b[at] <= '9' {
+                    n = n*10+(b[at]-48).to_u64()
+                    if n > 4294967295 { fail std.Malformed { at } }
+                    at += 1
+                }
+                let given = at != arg
+                let on = !given || n != 0
+                if at < b.len && b[at] == ' ' { at += 1 }
+                if word == "bin" {
+                    if !given || neg || n > b.len-at { fail std.Malformed { at } }
+                    at += n
+                    if fallback > 0 { fallback -= 1 }
+                    continue
+                }
+                if fallback > 0 { fallback -= 1; continue }
+                if rtf_skip(word) { state.skip = true }
+                if state.skip { continue }
+                if word == "ansicpg" {
+                    if n != 1252 && n != 10000 { fail std.Malformed { at } }
+                    state.mac = n == 10000
+                    continue
+                }
+                if word == "mac" || word == "ansi" { state.mac = word == "mac"; continue }
+                if word == "pc" || word == "pca" { fail std.Malformed { at } }
+                if word == "uc" {
+                    if !given || neg || n > 32 { fail std.Malformed { at } }
+                    state.uc = n
+                    continue
+                }
+                if word == "plain" { state.style = 0; state.hidden = false; continue }
+                if word == "v" { state.hidden = on; continue }
+                if state.hidden { continue }
+                let bit = match word { "b" => 1u8, "i" => 2u8, "ul" | "ulnone" => 4u8, "strike" => 8u8, _ => 0u8 }
+                if bit != 0 {
+                    if on && word != "ulnone" { state.style |= bit }
+                    else { state.style &= 255u8-bit }
+                    continue
+                }
+                if word == "outlinelevel" || word == "pard" {
+                    d.level = if word == "outlinelevel" && given && n < 6 { n+1 } else { 0u64 }
+                    continue
+                }
+                if word == "par" || word == "row" || word == "page" || word == "sect" {
+                    d.end()?
+                    continue
+                }
+                if word == "u" {
+                    if !given || (neg && n > 32768) || n > 65535 { fail std.Malformed { at } }
+                    cp = if neg && n != 0 { (65536-n).to_u32() } else { n.to_u32() }
+                    unicode = true
+                    fallback = state.uc
+                } else {
+                    cp = match word {
+                        "tab" | "cell" => 9u32, "line" => 10u32, "emdash" => 8212u32, "endash" => 8211u32,
+                        "bullet" => 8226u32, "lquote" => 8216u32, "rquote" => 8217u32,
+                        "ldblquote" => 8220u32, "rdblquote" => 8221u32,
+                        "enspace" => 8194u32, "emspace" => 8195u32, _ => 0u32,
+                    }
+                    if cp == 0 { continue }
+                }
+            } else {
+                if sym == '*' { state.skip = true; continue }
+                cp = if sym == '~' { 160u32 } else if sym == '_' { 8209u32 }
+                    else if sym == '\n' || sym == '\r' { 10u32 } else { sym.to_u32() }
+                if sym == '-' { if fallback > 0 { fallback -= 1 }; continue }
+            }
+        }
+        if state.skip || state.hidden { continue }
+        if fallback > 0 && !unicode {
+            fallback -= 1
+            continue
+        }
+        if high != 0 {
+            if cp < 0xdc00 || cp > 0xdfff { fail std.Malformed { at } }
+            cp = 65536+(high-0xd800)*1024+(cp-0xdc00)
+            high = 0
+        } else if cp >= 0xd800 && cp <= 0xdbff { high = cp; continue }
+        else if cp >= 0xdc00 && cp <= 0xdfff { fail std.Malformed { at } }
+        d.set_style(state.style)?
+        let _ = d.line.push_scalar(cp)
+    }
+    fail std.Malformed { at }
+}
+
+fn rtf_unit(mut out:std.bytes.Bytes,c:u32) {
+    let signed = if c < 32768 { c.to_i64() } else { c.to_i64()-65536 }
+    out.push_str("\\u$signed?")
+}
+
+fn rtf_run(mut out:std.bytes.Bytes,r:RichRun) fails { SheetError } {
+    out.push_str("{")
+    if r.style&1 != 0 { out.push_str("\\b") }
+    if r.style&2 != 0 { out.push_str("\\i") }
+    if r.style&4 != 0 { out.push_str("\\ul") }
+    if r.style&8 != 0 { out.push_str("\\strike") }
+    if r.style&16 != 0 { out.push_str("\\f1") }
+    if r.style != 0 { out.push_byte(' ') }
+    for c in r.text.chars() {
+        if c == 9 { out.push_str("\\tab ") }
+        else if c == 10 { out.push_str("\\line ") }
+        else if c < 127 {
+            if c == 92 || c == 123 || c == 125 { out.push_byte('\\') }
+            out.push_byte(c.to_u8())
+        } else if c < 65536 { rtf_unit(mut out,c) }
+        else {
+            let n = c-65536
+            rtf_unit(mut out,0xd800+n/1024)
+            rtf_unit(mut out,0xdc00+n%1024)
+        }
+        if out.len() > 8388608 { fail SheetError.Limit }
+    }
+    out.push_str("}")
+}

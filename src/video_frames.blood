@@ -38,6 +38,9 @@ struct ClipWriter {
     rate:Rate
     target:u64
     dst:str
+    points:Vec<u64> = []
+    packets:Vec<Vec<u8>> = []
+    encoded:u64 = 0
     shown:u64 = 0
     still:Vec<u8> = []
     web:WebpWriter
@@ -60,6 +63,14 @@ fn ClipWriter.new(w:u64,h:u64,rate:Rate,dst:str,selected:u64,n:u64) -> ClipWrite
 
 fn ClipWriter.add(mut c:ClipWriter,planes:[u8]) fails { image.Error,zip.Error,std.Malformed } {
     if planes.len != c.w*c.h*3/2 { fail std.Malformed { at:c.shown } }
+    if c.dst == "webm" {
+        let p = vp8enc.encode(planes,[],c.w,c.h,85,3)
+        c.encoded += p.len()
+        if c.encoded > 67108864 { fail std.Malformed { at:c.shown } }
+        c.packets.push(move p)
+        c.shown += 1
+        return
+    }
     let img = clip_rgb(planes,c.w,c.h)
     if c.target > 0 {
         c.still = match c.dst {
@@ -70,10 +81,10 @@ fn ClipWriter.add(mut c:ClipWriter,planes:[u8]) fails { image.Error,zip.Error,st
         }
     } else {
         let i = c.shown
-        let ms = c.rate.time(i+1,1000)-c.rate.time(i,1000)
+        let ms = if c.points.is_empty() { c.rate.time(i+1,1000)-c.rate.time(i,1000) } else { c.points[i+1]-c.points[i] }
         if c.dst == "webp" { c.web.add(img,ms)? }
         else if c.dst == "apng" { c.png.add(img,ms.to_u32())? }
-        else if c.dst == "gif" { c.gif.add(img,c.rate.time(i+1,1000000000)-c.rate.time(i,1000000000))? }
+        else if c.dst == "gif" { c.gif.add(img,if c.points.is_empty() { c.rate.time(i+1,1000000000)-c.rate.time(i,1000000000) } else { ms*1000000 })? }
         else {
             let name = c.book.add(img,"frame",i+1)?
             c.frames.push(FrameEntry { file:move name,delay_ms:ms.to_u32() })
@@ -154,18 +165,18 @@ fn clip_index(input:std.os.Fd,length:u64,src:str) -> (bool,mp4read.PacketIndex)
 
 fn indexed_stills(input:std.os.Fd,length:u64,src:str,dst:str,selected:u64) -> Vec<u8>
     needs { std.sys.Fs,std.tasks.Tasks }
-    fails { std.sys.IoError,mkvread.Error,mp4read.Error,mp4write.Error,hevcdec.Error,avc.Error,
+    fails { std.sys.IoError,aac.Error,webm.Error,opus.Error,mkvread.Error,mp4read.Error,mp4write.Error,hevcdec.Error,avc.Error,
         image.Error,zip.Error,ffv1.Error,SelectionError,std.Malformed } {
     if src == "y4m" { return raw_stills(input,length,dst,selected)? }
-    let (h264,idx) = clip_index(input,length,src)?
+    let (h264,idx) = if dst == "webm" { (true,movie_index(input,length,true)?) } else { clip_index(input,length,src)? }
     let n = idx.video.len()
     let w = idx.movie.width
     let h = idx.movie.height
     let angle = idx.movie.rotation
-    let rate = rate_for_duration(idx.movie.frame_ns)?
     if n != idx.movie.times_ms.len() || w < 16 || h < 16 { fail std.Malformed { at:n } }
-    let slots = display_slots(idx.movie,rate)?
+    let (rate,slots,points) = clip_timeline(idx.movie)?
     let c = ClipWriter.new(if angle%180 == 0 { w } else { h },if angle%180 == 0 { h } else { w },rate,dst,selected,n)?
+    c.points = move points
     let config = idx.movie.config.view_of()
     if idx.movie.hevc_tag != "" {
         let prefix = mp4write.hevc_prefix(config)?
@@ -225,12 +236,22 @@ fn indexed_stills(input:std.os.Fd,length:u64,src:str,dst:str,selected:u64) -> Ve
             if c.target > 0 { break }
         }
     }
+    if dst == "webm" {
+        if c.shown != n || w < 16 || h < 16 { fail std.Malformed { at:n } }
+        let audio = if idx.movie.audio is .Some(a) {
+            if idx.movie.times_ms[0] != 0 { fail std.Malformed { at:0 } }
+            web_sound(input,a,idx.sound.view_of())?
+        } else { [] }
+        let web = webm.vp8_timed(c.w,c.h,c.rate.num,c.rate.den,move c.packets,move c.points,audio.view_of())?
+        if web.len() > 67108864 { fail std.Malformed { at:n } }
+        return move web
+    }
     c.finish(n)?
 }
 
 fn frame_file(path:str,expected:std.sys.Stat,src:str,dst:str,selected:u64) -> Vec<u8>
     needs { std.sys.Fs,std.tasks.Tasks }
-    fails { std.sys.IoError,mkvread.Error,mp4read.Error,mp4write.Error,hevcdec.Error,avc.Error,
+    fails { std.sys.IoError,aac.Error,webm.Error,opus.Error,mkvread.Error,mp4read.Error,mp4write.Error,hevcdec.Error,avc.Error,
         image.Error,zip.Error,ffv1.Error,SelectionError,std.Malformed } {
     let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
     let result = try {

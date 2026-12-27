@@ -1,0 +1,61 @@
+namespace convertsh
+
+// Convert decode order to display order once. Keep the rational rate of
+// genuine CFR streams. Mixed intervals instead carry explicit ms boundaries.
+fn clip_timeline(m:mp4read.Movie) -> (Rate,Vec<u64>,Vec<u64>) fails { std.Malformed } {
+    let n = m.times_ms.len()
+    if n == 0 || n > 1000000 || m.frame_ns == 0 || m.frame_ns > 10000000000000 { fail std.Malformed { at:n } }
+    let rate = rate_for_duration(m.frame_ns) ?? Rate { num:0,den:1 }
+    let order:Vec<u64> = []
+    for i in 0..n {
+        if m.times_ms[i] > 1000000000 { fail std.Malformed { at:i } }
+        order.push(m.times_ms[i]*n+i)
+    }
+    order.sort_u64()
+    let slots = Vec.filled<u64>(n,0)
+    let times:Vec<u64> = []
+    let regular = rate.num != 0
+    let start = order[0]/n
+    for i in 0..n {
+        slots[order[i]%n] = i
+        let t = order[i]/n-start
+        if i != 0 && t <= times[i-1] { fail std.Malformed { at:i } }
+        if regular && rate.time(i,1000) != t { regular = false }
+        times.push(t)
+    }
+    if regular { return (rate,move slots,[]) }
+    times.push(times[n-1]+std.num.max(1,(m.frame_ns+500000)/1000000))
+    (Rate { num:0,den:1 },move slots,move times)
+}
+
+// Preserve AAC trim when transcoding an indexed movie into synchronized
+// Opus. Discontinuous and delayed audio need an explicit editing policy.
+fn web_sound(input:std.os.Fd,a:mp4read.Audio,spans:[mp4read.Span]) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError,aac.Error,opus.Error,std.Malformed } {
+    if spans.len == 0 || spans.len != a.times_ms.len() || a.wait_ns != 0 { fail std.Malformed { at:0 } }
+    let first = std.sys.Fs.read_exact_at(input,spans[0].at,spans[0].size)?
+    let decoder = aac.Decoder.open(a.rate,a.channels,a.config.view_of(),first.view_of())?
+    let ch = decoder.channels()
+    let hz = decoder.rate()
+    let total = spans.len*decoder.samples()
+    let skip = trim_samples(a.delay_ns,hz)?
+    let trim = trim_samples(a.padding_ns,hz)?
+    if ch < 1 || ch > 2 || decoder.replicates() || (hz != 44100 && hz != 48000) ||
+        skip+trim >= total || total*ch*2 > 67108864 { fail std.Malformed { at:0 } }
+    let samples = std.bytes.Bytes.new()
+    for i in 0..spans.len {
+        let t = (i*1024000+a.rate/2)/a.rate
+        if a.times_ms[i]+1 < t || a.times_ms[i] > t+1 { fail std.Malformed { at:i } }
+        let s = spans[i]
+        let data = std.sys.Fs.read_exact_at(input,s.at,s.size)?
+        let block = decoder.decode(data.view_of())?
+        if block.len() != ch*decoder.samples() { fail std.Malformed { at:i } }
+        let start = i*decoder.samples()
+        let lo = std.num.max(start,skip)
+        let hi = std.num.min(start+decoder.samples(),total-trim)
+        if hi > lo {
+            for j in (lo-start)*ch..(hi-start)*ch { samples.push_u16_le(block[j].to_u16()) }
+        }
+    }
+    opus_from_pcm(samples.view_of(),hz.to_u32(),ch.to_u16(),16,false)?
+}

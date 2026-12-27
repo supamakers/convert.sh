@@ -76,7 +76,8 @@ fn font_map(data: [u8],mut doc: pdf.Doc,font: pdf.ObjId,mut budget: PdfBudget)
         let .Some(enc) = pdf.dict_get(data,doc.arena,doc.objstm_pool.view_of(),font,"Encoding") else { fail std.Malformed { at:0 } }
         if cmap.width != 2 || !pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),enc,"Identity-H") { fail std.Malformed { at:0 } }
     } else if cmap.width != 1 || (!pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),subtype,"Type1") &&
-        !pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),subtype,"TrueType")) {
+        !pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),subtype,"TrueType") &&
+        !pdf.obj_is_name(data,doc.arena,doc.objstm_pool.view_of(),subtype,"Type3")) {
         fail std.Malformed { at:0 }
     }
     cmap

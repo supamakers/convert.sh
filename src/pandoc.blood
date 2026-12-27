@@ -1,0 +1,120 @@
+namespace convertsh
+
+// Pandoc JSON 1.23 document subset. Refuse unhandled block and inline
+// nodes so a table, formula or include cannot silently vanish.
+fn ast_inlines(mut d:RichDoc,items:std.json.DocNode,style:u8,depth:u64) fails { std.Malformed,SheetError } {
+    if depth > 32 || !items.is_array() { fail std.Malformed { at:depth } }
+    let it = items.elems()
+    while it.next(items) is .Some(item) {
+        let tag = glb_get(item,"t")?.as_str() ?? fail std.Malformed { at:depth }
+        d.set_style(style)?
+        if tag == "Space" || tag == "SoftBreak" { d.line.push_byte(' '); continue }
+        if tag == "LineBreak" { d.line.push_byte(10); continue }
+        let c = glb_get(item,"c")?
+        if tag == "Str" { d.line.push_str(c.as_str() ?? fail std.Malformed { at:depth }) }
+        else if tag == "Link" || tag == "Span" || tag == "Code" || tag == "Image" {
+            if !c.is_array() || c.len() != (if tag == "Span" || tag == "Code" { 2u64 } else { 3u64 }) { fail std.Malformed { at:depth } }
+            let value = c.at(1) ?? fail std.Malformed { at:depth }
+            if tag == "Code" {
+                d.set_style(style|16)?
+                d.line.push_str(value.as_str() ?? fail std.Malformed { at:depth })
+            } else { ast_inlines(mut d,value,style,depth+1)? }
+        } else {
+            let bit = match tag {
+                "Strong" => 1u8,
+                "Emph" => 2u8,
+                "Underline" => 4u8,
+                "Strikeout" => 8u8,
+                _ => fail std.Malformed { at:depth },
+            }
+            ast_inlines(mut d,c,style|bit,depth+1)?
+        }
+    }
+}
+
+fn ast_document(mut d:RichDoc,b:[u8]) fails { std.Malformed,SheetError,std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes_with(b,std.json.ParseOptions { surrogates:.Reject })?
+    let root = doc.root()
+    let version = glb_get(root,"pandoc-api-version")?
+    if !version.is_array() || version.len() < 2 || glb_index(version.at(0) ?? fail std.Malformed { at:0 })? != 1 ||
+        glb_index(version.at(1) ?? fail std.Malformed { at:0 })? != 23 || !glb_get(root,"meta")?.is_object() {
+        fail std.Malformed { at:0 }
+    }
+    let blocks = glb_get(root,"blocks")?
+    if !blocks.is_array() { fail std.Malformed { at:0 } }
+    let it = blocks.elems()
+    while it.next(blocks) is .Some(item) {
+        let tag = glb_get(item,"t")?.as_str() ?? fail std.Malformed { at:0 }
+        let c = glb_get(item,"c")?
+        if tag == "Header" {
+            if !c.is_array() || c.len() != 3 { fail std.Malformed { at:0 } }
+            let level = glb_index(c.at(0) ?? fail std.Malformed { at:0 })?
+            if level < 1 || level > 6 { fail std.Malformed { at:0 } }
+            d.level = level
+            ast_inlines(mut d,c.at(2) ?? fail std.Malformed { at:0 },0,0)?
+        } else if tag == "Plain" || tag == "Para" { ast_inlines(mut d,c,0,0)? }
+        else if tag == "CodeBlock" {
+            if !c.is_array() || c.len() != 2 { fail std.Malformed { at:0 } }
+            let code = c.at(1) ?? fail std.Malformed { at:0 }
+            d.set_style(16)?
+            d.line.push_str(code.as_str() ?? fail std.Malformed { at:0 })
+        } else { fail std.Malformed { at:0 } }
+        d.end()?
+    }
+}
+
+fn write_ast(d:RichDoc) -> Vec<u8> fails { SheetError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"pandoc-api-version\":[1,23,1],\"meta\":{},\"blocks\":[")
+    let first = 0u64
+    for p in d.paras {
+        if first != 0 { out.push_byte(',') }
+        let level = p.level
+        if level != 0 { out.push_str("{\"t\":\"Header\",\"c\":[$level,[\"\",[],[]],[") }
+        else { out.push_str("{\"t\":\"Para\",\"c\":[") }
+        for i in first..p.end {
+            let r = d.runs[i]
+            if i != first { out.push_byte(',') }
+            let tags = ["Strong","Emph","Underline","Strikeout"]
+            let count = 0u64
+            for j in 0..4 {
+                if (r.style & (1u8 << j.to_u8())) != 0 {
+                    let tag = tags[j]
+                    out.push_str("{\"t\":\"$tag\",\"c\":[")
+                    count += 1
+                }
+            }
+            if r.style&16 != 0 {
+                out.push_str("{\"t\":\"Code\",\"c\":[[\"\",[],[]],")
+                out.push_str(std.json.encode(r.text))
+                out.push_str("]}")
+            } else {
+                let start = 0u64
+                let emitted = false
+                for k in 0..=r.text.len() {
+                    if k < r.text.len() && r.text.byte(k) != ' ' && r.text.byte(k) != 10 { continue }
+                    if k > start {
+                        if emitted { out.push_byte(',') }
+                        out.push_str("{\"t\":\"Str\",\"c\":")
+                        out.push_str(std.json.encode(r.text[start..k]))
+                        out.push_byte('}')
+                        emitted = true
+                    }
+                    if k < r.text.len() {
+                        if emitted { out.push_byte(',') }
+                        out.push_str(if r.text.byte(k) == 10 { "{\"t\":\"LineBreak\"}" } else { "{\"t\":\"Space\"}" })
+                        emitted = true
+                    }
+                    start = k+1
+                    if out.len() > DOC_BODY_LIMIT { fail SheetError.Limit }
+                }
+            }
+            for _ in 0..count { out.push_str("]}") }
+            if out.len() > DOC_BODY_LIMIT { fail SheetError.Limit }
+        }
+        first = p.end
+        out.push_str(if level > 0 { "]]}" } else { "]}" })
+    }
+    out.push_str("]}")
+    out.into_vec()
+}

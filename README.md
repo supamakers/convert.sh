@@ -8,7 +8,7 @@ convert.sh plan "sales.csv" --to jsonl
 convert.sh "sales.csv" --to jsonl
 ```
 
-One JSON result per invocation. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.17 supports **78 canonical formats and 695 directed pairs**, including byte encodings. The release checks exercise each listed pair on macOS arm64 and Linux ARM64 and x86-64. Linux x86-64 runs under emulation in the development environment.
+One JSON result per file. No web service, accounts, external conversion commands or model calls. The executable uses Blood libraries and the system runtime. Version 0.1.0-alpha.18 supports **93 canonical formats and 1,064 directed pairs**, including byte encodings. The release checks exercise each listed pair on macOS arm64 and Linux ARM64 and x86-64. Linux x86-64 runs under emulation in the development environment.
 
 ## Try the alpha
 
@@ -36,7 +36,7 @@ Run an installer only once. It refuses existing paths. For a custom location set
 - `plan INPUT OUTPUT` checks the extension pair, input type and size, and destination availability. It never decodes or writes the file. It does not check free space or promise a successful conversion.
 - `INPUT OUTPUT` writes a new file. `INPUT --to EXT` replaces the final extension in the destination name. Recognized compound TAR suffixes are replaced as a unit. Paths are case-sensitive on systems that support it. Format labels are case-insensitive.
 - JSON is the default for all operational commands. A trailing `--json` is accepted. `--help` and `--version` return text.
-- A conversion returns `status`, `engine`, `output`, `bytes` and `note`. Read the note before accepting lossy output. For a batch, plan each file and use separate invocations with distinct output paths.
+- A conversion returns `status`, `engine`, `output`, `bytes` and `note`. Read the note before accepting lossy output. For multiple inputs, use `convert.sh plan batch a.docx b.odt --to pdf`, then `convert.sh batch a.docx b.odt --to pdf`. Duplicate destination strings stop the batch before writing. Otherwise results are JSON Lines in input order. The CLI continues after individual failures and exits with the first nonzero code. Successful files remain in place.
 
 | Exit | Meaning |
 |---:|---|
@@ -73,9 +73,42 @@ Run an installer only once. It refuses existing paths. For a custom location set
 | OpenDocument | 8 | ODT and ODP to TXT, Markdown, DOCX or HTML |
 | Workbooks | 18 | XLSX ↔ ODS. Both to CSV, TSV, JSON, JSONL or HTML. CSV and TSV to either workbook. JSON and JSONL to ODS |
 | PDF | 5 | PDF → TXT, Markdown, HTML, JSON or JSONL |
+| AVIF and HEIC | 62 | Both exchange with the 14 raster formats and each other. SVG or APNG to either. PDF outputs counted below |
+| QuickTime and WebM output | 16 | MP4 and MOV to WebM. MP4, MKV, Y4M, HEVC, WebM, IVF, AAC, M4A, TS, APNG, GIF, WebP, M1V and M2V to MOV |
+| AVI, FLV, ASF and program streams | 27 | 8 AVI routes, 11 FLV routes, 3 WMV extractions or remuxes and 5 MPG writers |
+| Vorbis and Apple Lossless | 34 | Ogg Vorbis and ALAC to one another and to or from WAV, AIFF, AU, FLAC, MP3, AAC, Opus or M4A |
+| PDF publishing and preview | 55 | 18 image inputs and 16 text, ebook, Office or table inputs to PDF. PDF to 14 raster formats, DOCX, ODT, PPTX, ODP, RTF, EPUB or FB2 |
+| Editable slides | 14 | TXT, Markdown, HTML, RTF, DOCX or ODT to PPTX or ODP. PPTX ↔ ODP |
+| Older Office files | 31 | DOC and PPT to 11 text, document, slide and ebook targets each. XLS to 9 table, workbook and publishing targets |
+| Rich text and ebooks | 53 | HTML, RTF, Markdown, text, Office and ebook interchange including unencrypted MOBI and AZW3 input |
+| Structured data | 14 | YAML to JSON, JSONL, CSV, TSV, XLSX or ODS. JSON, JSONL, CSV, TSV, TOML or XML to YAML. XML to JSON or TXT |
+| Legacy workbook output | 4 | CSV, TSV, XLSX or ODS to XLS |
+| Flat OpenDocument text | 17 | DOC, PPT, DOCX, ODT, EPUB, FB2, PDF, TXT, HTML or RTF to XML. Flat text XML to DOCX, ODT, HTML, EPUB, FB2, RTF or PDF |
+| Pandoc JSON | 14 | DOCX, FB2, HTML, RTF or Markdown to document JSON. Document JSON to those five, EPUB, ODT, PDF or PPTX |
+| Table publishing | 12 | CSV or TSV to DOCX, EPUB, FB2, ODT, PPTX or RTF |
+| Ebook slides | 2 | EPUB or FB2 to PPTX |
+| MOBI 6 output | 14 | TXT, Markdown, HTML, RTF, AZW3, EPUB, FB2, DOC, PPT, DOCX, PPTX, ODT, ODP or PDF to MOBI |
 | Markup and configuration | 2 | Markdown → HTML fragment, TOML → JSON |
 
-Aliases include aif, snd, jpg, tif, b64, markdown, htm, ndjson, gzip, zstd, webvtt, farbfeld, ec3, h265, 265, avc, mts, m2ts, mpeg and vob. Use bin for unstructured bytes. There is no automatic file upload or fallback installation.
+Aliases include fodt for flat text documents, asf and wma for the WMV container reader, oga, yml, azw, xhtml, heif, aif, snd, jpg, tif, b64, markdown, htm, ndjson, gzip, zstd, webvtt, farbfeld, ec3, h265, 265, avc, mts, m2ts, mpeg and vob. Use bin for unstructured bytes. There is no automatic file upload or fallback installation.
+
+## New workflows in alpha.18
+
+**PDF and slides.** Use `convert.sh report.docx report.pdf` for reflowed text or `convert.sh deck.ppt deck.pptx` for editable slide text. Use `--sheet N` to publish one sheet. HTML, RTF and Markdown can preserve some heading sizes and emphasis in PDF. The text writer supports printable WinAnsi and limited Greek and Russian through embedded bitmap glyphs. Unsupported characters such as CJK cause an error. Original pagination, graphics, themes and complex layout can be lost. Image inputs produce a single RGB page over white.
+
+**PDF input.** Use `convert.sh file.pdf page.png --page 2` to preview basic text or a single scaled and translated RGB image. The image must be unmasked, 8-bit and raw, JPEG or Flate. Complex pages, vector graphics and many fonts are outside the preview subset. Reflow to DOCX, ODT, slides, EPUB, FB2 or RTF uses extractable text in stream order. Scans require OCR elsewhere.
+
+**Legacy Office.** Unencrypted Office 97–2003 compound files support Word main text, active PowerPoint slide text and Excel BIFF8 cells. Macros are never executed. XLS exports cached formula results and raw date serials as text. Use JSON, HTML or PDF to include all sheets, including hidden ones. Select a single sheet with `--sheet N` for other multi-sheet exports. DOC and PPT can write TXT, Markdown, DOCX, ODT, HTML, RTF, EPUB, FB2, PDF, PPTX, ODP, MOBI and flat OpenDocument text. For XLS output use CSV, TSV or one XLSX or ODS sheet. The BIFF8 writer stores literal strings on one worksheet, up to 65,536 rows, 256 columns, 500,000 cells, 32,767 UTF-16 units per cell and 8 MiB overall.
+
+**Books and markup.** Use `convert.sh chapter.html chapter.md` or `convert.sh book.azw3 book.epub`. Basic headings and emphasis survive where supported. HTML, RTF and Kindle imports can lose images, links, fields and advanced styling. MOBI and KF8 import handles raw or PalmDOC-compressed text, including supported dual-format files. Encrypted and HUFF/CDIC books are unsupported. AZW3 is input only. Use `convert.sh notes.md notes.mobi` for a standalone MOBI 6 with uncompressed UTF-8 HTML, basic headings and emphasis, up to 8 MiB. Artwork and external resources are omitted.
+
+**Document interchange.** Try `convert.sh draft.md draft.json` and `convert.sh draft.json draft.docx`. Document routes use Pandoc JSON 1.23 with paragraphs, headings, code and common inline styles. Unsupported nodes such as tables can fail. Links and image references become text and metadata is discarded. A JSON array of records still uses the separate table routes. CSV and TSV publishing renders each row as tab-separated paragraph text.
+
+**Flat documents.** Document exports to .xml or .fodt write Flat OpenDocument Text. The reverse document routes require a flat text document with an explicit OpenDocument text MIME type. For arbitrary XML choose TXT, JSON or YAML.
+
+**Data.** YAML requires one document with unique string keys. Aliases and explicit tags are refused. Use arrays of rectangular scalar records for tables. XML produces an ordered tree with qualified names, attributes and mixed text, or concatenated text for TXT. Comments are omitted. DTDs are rejected.
+
+**AVIF and HEIC.** Use single AV1 or HEVC pictures without a grid or auxiliary images. Output uses lossy 4:2:0 over white at even dimensions from 16×16 to 4096×2304. AVIF encoding requires multiples of eight. Many phone originals use grids.
 
 ## Tables, transcripts and archive listings
 
@@ -163,7 +196,7 @@ convert.sh "demo.m2v" --to gif
 
 PNG and JPEG default to display frame 1. WebP and APNG preserve the sequence for one play, rounding cumulative times to milliseconds. GIF exports one play with centisecond timing. Use `--frame N` for a single PNG, JPEG, GIF or WebP. ZIP contains ordered PNGs and `manifest.json` with width, height, `fps_num`, `fps_den` and per-frame `file` and `delay_ms`. Frame export omits audio.
 
-Use progressive, constant-rate YUV420 up to 4,096 pixels per side. MP4 and MOV accept H.264 or HEVC. MKV also accepts FFV1. The converter applies presentation order and supported camera rotations. Container HEVC accepts limited-range 8- or 10-bit video and reduces 10-bit samples to 8 bits. Color conversion assumes limited-range BT.601 with one chroma sample per 2×2 block. Check colors against the source.
+Use progressive YUV420 up to 4,096 pixels per side. MP4 and MOV accept H.264 or HEVC. MKV also accepts FFV1. The converter applies presentation order and supported camera rotations. Container HEVC accepts limited-range 8- or 10-bit video and reduces 10-bit samples to 8 bits. Color conversion assumes limited-range BT.601 with one chroma sample per 2×2 block. Check colors against the source.
 
 MP4, MOV, MKV and Y4M accept up to 2 GiB. Select up to frame 1,000,000. Y4M seeks directly. Compressed input decodes through the requested frame, so a successful still does not validate the rest of a clip. H.264 sequences allow 128 MiB of pending reordered frames. All sequence exports have limits of 4,095 frames, 268,435,456 total pixels and 64 MiB encoded output.
 
@@ -179,6 +212,14 @@ convert.sh clip.webp frames.y4m
 
 One play becomes silent, progressive 8-bit 4:2:0 video. The converter composites transparency over white, repeats pictures to represent each delay and tries exact timing first. It accepts a constant clock up to 120 fps with at most half a millisecond of rounding per boundary. Zero delays and timings that cannot fit the selected codec are refused. Use even dimensions from 16 to 4096 and up to 4,095 source frames or 10,000 expanded frames. Input, intermediate Y4M and output must each fit 64 MiB. There is no loop metadata. MKV uses FFV1, MP4 uses H.264 and WebM and IVF use VP8. Use .hevc, .m1v or .m2v for elementary video.
 
+## QuickTime, variable frame rates and legacy video
+
+- MP4 or MKV → MOV writes a QuickTime index ahead of the media. Use compatible H.264 or HEVC and optional AAC for stream copying. Other MOV paths may encode video or discard audio. Review the plan.
+- MP4 or MOV → WebM encodes VP8 and can transcode a synchronized 44.1 or 48 kHz AAC track to Opus. Limit exports to 4,095 frames and 64 MiB output.
+- MP4 and MOV support variable presentation intervals for WebM, animation and frame exports. Timestamps must be distinct at millisecond precision. ZIP manifests use `fps_num: 0` and per-frame delays for irregular timing. The last delay uses the nominal sample duration. GIF rounds to 10 ms. Use constant-rate input for Y4M.
+- Classic AVI accepts I420, YV12, MJPEG or supported AVC for applicable video paths. AVI can extract matching PCM, MP3 or H.264. Video output is silent. AVC stream copy requires no B-frames. Y4M, MOV and MP4 can write AVI.
+- Classic FLV supports H.264 with optional AAC or audio-only paths, including MP3. MP4, MOV, Y4M, AAC, M4A and MP3 can write FLV. Fixed-packet ASF (.wmv, .asf, .wma) can copy supported compressed streams to MKV or extract existing MP3 or PCM tracks. WMV and WMA codecs have no native decoder or encoder here.
+
 ## MPEG transport and program streams
 
 ```sh
@@ -190,11 +231,11 @@ convert.sh archive.vob video.m2v
 
 TS reads 188-byte packets and M2TS reads 192-byte packets. Supply one program with at most one supported video and one supported audio track. Use H.264 with a keyframe first, one timestamped picture per PES, at least two pictures, constant frame rate and optional contiguous AAC-LC for MP4 output. For elementary extraction choose the matching codec. A stream copy checks framing and metadata without fully decoding the bitstream. Other tracks and timestamps are dropped during elementary extraction.
 
-MP4 and MOV to TS copy H.264 or HEVC with optional AAC-LC. Rotated video is refused. Audio-only TS supports AAC-LC, Layer II, AC-3 or E-AC-3. Gapless trim and edit metadata cannot be carried through TS. Plain MPEG program streams (.mpg, .mpeg or .vob) can export a matching MPEG-1 or MPEG-2 video track or Layer II audio. No DVD navigation or decryption. Use inputs and outputs up to 64 MiB.
+MP4 and MOV to TS copy H.264 or HEVC with optional AAC-LC. Rotated video is refused. Audio-only TS supports AAC-LC, Layer II, AC-3 or E-AC-3. Gapless trim and edit metadata cannot be carried through TS. Plain MPEG program streams (.mpg, .mpeg or .vob) can export a matching MPEG-1 or MPEG-2 video track or Layer II audio. For MPG with audio, supply a single-program TS or M2TS with timed MPEG-2 video and MP2 audio. This copies both tracks with their relative timestamps. For a single-track MPG, supply M1V, M2V or MP2, or encode Y4M to MPEG-2. No DVD navigation or decryption. Use inputs and outputs up to 64 MiB.
 
 ## Streaming limits
 
-99 routes accept regular input files up to 2 GiB. The converter holds file metadata, packet indexes and codec state in memory. Keep the input unchanged until the CLI returns success. A large output may exceed the input limit of the reverse route.
+103 routes accept regular input files up to 2 GiB. The converter holds file metadata, packet indexes and codec state in memory. Keep the input unchanged until the CLI returns success. A large output may exceed the input limit of the reverse route.
 
 | Input | Output | Directions |
 |---|---|---:|
@@ -204,10 +245,14 @@ MP4 and MOV to TS copy H.264 or HEVC with optional AAC-LC. Rotated video is refu
 | AAC and M4A | Each other, WAV, AIFF, AU, FLAC or MP3 | 12 |
 | MP4, MOV or MKV | AAC, M4A, WAV, AIFF, AU, FLAC or MP3 | 21 |
 | MOV | MP4 | 1 |
+| MP4 or MKV | MOV | 2 |
+| MP4 or MOV | WebM | 2 |
 | MP4 or MOV | MKV, Y4M or HEVC | 6 |
 | MKV | Y4M, MP4 or HEVC | 3 |
 | Y4M | MKV | 1 |
 | MP4, MOV, MKV or Y4M | PNG, JPEG, WebP, APNG, GIF or ZIP | 24 |
+
+Ogg means Vorbis here. Use .opus for Opus. The .alac extension selects Apple Lossless in an M4A container. Mono and stereo PCM16 and PCM24 are supported. Vorbis encoding is lossy and decoding yields PCM16. M4A with ALAC can also export directly to WAV, AIFF, AU, FLAC, MP3, AAC or Opus. These ALAC and Vorbis paths have 64 MiB limits. The streaming table assumes AAC-LC for M4A.
 
 AAC encoding from PCM uses two passes. AAC decoding and copying read one packet at a time. AAC-LC is limited to 500,000 packets. Decoded PCM is capped at 2 GiB. Indexed MP4 and MOV files require one media data box and a movie metadata box no larger than 64 MiB. H.264 and HEVC remuxing accepts up to a million frames with at most 64 MiB per video packet and 1 MiB per audio packet. It validates the video before writing clusters and cues. Streaming Y4M → MKV encodes one FFV1 frame at a time and patches the segment size at completion.
 
@@ -363,7 +408,7 @@ Use `--sheet N` with CSV, TSV, JSON, JSONL, HTML or a workbook conversion to rea
 
 ## Limits worth checking
 
-- This development build was tested on Apple Silicon and in Linux containers. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB on the 99 streaming routes above, 64 MiB on other audio, video, image, archive and PDF routes, and 8 MiB otherwise. Decoded audio on non-streaming MPEG routes and expanded byte streams are capped at 64 MiB. Peak RAM can exceed these limits.
+- This development build was tested on Apple Silicon and in Linux containers. Use trusted files. There is no sandbox, signature or notarization for public distribution. Maximum input is 2 GiB on the 103 streaming routes above, 64 MiB on other audio, video, image, archive and PDF routes, and 8 MiB otherwise. Decoded audio on non-streaming MPEG routes and expanded byte streams are capped at 64 MiB. Peak RAM can exceed these limits.
 - The CLI creates outputs exclusively with private permissions and refuses final-component input symlinks. Parent directories must already exist. Interruption or disk failure during a write may leave an incomplete new file. Verify contents before deleting any originals.
 - Raster conversion uses 8-bit channels and at most 16,777,216 pixels. Still outputs default to the first frame. Color profiles and metadata are dropped. TIFF and JPEG readers apply image orientation. JPEG is lossy at quality 90. JPEG, PBM, PGM and PPM require opaque input. GIF reduces colors and alpha when needed. PBM thresholds luminance at 128. PGM writes grayscale. Farbfeld expands each channel to 16 bits.
 - PDF extraction is limited to compatible text streams without OCR or complete font mapping. Review the text.
@@ -383,6 +428,6 @@ python3 tests/verify.py
 python3 tests/streaming.py
 ```
 
-The build runs type checking, lint and Blood tests. The independent test harness uses Python 3, the Office libraries in `tests/requirements.txt`, FFmpeg (with libx264, libx265, libvpx, libaom-av1, libvorbis, libopus and libmp3lame), FFprobe and zstd for fixtures and reference decoding. It runs the converter with an empty executable search path, compares actual coverage to the CLI registry and tests installation under a temporary prefix. The separate POSIX streaming suite needs about 3 GiB of temporary storage. It compares a six-minute variable-bitrate MP3 with independent decoding, checks AAC trimming and packet copies, compares large video frames and packet hashes, verifies sample hashes across large conversions and tests cleanup after a write failure. The archive includes the [upstream notices](notices/).
+The build runs type checking, lint and Blood tests. Optional external checks use Pandoc 3 with JSON API 1.23, xlrd, libmobi, heif-convert, odfpy and Poppler when available. The independent test harness uses Python 3, the Office libraries in `tests/requirements.txt`, FFmpeg (with libx264, libx265, libvpx, libaom-av1, libvorbis, libopus and libmp3lame), FFprobe and zstd for fixtures and reference decoding. It runs the converter with an empty executable search path, compares actual coverage to the CLI registry and tests installation under a temporary prefix. The separate POSIX streaming suite needs about 3 GiB of temporary storage. It compares a six-minute variable-bitrate MP3 with independent decoding, checks AAC trimming and packet copies, compares large video frames and packet hashes, verifies sample hashes across large conversions and tests cleanup after a write failure. The archive includes the [upstream notices](notices/).
 
 The project uses the [MIT license](LICENSE). See the [Bloodmpeg source notes](vendor/README.md) for third-party code, version pins and local adaptations.

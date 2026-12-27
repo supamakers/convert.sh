@@ -1,0 +1,87 @@
+namespace convertsh
+
+fn legacy_route(src:str,dst:str) -> bool {
+    if src == "xls" { return has(["csv","tsv","json","jsonl","html","md","ods","xlsx","pdf"],dst) }
+    (src == "doc" || src == "ppt") && has(["txt","md","mobi","xml","odt","docx","rtf","html","epub","fb2","pdf","pptx","odp"],dst)
+}
+
+fn legacy_document(file:std.bytes.Bytes,src:str,dst:str,sheet:u64) -> Vec<u8>
+    fails { xml.Error,zip.Error,csv.Error,std.Malformed,SheetError,SelectionError } {
+    let b = file.view_of()
+    let cf = LegacyFile.open(b)?
+    if src == "xls" {
+        let stream = cf.stream(b,"workbook")?
+        return legacy_xls(stream.view_of(),dst,sheet)?
+    }
+    let d = RichDoc { line:std.bytes.Bytes.new() }
+    if src == "doc" {
+        let word = cf.stream(b,"worddocument")?
+        if word.len() < 426 { fail std.Malformed { at:0 } }
+        let table = cf.stream(b,if word[11]&2 != 0 { "1table" } else { "0table" })?
+        legacy_word(mut d,word.view_of(),table.view_of())?
+    } else {
+        let user = cf.stream(b,"current user")?
+        let slides = cf.stream(b,"powerpoint document")?
+        legacy_ppt(mut d,user.view_of(),slides.view_of())?
+    }
+    d.end()?
+    if d.runs.is_empty() { return [] }
+    finish_rich(d,b,dst)?
+}
+
+// Word 97–2003 (MS-DOC). Follow the CLX piece table in logical order,
+// limiting the copy to ccpText. Do not scan old saves, embedded objects,
+// header/footer, comments, or field instructions for readable bytes.
+fn legacy_word(mut d:RichDoc,w:[u8],table:[u8]) fails { std.Malformed,SheetError } {
+    if old_u16(w,0) != 0xa5ec || old_u16(w,2) < 193 || old_u16(w,10)&0x8100 != 0 ||
+        old_u16(w,32) != 14 || old_u16(w,62) != 22 || old_u16(w,152) < 34 { fail std.Malformed { at:0 } }
+    let chars = old_u32(w,76)
+    let pos = old_u32(w,418)
+    let end = pos+old_u32(w,422)
+    if end > table.len || chars > 8388608 { fail std.Malformed { at:pos } }
+    while pos < end && table[pos] == 1 {
+        if pos+3 > end { fail std.Malformed { at:pos } }
+        pos += 3+old_u16(table,pos+1)
+    }
+    if pos+9 > end || table[pos] != 2 { fail std.Malformed { at:pos } }
+    let size = old_u32(table,pos+1)
+    pos += 5
+    if pos+size != end || size < 4 || (size-4)%12 != 0 || old_u32(table,pos) != 0 { fail std.Malformed { at:pos } }
+    let count = (size-4)/12
+    if count > 250000 || old_u32(table,pos+count*4) < chars { fail std.Malformed { at:pos } }
+    let high = 0u32
+    let fields:Vec<bool> = []
+    let hide = 0u64
+    for i in 0..count {
+        let start = old_u32(table,pos+4*i)
+        let next = old_u32(table,pos+4*i+4)
+        if start >= chars { break }
+        if next < start { fail std.Malformed { at:i } }
+        let code = old_u32(table,pos+4*(count+1)+8*i+2)
+        let packed = code&0x40000000 != 0
+        let offset = if packed { (code&0x3fffffff)/2 } else { code }
+        let n = std.num.min(next,chars)-start
+        if offset < old_u32(w,24) || offset+n*(if packed { 1u64 } else { 2u64 }) > w.len {
+            fail std.Malformed { at:offset }
+        }
+        for j in 0..n {
+            let cp = if packed { rtf_ansi(w[offset+j].to_u32(),false) } else { old_u16(w,offset+j*2).to_u32() }
+            if cp == 19 {
+                if fields.len() >= 128 { fail std.Malformed { at:j } }
+                fields.push(true)
+                hide += 1
+            } else if cp == 20 || cp == 21 {
+                let was = fields.pop() ?? fail std.Malformed { at:j }
+                if was { hide -= 1 }
+                if cp == 20 { fields.push(false) }
+            } else if hide == 0 {
+                if cp == 13 || cp == 12 || cp == 14 { d.end()? }
+                else if cp == 7 || cp == 9 { d.line.push_byte(9) }
+                else if cp == 11 { d.line.push_byte(10) }
+                else if cp == 30 { let _ = d.line.push_scalar(8209) }
+                else if cp >= 32 { old_scalar(mut d.line,mut high,cp)? }
+            }
+        }
+    }
+    if high != 0 || !fields.is_empty() { fail std.Malformed { at:end } }
+}

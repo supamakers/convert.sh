@@ -158,12 +158,13 @@ def mpeg(exercise, convert, ff):
         "two.mp4",
     )
     ff("-i", "signal.wav", "-c:a", "alac", "lossless.m4a")
+    convert("lossless.m4a", "from-lossless.wav")
+    assert ff("-i", "from-lossless.wav", "-f", "s16le", "-") == ff("-i", "signal.wav", "-f", "s16le", "-")
     for ext in ("mp3", "aac", "mp4", "m4a"):
         Path("short." + ext).write_bytes(Path("signal." + ext).read_bytes()[:-17])
     for path in (
         "silent.mp4",
         "two.mp4",
-        "lossless.m4a",
         "short.mp3",
         "short.aac",
         "short.mp4",

@@ -38,7 +38,7 @@ fn Part.read(mut p: Part) -> Option<xml.Token> fails { xml.Error, std.Malformed 
                     if !std.bytes.eq(token.qualified(b), key) { fail std.Malformed { at: token.start } }
                 } else if token.kind is .StartTag || token.kind is .EmptyTag {
                     if p.stack.is_empty() {
-                        if p.started || !token.named(b, p.root) { fail std.Malformed { at: token.start } }
+                        if p.started || (p.root != "" && !token.named(b, p.root)) { fail std.Malformed { at: token.start } }
                         p.started = true
                     }
                     if token.kind is .StartTag {
@@ -228,14 +228,17 @@ fn office_document(data: [u8], src: str, dst: str) -> Vec<u8> fails { zip.Error,
         let slides = members(book,true)?
         for i in 0..slides.len() {
             let p = part(book,slides[i].path,"sld")?
-            if writing {
+            if dst == "slides" {
+                if i > 0 { out.push_byte(12) }
+            } else if writing {
                 if i > 0 { flow_break(mut out,dst) }
                 let n = i+1
                 flow_paragraph(mut out,dst,"Slide $n",1)?
             } else if markdown { out.push_str("## Slide ${i+1}\n\n") } else { out.push_str("Slide ${i+1}\n") }
             count += body_text(mut p,dst,styles,0,0,mut layout,mut out)?
-            if !markdown && !writing { out.push_str("\n") }
+            if !markdown && !writing && dst != "slides" { out.push_str("\n") }
         }
+        if dst == "slides" { out.push_byte(12) }
     } else {
         let p = part(book,"word/document.xml","document")?
         count = body_text(mut p,dst,styles,0,0,mut layout,mut out)?

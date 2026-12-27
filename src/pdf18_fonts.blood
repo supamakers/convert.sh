@@ -1,0 +1,224 @@
+namespace convertsh
+
+// Embed only the extra Greek and Cyrillic glyphs used by this document as
+// Type 3 paths. Each glyph has a standard ToUnicode entry for copy/paste.
+fn pdf_hex(mut out: std.bytes.Bytes,byte: u64) {
+    let digits = "0123456789ABCDEF"
+    out.push_byte(digits.byte(byte/16))
+    out.push_byte(digits.byte(byte%16))
+}
+
+fn PdfWriter.stream(mut doc: PdfWriter,data: [u8]) {
+    doc.object()
+    let length = data.len
+    doc.out.push_str("<< /Length $length >>\nstream\n")
+    doc.out.push_bytes(data)
+    doc.out.push_str("\nendstream\nendobj\n")
+}
+
+fn bitmap_font(mut doc: PdfWriter,codes: Vec<u64>) fails { std.Malformed } {
+    doc.object()
+    let cmap_id = doc.offsets.len()+1
+    let last = codes.len()+32
+    doc.out.push_str("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 600 700] /FontMatrix [0.001 0 0 0.001 0 0] /Resources << >> /ToUnicode $cmap_id 0 R\n")
+    doc.out.push_str("/FirstChar 33 /LastChar $last /Widths [")
+    for _ in codes { doc.out.push_str("600 ") }
+    doc.out.push_str("] /Encoding << /Type /Encoding /Differences [33 ")
+    for i in 0..codes.len() { doc.out.push_str("/g$i ") }
+    doc.out.push_str("] >> /CharProcs << ")
+    for i in 0..codes.len() {
+        let id = cmap_id+i+1
+        doc.out.push_str("/g$i $id 0 R ")
+    }
+    doc.out.push_str(">> >>\nendobj\n")
+    let cmap = std.bytes.Bytes.new()
+    cmap.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /PrintUnicode def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n")
+    let first = 0u64
+    while first < codes.len() {
+        let n = std.num.min(100,codes.len()-first)
+        cmap.push_str("$n beginbfchar\n")
+        for i in first..first+n {
+            cmap.push_byte('<')
+            pdf_hex(mut cmap,i+33)
+            cmap.push_str("> <")
+            pdf_hex(mut cmap,codes[i]/256)
+            pdf_hex(mut cmap,codes[i]%256)
+            cmap.push_str(">\n")
+        }
+        cmap.push_str("endbfchar\n")
+        first += n
+    }
+    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend")
+    doc.stream(cmap.view_of())
+    for cp in codes {
+        let bits = svg_extra_glyph(cp)?
+        let path = std.bytes.Bytes.new()
+        path.push_str("600 0 0 0 600 700 d1\n")
+        for y in 0u64..7 {
+            let row = (bits >> (y*8)) & 31
+            for x in 0u64..5 {
+                if row & (16u64 >> x) == 0 { continue }
+                let left = x*100+50
+                let bottom = y*100
+                path.push_str("$left $bottom 100 100 re\n")
+            }
+        }
+        path.push_str("f")
+        doc.stream(path.view_of())
+    }
+}
+
+struct PrintLayout {
+    pages: Vec<Vec<u8>> = []
+    codes: Vec<u64> = []
+    extra: Map<u64,u64>
+    styled: bool = false
+    bytes: u64 = 0
+}
+
+fn PrintLayout.page(mut layout: PrintLayout,mut content: std.bytes.Bytes) fails { std.Malformed } {
+    layout.bytes += content.len()
+    if layout.pages.len() >= 1024 || layout.bytes > 65000000 { fail std.Malformed { at:0 } }
+    layout.pages.push(std.slice.to_vec(content.view_of()))
+    content.clear()
+}
+
+fn pdf_text_finish(layout: PrintLayout) -> Vec<u8> fails { std.Malformed } {
+    if layout.pages.is_empty() { return [] }
+    let doc = start_pdf(layout.pages.len())
+    doc.out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n")
+    let resources = std.bytes.Bytes.new()
+    resources.push_str("/Font << /F1 3 0 R ")
+    let id = 4 + 2*layout.pages.len()
+    if layout.styled {
+        for index in 2u64..5 {
+            resources.push_str("/F$index $id 0 R ")
+            id += 1
+        }
+    }
+    if !layout.codes.is_empty() { resources.push_str("/F5 $id 0 R ") }
+    resources.push_str(">>")
+    let fonts = resources.to_str()?
+    for page in layout.pages { doc.page(612,792,fonts,page.view_of()) }
+    if layout.styled {
+        for name in ["Bold","Oblique","BoldOblique"] {
+            doc.object()
+            doc.out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /Courier-$name /Encoding /WinAnsiEncoding >>\nendobj\n")
+        }
+    }
+    if !layout.codes.is_empty() { bitmap_font(mut doc,layout.codes)? }
+    doc.finish()
+    doc.out.into_vec()
+}
+
+@derive(Copy)
+struct PrintLetter { cp:u32,style:u8 }
+
+fn pdf_print_line(mut layout: PrintLayout,mut content: std.bytes.Bytes,line: Vec<PrintLetter>,size: u64,y: u64) fails { std.Malformed } {
+    if line.is_empty() { return }
+    content.push_str("BT 48 $y Td ")
+    let current = 0u64
+    for item in line {
+        let cp = item.cp.to_u64()
+        let font = (item.style&3).to_u64()+1
+        let byte = (winansi_code(item.cp) ?? 0).to_u64()
+        if byte == 0 {
+            font = 5
+            if layout.extra.lookup(cp) is .Some(index) { byte = index }
+            else {
+                if layout.codes.len() >= 223 { fail std.Malformed { at:cp } }
+                let _ = svg_extra_glyph(cp)?
+                byte = layout.codes.len()+33
+                layout.extra.insert(cp,byte)
+                layout.codes.push(cp)
+            }
+        }
+        if current != font {
+            if current != 0 { content.push_str("> Tj ") }
+            content.push_str("/F$font $size Tf <")
+            current = font
+        }
+        pdf_hex(mut content,byte)
+    }
+    content.push_str("> Tj ET\n")
+}
+
+fn text_pdf(data: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let pages = paginate(data,84,50)?
+    let layout = PrintLayout { extra:Map.new() }
+    let content = std.bytes.Bytes.new()
+    for page in pages {
+        let y = 740u64
+        for line in page.lines {
+            let letters: Vec<PrintLetter> = []
+            for cp in line.chars() {
+                if cp == 9 {
+                    let count = 4-letters.len()%4
+                    for _ in 0..count { letters.push(PrintLetter { cp:32,style:0 }) }
+                } else { letters.push(PrintLetter { cp,style:0 }) }
+            }
+            pdf_print_line(mut layout,mut content,letters,10,y)?
+            y -= 14
+        }
+        if content.is_empty() { content.push_str("BT ET\n") }
+        layout.page(mut content)?
+    }
+    pdf_text_finish(layout)?
+}
+
+fn rich_line(mut layout: PrintLayout,mut content: std.bytes.Bytes,line: Vec<PrintLetter>,size: u64,mut y: u64) fails { std.Malformed } {
+    if y < 48+size {
+        layout.page(mut content)?
+        y = 750
+    }
+    y -= size
+    pdf_print_line(mut layout,mut content,line,size,y)?
+    y -= 4
+}
+
+fn rich_pdf(d: RichDoc) -> Vec<u8> fails { std.Malformed } {
+    let layout = PrintLayout { extra:Map.new(),styled:true }
+    let content = std.bytes.Bytes.new()
+    let y = 750u64
+    let first = 0u64
+    for para in d.paras {
+        if para.level == 1 && !content.is_empty() {
+            layout.page(mut content)?
+            y = 750
+        }
+        let size = if para.level == 0 { 10u64 } else { 23-std.num.min(6,para.level)*2 }
+        let cols = 840/size
+        let line: Vec<PrintLetter> = []
+        let split = 0u64
+        for i in first..para.end {
+            let style = if para.level > 0 { d.runs[i].style|1 } else { d.runs[i].style }
+            for cp in d.runs[i].text.chars() {
+                if cp == 10 {
+                    rich_line(mut layout,mut content,line,size,mut y)?
+                    line.clear()
+                    split = 0
+                    continue
+                }
+                let count = if cp == 9 { 4-line.len()%4 } else { 1u64 }
+                for _ in 0..count {
+                    if line.len() >= cols {
+                        let end = if split == 0 { line.len() } else { split }
+                        let rest: Vec<PrintLetter> = []
+                        for j in end..line.len() { rest.push(line[j]) }
+                        line.truncate(end)
+                        rich_line(mut layout,mut content,line,size,mut y)?
+                        line = move rest
+                        split = 0
+                    }
+                    line.push(PrintLetter { cp:if cp == 9 { 32u32 } else { cp },style })
+                    if cp == 32 || cp == 9 { split = line.len() }
+                }
+            }
+        }
+        if !line.is_empty() { rich_line(mut layout,mut content,line,size,mut y)? }
+        y -= std.num.min(y,6)
+        first = para.end
+    }
+    if !content.is_empty() { layout.page(mut content)? }
+    pdf_text_finish(layout)?
+}

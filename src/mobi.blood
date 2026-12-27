@@ -1,0 +1,242 @@
+namespace convertsh
+
+/// BOOK/MOBI Palm databases. Read unencrypted raw and PalmDOC records.
+/// KF8 stores markup skeletons and their insertions in the text stream.
+/// Exclude binary resources and subsidiary flows such as CSS.
+/// Format references: https://wiki.mobileread.com/wiki/MOBI and /wiki/PalmDOC
+struct MobiRecords {
+    offsets:Vec<u64>
+    base:u64 = 0
+}
+
+fn MobiRecords.part(m:MobiRecords,b:[u8],index:u64) -> [u8] fails { std.Malformed } {
+    let i = m.base+index
+    if i+1 >= m.offsets.len() { fail std.Malformed { at:i } }
+    b[m.offsets[i]..m.offsets[i+1]]
+}
+
+fn mobi_u32(b:[u8],at:u64) -> u64 { std.bytes.load_u32_be(b,at).to_u64() }
+fn mobi_u16(b:[u8],at:u64) -> u64 { std.bytes.load_u16_be(b,at).to_u64() }
+
+fn mobi_records(b:[u8],azw3:bool) -> MobiRecords fails { std.Malformed } {
+    if b.len < 94 || !std.bytes.eq(b[60..68],"BOOKMOBI") || mobi_u32(b,72) != 0 { fail std.Malformed { at:0 } }
+    let count = mobi_u16(b,76)
+    if count < 2 || count > 32768 || 78+8*count >= b.len { fail std.Malformed { at:76 } }
+    let m = MobiRecords { offsets:[] }
+    let min = 78+8*count
+    for i in 0..count {
+        let p = mobi_u32(b,78+8*i)
+        if p < min || p >= b.len { fail std.Malformed { at:p } }
+        m.offsets.push(p)
+        min = p+1
+    }
+    m.offsets.push(b.len)
+    let header = m.part(b,0)?
+    if header.len < 40 || mobi_u16(header,12) != 0 || !std.bytes.eq(header[16..20],"MOBI") {
+        fail std.Malformed { at:0 }
+    }
+    if azw3 && mobi_u32(header,36) != 8 {
+        // A dual-format PDB separates the legacy and KF8 sets with
+        // a single BOUNDARY record. All KF8 record numbers are relative.
+        for i in 1..count-1 {
+            if std.bytes.eq(m.part(b,i)?,"BOUNDARY") { m.base = i+1; break }
+        }
+    }
+    move m
+}
+
+fn palm_record(b:[u8],flags:u64,packed:bool,mut text:Vec<u8>) fails { std.Malformed } {
+    let end = b.len
+    for i in 1u64..16 {
+        if (flags>>i)&1 == 0 { continue }
+        let size = 0u64
+        let n = 0u64
+        while true {
+            if n >= 4 || n >= end { fail std.Malformed { at:end } }
+            let c = b[end-n-1]
+            size |= (c&127).to_u64() << (7*n)
+            n += 1
+            if c >= 128 { break }
+        }
+        if size < n || size > end { fail std.Malformed { at:end } }
+        end -= size
+    }
+    if flags&1 != 0 {
+        if end == 0 { fail std.Malformed { at:0 } }
+        let overlap = 1+(b[end-1]&3).to_u64()
+        if overlap > end { fail std.Malformed { at:end } }
+        end -= overlap
+    }
+    if end == 0 || end > 16384 { fail std.Malformed { at:end } }
+    if !packed { text.push_bytes(b[0..end]); return }
+    let base = text.len()
+    let i = 0u64
+    while i < end {
+        let c = b[i]
+        i += 1
+        if c == 0 || (c >= 9 && c < 128) { text.push(c) }
+        else if c <= 8 {
+            let n = c.to_u64()
+            if n > end-i { fail std.Malformed { at:i } }
+            text.push_bytes(b[i..i+n])
+            i += n
+        } else if c >= 192 {
+            text.push(32)
+            text.push(c^128)
+        } else {
+            if i == end { fail std.Malformed { at:i } }
+            let pair = (c&63).to_u64()*256+b[i].to_u64()
+            i += 1
+            let distance = pair>>3
+            if distance == 0 || distance > text.len()-base { fail std.Malformed { at:i } }
+            for _ in 0..3+(pair&7) {
+                let v = text[text.len()-distance]
+                text.push(v)
+            }
+        }
+        if text.len()-base > 16384 { fail std.Malformed { at:i } }
+    }
+}
+
+/// Common TAGX layout used by KindleGen and Calibre. Refuse unsupported
+/// descriptors instead of guessing insertion positions and changing text.
+@derive(Copy)
+struct KindleIndex { position:u64, owner:u64, offset:u64, size:u64 }
+
+fn kindle_number(b:[u8],mut at:u64) -> u64 fails { std.Malformed } {
+    let value = 0u64
+    for _ in 0..5 {
+        if at >= b.len { fail std.Malformed { at } }
+        let c = b[at]
+        at += 1
+        value = value*128+(c&127).to_u64()
+        if c >= 128 { return value }
+    }
+    fail std.Malformed { at }
+}
+
+fn kindle_index(m:MobiRecords,b:[u8],record:u64,skel:bool) -> Vec<KindleIndex> fails { std.Malformed } {
+    let meta = m.part(b,record)?
+    if meta.len < 32 || !std.bytes.eq(meta[0..4],"INDX") { fail std.Malformed { at:record } }
+    let tag = mobi_u32(meta,4)
+    let count = mobi_u32(meta,24)
+    if count == 0 || count > 1024 || tag+12 > meta.len || !std.bytes.eq(meta[tag..tag+4],"TAGX") ||
+        mobi_u32(meta,tag+8) != 1 { fail std.Malformed { at:record } }
+    if skel {
+        if tag+24 > meta.len || !std.bytes.eq(meta[tag+12..tag+24],b"\x01\x01\x03\x00\x06\x02\x0c\x00\x00\x00\x00\x01") {
+            fail std.Malformed { at:record }
+        }
+    } else if tag+32 > meta.len || !std.bytes.eq(meta[tag+12..tag+32],
+        b"\x02\x01\x01\x00\x03\x01\x02\x00\x04\x01\x04\x00\x06\x02\x08\x00\x00\x00\x00\x01") {
+        fail std.Malformed { at:record }
+    }
+    let result:Vec<KindleIndex> = []
+    for k in 1..=count {
+        let data = m.part(b,record+k)?
+        if data.len < 28 || !std.bytes.eq(data[0..4],"INDX") { fail std.Malformed { at:k } }
+        let table = mobi_u32(data,20)
+        let n = mobi_u32(data,24)
+        if n > 65535 || table+4+n*2 > data.len || !std.bytes.eq(data[table..table+4],"IDXT") ||
+            result.len()+n > 100000 { fail std.Malformed { at:k } }
+        for i in 0..n {
+            let pos = table+4+2*i
+            let left = mobi_u16(data,pos)
+            let right = if i+1 == n { table } else { mobi_u16(data,pos+2) }
+            if left+2 > right || right > table { fail std.Malformed { at:left } }
+            let entry = data[left..right]
+            let head = entry[0].to_u64()+1
+            if head >= entry.len { fail std.Malformed { at:left } }
+            let at = head+1
+            let position = 0u64
+            let owner = 0u64
+            if skel {
+                if entry[head] != 10 && entry[head] != 5 { fail std.Malformed { at:left } }
+                owner = kindle_number(entry,mut at)?
+                if entry[head] == 10 && kindle_number(entry,mut at)? != owner { fail std.Malformed { at:left } }
+            } else {
+                if entry[head] != 15 || head > 13 { fail std.Malformed { at:left } }
+                for j in 1..head {
+                    if entry[j] < 48 || entry[j] > 57 { fail std.Malformed { at:left } }
+                    position = position*10+(entry[j]-48).to_u64()
+                }
+                let _ = kindle_number(entry,mut at)?
+                owner = kindle_number(entry,mut at)?
+                let _ = kindle_number(entry,mut at)?
+            }
+            let offset = kindle_number(entry,mut at)?
+            let size = kindle_number(entry,mut at)?
+            result.push(KindleIndex { position,owner,offset,size })
+        }
+    }
+    move result
+}
+
+fn kindle_markup(m:MobiRecords,b:[u8],head:[u8],text:[u8]) -> Vec<u8> fails { std.Malformed } {
+    if head.len < 256 { fail std.Malformed { at:0 } }
+    let end = text.len
+    if mobi_u32(head,196) > 1 {
+        let flow = m.part(b,mobi_u32(head,192))?
+        if flow.len < 20 || !std.bytes.eq(flow[0..4],"FDST") || mobi_u32(flow,12) != 0 ||
+            mobi_u32(flow,16) > end { fail std.Malformed { at:0 } }
+        end = mobi_u32(flow,16)
+    }
+    let frag = mobi_u32(head,248)
+    let skel = mobi_u32(head,252)
+    if frag == 4294967295 && skel == 4294967295 { return std.slice.to_vec(text[0..end]) }
+    let insertions = kindle_index(m,b,frag,false)?
+    let frames = kindle_index(m,b,skel,true)?
+    let index = 0u64
+    let out:Vec<u8> = []
+    for k in 0..frames.len() {
+        let f = frames[k]
+        let limit = f.offset+f.size
+        if f.offset != out.len() || limit > end || f.owner > insertions.len()-index { fail std.Malformed { at:k } }
+        let start = f.offset
+        let used = 0u64
+        for _ in 0..f.owner {
+            let part = insertions[index]
+            index += 1
+            if part.owner != k || part.position < used+start || part.position > limit+used ||
+                part.offset != used || limit+used+part.size > end { fail std.Malformed { at:k } }
+            out.push_bytes(text[start..part.position-used])
+            start = part.position-used
+            out.push_bytes(text[limit+used..limit+used+part.size])
+            used += part.size
+        }
+        out.push_bytes(text[start..limit])
+    }
+    if index != insertions.len() || out.len() != end { fail std.Malformed { at:index } }
+    move out
+}
+
+fn read_mobi(mut d:RichDoc,b:[u8],azw3:bool) fails { std.Malformed,SheetError } {
+    let m = mobi_records(b,azw3)?
+    let h = m.part(b,0)?
+    if h.len < 40 || mobi_u16(h,12) != 0 || !std.bytes.eq(h[16..20],"MOBI") { fail std.Malformed { at:0 } }
+    let size = mobi_u32(h,20)
+    let version = mobi_u32(h,36)
+    let encoding = mobi_u32(h,28)
+    let length = mobi_u32(h,4)
+    let count = mobi_u16(h,8)
+    let compression = mobi_u16(h,0)
+    if size < 24 || size+16 > h.len || version < 4 || version > 8 || (azw3 && version != 8) ||
+        (encoding != 65001 && encoding != 1252) || length == 0 || length > 16777216 ||
+        count == 0 || (compression != 1 && compression != 2) { fail std.Malformed { at:0 } }
+    let flags = if version >= 5 && size >= 228 { mobi_u16(h,242) } else { 0u64 }
+    let raw:Vec<u8> = []
+    for i in 1..=count {
+        palm_record(m.part(b,i)?,flags,compression == 2,mut raw)?
+        if raw.len() > length { fail std.Malformed { at:i } }
+    }
+    if raw.len() != length { fail std.Malformed { at:length } }
+    let text = if version == 8 { kindle_markup(m,b,h,raw.view_of())? } else { move raw }
+    if encoding == 65001 { read_rich_html(mut d,text.view_of())? }
+    else {
+        let utf8 = std.bytes.Bytes.new()
+        for c in text {
+            let _ = utf8.push_scalar(rtf_ansi(c.to_u32(),false))
+            if utf8.len() > 16777216 { fail SheetError.Limit }
+        }
+        read_rich_html(mut d,utf8.view_of())?
+    }
+}

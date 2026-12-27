@@ -1,0 +1,196 @@
+namespace convertsh
+
+/// 33-bit, 90 kHz timestamps. Pack time precedes release from the decoder
+/// buffer by half a second. A video decode slot allows one reference
+/// picture in flight while earlier B pictures arrive.
+fn ps_stamp(mut out:std.bytes.Bytes,t:u64,prefix:u8) {
+    out.push_byte(prefix | (((t>>30)&7).to_u8()<<1) | 1)
+    out.push_u16_be((((t>>15)&32767)*2+1).to_u16())
+    out.push_u16_be(((t&32767)*2+1).to_u16())
+}
+
+struct PsWriter {
+    out:std.bytes.Bytes
+    both:bool = false
+    next_scr:u64 = 0
+}
+
+fn PsWriter.emit(mut w:PsWriter,data:[u8],audio:bool,time:u64,show:u64) fails { std.Malformed } {
+    if time > show || show > 8589800000 { fail std.Malformed { at:time } }
+    let offset = 0u64
+    let id = if audio { 0xc0u8 } else { 0xe0u8 }
+    while offset < data.len {
+        let n = std.num.min(data.len-offset,65000)
+        if w.out.len()+n+96 > 67108864 { fail std.Malformed { at:offset } }
+        let initial = w.out.len() == 0
+        w.out.push_u32_be(0x000001ba)
+        // One shared 90 kHz system clock, including split PES packets and
+        // audio/video scheduled at the same decode time. At 10 MB/s allow
+        // nine ticks per 1000 bytes, including pack and PES headers.
+        let scr = std.num.max(time,w.next_scr)
+        w.next_scr = scr+((n+96)*9+999)/1000
+        if w.next_scr > time+45000 { fail std.Malformed { at:time } }
+        w.out.push_byte((0x44 | (((scr>>30)&7)<<3) | ((scr>>28)&3)).to_u8())
+        w.out.push_u16_be(((((scr>>15)&8191)<<3) | 4 | ((scr>>13)&3)).to_u16())
+        w.out.push_u16_be((((scr&8191)<<3) | 4).to_u16())
+        w.out.push_byte(1)
+        // 200000 units of 50 bytes per second. No stuffing.
+        w.out.push_u32_be(0x0c3503f8)
+        if initial {
+            w.out.push_u32_be(0x000001bb)
+            w.out.push_u16_be(if w.both { 12 } else { 9 })
+            w.out.push_u32_be(if audio || w.both { 0x861a0104 } else { 0x861a0100 })
+            w.out.push_u16_be(if !audio || w.both { 0x217f } else { 0x207f })
+            if !audio || w.both {
+                w.out.push_byte(0xe0)
+                w.out.push_u16_be(0xe200)
+            }
+            if audio || w.both {
+                w.out.push_byte(0xc0)
+                w.out.push_u16_be(0xc020)
+            }
+        }
+        let header = if offset != 0 { 0u64 } else if show == time { 5u64 } else { 10u64 }
+        w.out.push_u32_be(0x100+id.to_u32())
+        w.out.push_u16_be((n+header+3).to_u16())
+        w.out.push_byte(0x80)
+        w.out.push_byte(if header == 0 { 0 } else if header == 5 { 128 } else { 192 })
+        w.out.push_byte(header.to_u8())
+        if header == 5 { ps_stamp(mut w.out,show+45000,0x20) }
+        if header == 10 {
+            ps_stamp(mut w.out,show+45000,0x30)
+            ps_stamp(mut w.out,time+45000,0x10)
+        }
+        w.out.push_bytes(data[offset..offset+n])
+        offset += n
+    }
+}
+
+fn ps_mux_video(data:[u8],two:bool) -> Vec<u8> fails { std.Malformed,mpeg2.Error } {
+    ps_video(data,two)?
+    let units = mpeg2.units(data)?
+    if units.is_empty() || units.len() > 100000 || data[3] != 0xb3 { fail std.Malformed { at:0 } }
+    let codes = [0u64,24000,24,25,30000,30,50,60000,60]
+    let code = (data[7]&15).to_u64()
+    let rate = Rate { num:codes[code],den:if codes[code] > 120 { 1001 } else { 1 } }
+    let writer = PsWriter { out:std.bytes.Bytes.new() }
+    let seen = Vec.filled<bool>(units.len(),false)
+    let base = 0u64
+    for i in 0..units.len() {
+        let u = units[i]
+        let at = u.start
+        while at < u.picture {
+            if data[at+3] == 0xb8 { base = i }
+            if data[at+3] == 0xb3 && (data[at+7]&15).to_u64() != code { fail std.Malformed { at } }
+            if data[at+3] == 0xb5 && data[at+4]>>4 == 1 && (data[at+9]&31) != 0 { fail std.Malformed { at } }
+            at = std.bytes.find(data,at+4,u.picture,b"\x00\x00\x01")
+        }
+        let slot = base+(std.bytes.load_u16_be(data,u.picture+4)>>6).to_u64()
+        if slot >= units.len() || seen[slot] { fail std.Malformed { at:u.picture } }
+        seen[slot] = true
+        writer.emit(data[u.start..u.end],false,rate.time(i,90000),rate.time(slot+1,90000))?
+    }
+    writer.out.push_u32_be(0x000001b9)
+    writer.out.into_vec()
+}
+
+fn program_write(b:[u8],src:str) -> Vec<u8> needs { std.tasks.Tasks }
+    fails { std.Malformed,mpeg2.Error,mpeg2enc.Error,ffv1.Error,TransportError } {
+    if src == "ts" { return ps_from_transport(b)? }
+    if src == "y4m" { return ps_mux_video(mpeg_encode(b,false)?.view_of(),true)? }
+    if src != "mp2" { return ps_mux_video(b,src == "m2v")? }
+    ps_layer_two(b)?
+    let writer = PsWriter { out:std.bytes.Bytes.new() }
+    let pos = 0u64
+    let rate = 0u64
+    let samples = 0u64
+    while pos < b.len {
+        let .Some(h) = mp2dec.read_head(b,pos) else { fail std.Malformed { at:pos } }
+        if pos == 0 { rate = h.rate }
+        if rate == 0 || h.rate != rate { fail std.Malformed { at:pos } }
+        let t = (samples*90000+rate/2)/rate
+        writer.emit(b[pos..pos+h.size],true,t,t)?
+        samples += h.samples()
+        pos += h.size
+    }
+    if pos == 0 { fail std.Malformed { at:0 } }
+    writer.out.push_u32_be(0x000001b9)
+    writer.out.into_vec()
+}
+
+/// Keep the original timestamps in 90 kHz ticks. Decode timestamps must
+/// advance within a track, but presentation timestamps may go backwards
+/// for reordered pictures. Anchor both tracks in the same clock epoch.
+@derive(Copy)
+struct PsTime { decode:u64,show:u64 }
+
+fn ps_times(track:TransportTrack,anchor:Option<u64>,audio:bool) -> Vec<PsTime>
+    fails { TransportError } {
+    let result:Vec<PsTime> = []
+    let previous = anchor
+    for u in track.units {
+        let .Some(pts) = u.pts else { fail TransportError { message:"Missing PES presentation timestamp." } }
+        let decode = ts_in_unwrap(previous,u.dts ?? pts)
+        let show = ts_in_unwrap(.Some(decode),pts)
+        if !result.is_empty() {
+            ts_in_need(decode > result[result.len()-1].decode,"Non-increasing PES decode time.")?
+        }
+        ts_in_need(show >= decode && show-decode <= 900000 && (!audio || show == decode),
+            "Unsupported PES presentation delay.")?
+        result.push(PsTime { decode,show })
+        previous = .Some(decode)
+    }
+    move result
+}
+
+/// One timed video picture per PES and whole Layer II frames per audio
+/// PES. Retain packet payloads without decoding or rounding frame rates.
+fn ps_from_transport(b:[u8]) -> Vec<u8> fails { TransportError,std.Malformed,mpeg2.Error } {
+    let (v,a) = transport_tracks(b)?
+    ts_in_need(v.kind == 2 && (a.kind == 0 || a.kind == 3 || a.kind == 4),
+        "Expected MPEG-2 video and optional MPEG Layer II sound.")?
+    ts_in_need(v.units.len() <= 100000 && a.units.len() <= 250000,"Excessive PES packet count.")?
+    let video = v.join()?
+    ps_video(video.view_of(),true)?
+    let pictures = mpeg2.units(video.view_of())?
+    ts_in_need(pictures.len() == v.units.len(),"Expected one timed picture per video PES.")?
+    let at = 0u64
+    for i in 0..pictures.len() {
+        at += v.units[i].data.len()
+        ts_in_need(pictures[i].end == at,"Video picture crosses a PES boundary.")?
+    }
+    let rate = 0u64
+    let channels = 0u64
+    for u in a.units {
+        let data = u.data.view_of()
+        let pos = 0u64
+        while pos < data.len {
+            let .Some(h) = mp2dec.read_head(data,pos) else { fail std.Malformed { at:pos } }
+            if rate == 0 { rate = h.rate; channels = h.channels }
+            ts_in_need(h.layer == 2 && h.rate == rate && h.channels == channels &&
+                h.size > 0 && h.size >= h.body && h.size <= data.len-pos,
+                "Expected complete MP2 frames of one rate and channel count.")?
+            pos += h.size
+        }
+    }
+    let video_times = ps_times(v,.None,false)?
+    let audio_times = ps_times(a,.Some(video_times[0].decode),true)?
+    let base = video_times[0].decode
+    if !audio_times.is_empty() { base = std.num.min(base,audio_times[0].decode) }
+    let writer = PsWriter { out:std.bytes.Bytes.new(),both:!audio_times.is_empty() }
+    let i = 0u64
+    let j = 0u64
+    while i < video_times.len() || j < audio_times.len() {
+        if j < audio_times.len() && (i == video_times.len() || audio_times[j].decode < video_times[i].decode) {
+            let t = audio_times[j]
+            writer.emit(a.units[j].data.view_of(),true,t.decode-base,t.show-base)?
+            j += 1
+        } else {
+            let t = video_times[i]
+            writer.emit(v.units[i].data.view_of(),false,t.decode-base,t.show-base)?
+            i += 1
+        }
+    }
+    writer.out.push_u32_be(0x000001b9)
+    writer.out.into_vec()
+}

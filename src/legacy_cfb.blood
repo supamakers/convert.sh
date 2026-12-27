@@ -1,0 +1,133 @@
+namespace convertsh
+
+// Compound Binary File (MS-CFB) version 3/4, including chained DIFAT and
+// mini-stream storage. Restrict lookups to the root's actual children.
+// Embedded objects and orphaned/deleted directory entries are never read.
+const CFB_END:u64 = 4294967294
+const CFB_EMPTY:u64 = 4294967295
+struct LegacyFile {
+    sector:u64
+    fat:Vec<u64> = []
+    mini_fat:Vec<u64> = []
+    mini:Vec<u8> = []
+    directory:Vec<u8> = []
+    entries:Map<str,u64>
+    used:Set<u64>
+    small:Set<u64>
+}
+
+fn old_u16(b:[u8],i:u64) -> u64 { std.bytes.load_u16_le(b,i).to_u64() }
+fn old_u32(b:[u8],i:u64) -> u64 { std.bytes.load_u32_le(b,i).to_u64() }
+
+fn old_scalar(mut out:std.bytes.Bytes,mut high:u32,c:u32) fails { std.Malformed } {
+    if high != 0 {
+        if c < 0xdc00 || c > 0xdfff { fail std.Malformed { at:out.len() } }
+        let _ = out.push_scalar(65536+(high-0xd800)*1024+(c-0xdc00))
+        high = 0
+    } else if c >= 0xd800 && c <= 0xdbff { high = c }
+    else if (c >= 0xdc00 && c <= 0xdfff) || c == 65534 || c == 65535 { fail std.Malformed { at:out.len() } }
+    else { let _ = out.push_scalar(c) }
+}
+
+fn old_string(b:[u8],wide:bool) -> str fails { std.Malformed } {
+    if wide && b.len%2 != 0 { fail std.Malformed { at:b.len } }
+    let out = std.bytes.Bytes.new()
+    let high = 0u32
+    let at = 0u64
+    while at < b.len {
+        let cp = if wide { old_u16(b,at).to_u32() } else { b[at].to_u32() }
+        old_scalar(mut out,mut high,cp)?
+        at += if wide { 2u64 } else { 1u64 }
+    }
+    if high != 0 { fail std.Malformed { at:at } }
+    out.to_str()?
+}
+
+fn legacy_chain(b:[u8],fat:[u64],sector:u64,header:u64,first:u64,length:u64,mut used:Set<u64>)
+    -> Vec<u8> fails { std.Malformed } {
+    if length > b.len { fail std.Malformed { at:length } }
+    let current = first
+    let out:Vec<u8> = []
+    while current != CFB_END {
+        let at = header+current*sector
+        if at+sector > b.len || current >= fat.len || !used.insert(current) ||
+            (length != 0 && out.len() >= length) { fail std.Malformed { at } }
+        let n = if length == 0 { sector } else { std.num.min(sector,length-out.len()) }
+        out.push_bytes(b[at..at+n])
+        current = fat[current]
+    }
+    if length != 0 && out.len() != length { fail std.Malformed { at:first } }
+    move out
+}
+
+fn LegacyFile.open(b:[u8]) -> LegacyFile fails { std.Malformed } {
+    if b.len < 512 || !std.bytes.eq(b[0..8],b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") ||
+        old_u16(b,28) != 65534 || old_u16(b,32) != 6 || old_u32(b,56) != 4096 { fail std.Malformed { at:0 } }
+    let v = old_u16(b,26)
+    let shift = old_u16(b,30)
+    if !((v == 3 && shift == 9) || (v == 4 && shift == 12)) { fail std.Malformed { at:26 } }
+    let sector = 1u64<<shift
+    if b.len%sector != 0 { fail std.Malformed { at:b.len } }
+    let sectors = b.len/sector-1
+    let count = old_u32(b,44)
+    let extra = old_u32(b,72)
+    let mini_count = old_u32(b,64)
+    if count == 0 || count > sectors || extra > sectors || mini_count > sectors ||
+        count*sector > 1048576 { fail std.Malformed { at:44 } }
+    let doc = LegacyFile { sector,entries:Map.new(),used:Set.new(),small:Set.new() }
+    let difat = old_u32(b,68)
+    let found = 0u64
+    for i in 0..=extra {
+        let from = if i == 0 { 76u64 } else { (difat+1)*sector }
+        let slots = if i == 0 { 109u64 } else { sector/4-1 }
+        if i > 0 && (difat >= sectors || !doc.used.insert(difat)) { fail std.Malformed { at:from } }
+        for j in 0..slots {
+            if found == count { break }
+            let k = old_u32(b,from+4*j)
+            if k >= sectors || !doc.used.insert(k) { fail std.Malformed { at:k } }
+            for t in 0..sector/4 { doc.fat.push(old_u32(b,(k+1)*sector+4*t)) }
+            found += 1
+        }
+        if i > 0 { difat = old_u32(b,from+slots*4) }
+    }
+    if found != count || doc.fat.len() < sectors { fail std.Malformed { at:count } }
+    doc.directory = legacy_chain(b,doc.fat.view_of(),sector,sector,old_u32(b,48),0,mut doc.used)?
+    if doc.directory.len() < 128 || doc.directory[66] != 5 { fail std.Malformed { at:48 } }
+    let dir = doc.directory.view_of()
+    let pending:Vec<u64> = [old_u32(dir,76)]
+    let seen:Set<u64> = Set.new()
+    while !pending.is_empty() {
+        let k = pending.pop() ?? fail std.Malformed { at:48 }
+        if k == CFB_EMPTY { continue }
+        let off = k*128
+        if k == 0 || off+128 > dir.len || !seen.insert(k) { fail std.Malformed { at:off } }
+        pending.push(old_u32(dir,off+68))
+        pending.push(old_u32(dir,off+72))
+        if dir[off+66] != 2 { continue }
+        let n = old_u16(dir,off+64)
+        if n < 4 || n > 64 || n%2 != 0 || old_u16(dir,off+n-2) != 0 { fail std.Malformed { at:off } }
+        let name = std.text.ascii_lower_str(old_string(dir[off..off+n-2],true)?)
+        if doc.entries.lookup(name).is_some() { fail std.Malformed { at:off } }
+        doc.entries.insert(name,off)
+    }
+    if mini_count > 0 {
+        let raw = legacy_chain(b,doc.fat.view_of(),sector,sector,old_u32(b,60),mini_count*sector,mut doc.used)?
+        for i in 0..raw.len()/4 { doc.mini_fat.push(old_u32(raw.view_of(),i*4)) }
+        let length = std.bytes.load_u64_le(dir,120)
+        if length > 0 {
+            doc.mini = legacy_chain(b,doc.fat.view_of(),sector,sector,old_u32(dir,116),length,mut doc.used)?
+        }
+    }
+    move doc
+}
+
+fn LegacyFile.stream(mut doc:LegacyFile,b:[u8],key:str) -> Vec<u8> fails { std.Malformed } {
+    let .Some(off) = doc.entries.lookup(key) else { fail std.Malformed { at:0 } }
+    let first = old_u32(doc.directory.view_of(),off+116)
+    let length = std.bytes.load_u64_le(doc.directory.view_of(),off+120)
+    if length == 0 { fail std.Malformed { at:off } }
+    if length < 4096 {
+        return legacy_chain(doc.mini.view_of(),doc.mini_fat.view_of(),64,0,first,length,mut doc.small)?
+    }
+    legacy_chain(b,doc.fat.view_of(),doc.sector,doc.sector,first,length,mut doc.used)?
+}

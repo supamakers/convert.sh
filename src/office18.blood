@@ -1,0 +1,114 @@
+namespace convertsh
+
+// Logical pages are shared by the PDF and presentation writers. Split only at
+// Unicode boundaries and prefer spaces for wrapping. Never truncate long input.
+struct PrintPage { lines: Vec<str> }
+
+fn print_line(mut pages: Vec<PrintPage>,line: str,rows: u64) fails { std.Malformed } {
+    if pages[pages.len()-1].lines.len() >= rows {
+        if pages.len() >= 1024 { fail std.Malformed { at:1024 } }
+        pages.push(PrintPage { lines:[] })
+    }
+    let index = pages.len()-1
+    pages[index].lines.push(line.clone())
+}
+
+fn paginate(data: [u8],cols: u64,rows: u64) -> Vec<PrintPage> fails { std.Malformed } {
+    let value = std.text.from_utf8_slice(data)?.replace("\r\n","\n").replace("\r","\n")
+    if value.trim().is_empty() { return [] }
+    let pages: Vec<PrintPage> = [PrintPage { lines:[] }]
+    let start = 0u64
+    let width = 0u64
+    let space = 0u64
+    let i = 0u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == 12 || c == '\n' {
+            if i > start || c == '\n' { print_line(mut pages,value[start..i].clone(),rows)? }
+            if c == 12 && i+1 < value.len() {
+                if pages.len() >= 1024 { fail std.Malformed { at:i } }
+                pages.push(PrintPage { lines:[] })
+            }
+            i += 1
+            start = i
+            width = 0
+            continue
+        }
+        if c >= 128 && c < 192 { i += 1; continue }
+        let advance = if c == '\t' { 4-width%4 } else if c >= 224 { 2u64 } else { 1u64 }
+        if width+advance > cols {
+            if space > start { i = space }
+            print_line(mut pages,value[start..i].clone(),rows)?
+            start = i
+            width = 0
+            continue
+        }
+        width += advance
+        i += 1
+        if c == ' ' || c == '\t' { space = i }
+    }
+    if start < i { print_line(mut pages,value[start..i].clone(),rows)? }
+    move pages
+}
+
+// ATX level-one headings start a new section outside fenced code blocks.
+fn print_markdown(file: std.bytes.Bytes) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let text = file.to_str()?.replace("\r\n","\n").replace("\r","\n")
+    let fence = 0u8
+    for line in text.split("\n") {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            if fence == 0 { fence = line.byte(0); continue }
+            if fence == line.byte(0) { fence = 0; continue }
+        }
+        let heading = if fence == 0 { book_heading(line) } else { 0u64 }
+        if heading == 1 && out.len() > 0 { out.push_byte(12) }
+        out.push_str(if heading > 0 { line[heading..].trim() } else { line })
+        out.push_byte('\n')
+    }
+    out.into_vec()
+}
+
+// extract_pdf terminates every page, including empty pages, with a form feed.
+fn pdf_to_flow(data: [u8],dst: str) -> Vec<u8> fails { std.Malformed,SheetError,zip.Error } {
+    if data.len == 0 { return [] }
+    let out = std.bytes.Bytes.new()
+    start_flow(mut out,dst)
+    let first = 0u64
+    for i in 0..data.len {
+        if data[i] != 12 && data[i] != '\n' { continue }
+        if i > first || data[i] == '\n' {
+            flow_paragraph(mut out,dst,std.text.from_utf8_slice(data[first..i])?,0)?
+        }
+        if data[i] == 12 && i+1 < data.len { flow_break(mut out,dst) }
+        first = i+1
+        if out.len() > DOC_BODY_LIMIT { fail SheetError.Limit }
+    }
+    finish_flow(mut out,dst)?
+}
+
+fn publish_document(file: std.bytes.Bytes,src: str,dst: str,sheet: u64) -> Vec<u8>
+    fails { std.Malformed,SheetError,SelectionError,zip.Error,xml.Error,csv.Error,pdf.Error } {
+    let data = file.view_of()
+    let text = match src {
+        "docx" | "pptx" => office_document(data,src,"slides")?,
+        "odt" | "odp" => read_odf(data,src,"slides")?,
+        "pdf" => extract_pdf(data,"txt")?,
+        "xlsx" => read_xlsx(data,"pdf",sheet)?,
+        "ods" => read_ods(data,"pdf",sheet)?,
+        "csv" | "tsv" => table(data,src,"tsv")?,
+        "md" => print_markdown(file)?,
+        _ => std.slice.to_vec(data),
+    }
+    if src == "pdf" && has(["epub","fb2","rtf","xml","mobi"],dst) {
+        let plain = std.bytes.Bytes.new()
+        for c in text { plain.push_byte(if c == 12 { 10 } else { c }) }
+        return rich_document(plain,"txt",dst)?
+    }
+    if dst == "pdf" { return text_pdf(text.view_of())? }
+    if dst == "docx" || dst == "odt" { return pdf_to_flow(text.view_of(),dst)? }
+    let pages = paginate(text.view_of(),68,15)?
+    if pages.len() == 0 { return [] }
+    if dst == "odp" { return odp_deck(pages)? }
+    pptx_deck(pages)?
+}

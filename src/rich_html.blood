@@ -1,0 +1,215 @@
+namespace convertsh
+
+/// A tolerant, non-fetching reader for UTF-8 HTML documents and fragments.
+/// Quoted attributes, raw text elements and optional paragraph/list closers
+/// are handled here. No script execution, CSS cascade or DOM construction.
+struct RichTag {
+    name:str, style:u8, silent:bool, pre:bool, number:u64 = 0
+}
+struct RichAttrs { hidden:bool = false, alt:str = "", number:u64 = 1 }
+
+fn rich_space(c:u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+fn rich_alpha(c:u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+fn rich_attrs(data:[u8]) -> RichAttrs fails { std.Malformed } {
+    let a = RichAttrs {}
+    let i = 0u64
+    while i < data.len {
+        if rich_space(data[i]) || data[i] == '/' || data[i] == '=' { i += 1; continue }
+        let key = i
+        while i < data.len && !rich_space(data[i]) && data[i] != '/' && data[i] != '=' { i += 1 }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_slice(data[key..i])?)
+        while i < data.len && rich_space(data[i]) { i += 1 }
+        if name == "hidden" { a.hidden = true }
+        if i == data.len || data[i] != '=' { continue }
+        i += 1
+        while i < data.len && rich_space(data[i]) { i += 1 }
+        if i == data.len { break }
+        let quote = if data[i] == '"' || data[i] == '\'' { data[i] } else { 0u8 }
+        if quote != 0 { i += 1 }
+        let start = i
+        while i < data.len && (if quote != 0 { data[i] != quote } else { !rich_space(data[i]) }) { i += 1 }
+        if name == "aria-hidden" || name == "alt" || name == "style" || name == "start" {
+            let value = html.decode_entities_in(std.text.from_utf8_slice(data[start..i])?,.Attribute)
+            if name == "alt" { a.alt = value.clone() }
+            if name == "aria-hidden" && std.text.ascii_lower_str(value) == "true" { a.hidden = true }
+            if name == "style" {
+                let css = std.text.ascii_lower_str(value).replace(" ","").replace("\t","")
+                for prop in css.split(";") {
+                    if prop == "display:none" || prop == "visibility:hidden" || prop == "display:none!important" { a.hidden = true }
+                }
+            }
+            if name == "start" && value.len() <= 6 {
+                let n = decimal(value) ?? 1u64
+                if n > 0 { a.number = n }
+            }
+        }
+        if quote != 0 && i < data.len { i += 1 }
+    }
+    move a
+}
+
+priv fn rich_html_text(mut d:RichDoc,s:str,pre:bool,mut space:bool) {
+    if pre { d.line.push_str(s); return }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if rich_space(c) {
+            if d.line.len() > 0 || d.first < d.runs.len() { space = true }
+        } else {
+            if space { d.line.push_byte(' '); space = false }
+            d.line.push_byte(c)
+        }
+    }
+}
+
+fn rich_block(tag:str) -> bool {
+    match tag {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div" | "section" | "article" | "address" |
+        "aside" | "header" | "footer" | "main" | "hr" | "ul" | "ol" | "li" | "dl" | "dt" | "dd" |
+        "pre" | "blockquote" | "table" | "tr" | "caption" | "figure" | "figcaption" | "body" |
+        "nav" | "details" | "summary" | "mbp:pagebreak" => true,
+        _ => false,
+    }
+}
+fn rich_void(tag:str) -> bool {
+    match tag {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" |
+        "param" | "source" | "track" | "wbr" | "mbp:pagebreak" => true,
+        _ => false,
+    }
+}
+
+fn rich_close(mut stack:Vec<RichTag>,name:str,optional:bool) {
+    let depth = stack.len()
+    while depth > 0 {
+        depth -= 1
+        if stack[depth].name == name || (optional && (name == "td" || name == "th") &&
+            (stack[depth].name == "td" || stack[depth].name == "th")) {
+            while stack.len() > depth { let _ = stack.pop() ?? break }
+            break
+        }
+        if optional && rich_block(stack[depth].name) && !(name == "li" && stack[depth].name == "p") { break }
+    }
+}
+
+fn read_rich_html(mut d:RichDoc,b:[u8]) fails { std.Malformed,SheetError } {
+    if b.len > 16777216 { fail SheetError.Limit }
+    if !std.bytes.is_valid_utf8(b) { fail std.Malformed { at:0 } }
+    let stack:Vec<RichTag> = []
+    let space = false
+    let at = if b.len >= 3 && std.bytes.eq(b[0..3],b"\xef\xbb\xbf") { 3u64 } else { 0u64 }
+    let tags = 0u64
+    while at < b.len {
+        let n = stack.len()
+        let silent = n > 0 && stack[n-1].silent
+        if b[at] != '<' || at+1 == b.len ||
+            !(rich_alpha(b[at+1]) || b[at+1] == '/' || b[at+1] == '!' || b[at+1] == '?') {
+            let start = at
+            at += 1
+            while at < b.len && b[at] != '<' { at += 1 }
+            if !silent {
+                let value = html.decode_entities(std.text.from_utf8_slice(b[start..at])?)
+                rich_html_text(mut d,value,n > 0 && stack[n-1].pre,mut space)
+            }
+            continue
+        }
+        tags += 1
+        if tags > 500000 { fail SheetError.Limit }
+        if at+4 <= b.len && std.bytes.eq(b[at..at+4],"<!--") {
+            at += 4
+            while at+3 <= b.len && !std.bytes.eq(b[at..at+3],"-->") { at += 1 }
+            if at+3 > b.len { fail std.Malformed { at } }
+            at += 3
+            continue
+        }
+        let end = at+1
+        let quote = 0u8
+        while end < b.len {
+            let c = b[end]
+            if quote != 0 { if c == quote { quote = 0 } }
+            else if c == '"' || c == '\'' { quote = c }
+            else if c == '>' { break }
+            end += 1
+        }
+        if end >= b.len { fail std.Malformed { at } }
+        let close = b[at+1] == '/'
+        let start = at+(if close { 2u64 } else { 1u64 })
+        at = end+1
+        if start >= end || !rich_alpha(b[start]) { continue }
+        let pos = start
+        while pos < end && !rich_space(b[pos]) && b[pos] != '/' { pos += 1 }
+        if pos-start > 128 { fail std.Malformed { at } }
+        let tag = std.text.ascii_lower_str(std.text.from_utf8_slice(b[start..pos])?)
+        if !silent && rich_block(tag) { d.end()?; space = false }
+        if close {
+            rich_close(mut stack,tag,false)
+            d.set_style(if stack.is_empty() { 0u8 } else { stack[stack.len()-1].style })?
+            continue
+        }
+        if tag == "script" || tag == "style" || tag == "title" || tag == "textarea" {
+            // Raw text may contain '<', quotes or apparent closing tags for
+            // other elements. Consume it through its matching terminator.
+            let found = false
+            while at+2+tag.len() < b.len {
+                if b[at] == '<' && b[at+1] == '/' {
+                    let right = at+2+tag.len()
+                    if (b[right] == '>' || rich_space(b[right])) &&
+                        std.text.ascii_lower_str(std.text.from_utf8_slice(b[at+2..right])?) == tag {
+                        while at < b.len && b[at] != '>' { at += 1 }
+                        if at < b.len { at += 1; found = true }
+                        break
+                    }
+                }
+                at += 1
+            }
+            if !found { fail std.Malformed { at } }
+            continue
+        }
+        if tag == "body" { rich_close(mut stack,"head",false) }
+        if tag == "tr" { rich_close(mut stack,"td",true) }
+        if tag == "li" || tag == "p" || tag == "td" || tag == "th" || tag == "tr" {
+            rich_close(mut stack,tag,true)
+        }
+        let attrs = rich_attrs(b[pos..end])?
+        let size = stack.len()
+        let hidden = (size > 0 && stack[size-1].silent) || attrs.hidden || tag == "head" || tag == "template" ||
+            tag == "iframe" || tag == "object" || tag == "svg" || tag == "noscript"
+        let style = if size > 0 { stack[size-1].style } else { 0u8 }
+        let pre = tag == "pre" || (size > 0 && stack[size-1].pre)
+        style |= match tag {
+            "strong" | "b" | "th" => 1u8, "em" | "i" => 2u8, "u" | "ins" => 4u8,
+            "del" | "s" | "strike" => 8u8, "pre" | "code" | "tt" => 16u8, _ => 0u8,
+        }
+        if !hidden {
+            if space && style != d.style { d.line.push_byte(32); space = false }
+            if tag.len() == 2 && tag.byte(0) == 'h' && tag.byte(1) >= '1' && tag.byte(1) <= '6' {
+                d.level = (tag.byte(1)-48).to_u64()
+            }
+            if tag == "br" { d.line.push_byte(10); space = false }
+            if tag == "li" {
+                let j = size
+                let marker = "• "
+                while j > 0 {
+                    j -= 1
+                    if stack[j].name == "ul" { break }
+                    if stack[j].name == "ol" {
+                        marker = "${stack[j].number}. "
+                        stack[j].number += 1
+                        break
+                    }
+                }
+                d.line.push_str(marker)
+            }
+            if (tag == "td" || tag == "th") && (d.line.len() > 0 || d.runs.len() != d.first) {
+                d.line.push_byte(9)
+                space = false
+            }
+            if tag == "img" && !attrs.alt.is_empty() { rich_html_text(mut d,attrs.alt,false,mut space) }
+        }
+        if !rich_void(tag) && b[end-1] != '/' {
+            if size >= 128 { fail SheetError.Limit }
+            stack.push(RichTag { name:tag.clone(),style,silent:hidden,pre,number:attrs.number })
+        }
+        d.set_style(if stack.is_empty() { 0u8 } else { stack[stack.len()-1].style })?
+    }
+}

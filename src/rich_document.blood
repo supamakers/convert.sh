@@ -1,0 +1,249 @@
+namespace convertsh
+
+// A bounded document consists of paragraphs ending at offsets in a flat
+// run array. Only text, heading levels and simple character styles cross
+// the import boundary. No source markup or field instructions are copied.
+struct RichRun { text:str, style:u8 }
+@derive(Copy)
+struct RichPara { end:u64, level:u64 }
+struct RichDoc {
+    runs:Vec<RichRun> = []
+    paras:Vec<RichPara> = []
+    line:std.bytes.Bytes
+    style:u8 = 0
+    level:u64 = 0
+    first:u64 = 0
+    total:u64 = 0
+}
+
+fn RichDoc.flush(mut d:RichDoc) fails { std.Malformed, SheetError } {
+    if d.line.len() == 0 { return }
+    d.total += d.line.len()
+    if d.total > 16777216 || d.runs.len() >= 250000 { fail SheetError.Limit }
+    let text = d.line.to_str()?
+    for c in text.chars() {
+        if (c < 32 && c != 9 && c != 10) || c == 65534 || c == 65535 { fail std.Malformed { at:d.total } }
+    }
+    d.runs.push(RichRun { text:move text,style:d.style })
+    d.line.clear()
+}
+fn RichDoc.set_style(mut d:RichDoc,style:u8) fails { std.Malformed,SheetError } {
+    if d.style != style { d.flush()?; d.style = style }
+}
+fn RichDoc.end(mut d:RichDoc) fails { std.Malformed, SheetError } {
+    d.flush()?
+    if d.first != d.runs.len() {
+        d.first = d.runs.len()
+        d.paras.push(RichPara { end:d.first,level:d.level })
+    }
+    d.level = 0
+}
+
+fn rich_route(src:str,dst:str) -> bool {
+    if src == dst { return false }
+    if dst == "mobi" { return has(["txt","md","html","rtf","azw3","epub","fb2","docx","pptx","odt","odp"],src) }
+    if dst == "xml" { return has(["txt","docx","epub","fb2","html","rtf","odt"],src) }
+    if src == "xml" { return has(["docx","odt","html","epub","fb2","pdf","rtf"],dst) }
+    if dst == "json" { return has(["docx","fb2","html","rtf","md"],src) }
+    if src == "json" { return has(["docx","epub","fb2","html","md","odt","pdf","pptx","rtf"],dst) }
+    if (src == "epub" || src == "fb2") && dst == "pptx" { return true }
+    if src == "html" || src == "rtf" || src == "mobi" || src == "azw3" { return has(["txt","md","html","docx","odt","epub","fb2","rtf"],dst) }
+    if src == "md" { return has(["txt","docx","odt","fb2","rtf"],dst) }
+    if src == "txt" { return dst == "html" || dst == "rtf" }
+    if src == "epub" || src == "fb2" { return dst == "rtf" || dst == "odt" }
+    has(["docx","pptx","odt","odp"],src) && has(["epub","fb2","rtf"],dst)
+}
+
+fn rich_document(file:std.bytes.Bytes,src:str,dst:str) -> Vec<u8> fails { xml.Error,zip.Error,std.Malformed,SheetError } {
+    let b = file.view_of()
+    let d = RichDoc { line:std.bytes.Bytes.new() }
+    if src == "mobi" || src == "azw3" { read_mobi(mut d,b,src == "azw3")? }
+    else if src == "rtf" { read_rtf(mut d,b)? }
+    else if src == "txt" {
+        let text = file.to_str()?.replace("\r\n","\n").replace("\r","\n")
+        let start = 0u64
+        for i in 0..=text.len() {
+            if i < text.len() && text.byte(i) != '\n' { continue }
+            if i > start { d.line.push_str(text[start..i]); d.end()? }
+            start = i+1
+        }
+    } else if src == "html" { read_rich_html(mut d,b)? }
+    else {
+        let content = if src == "md" { std.bytes.of_str(md.to_html(file.to_str()?)) }
+            else if src == "epub" { read_epub(b,"html")? }
+            else if src == "fb2" { read_fb2(b,"html")? }
+            else if src == "odt" || src == "odp" || src == "xml" { read_odf(b,src,"html")? }
+            else { office_document(b,src,"html")? }
+        read_rich_html(mut d,content.view_of())?
+    }
+    d.end()?
+    if d.runs.is_empty() { return [] }
+    finish_rich(d,b,dst)?
+}
+
+fn finish_rich(d:RichDoc,b:[u8],dst:str) -> Vec<u8> fails { zip.Error,xml.Error,std.Malformed,SheetError } {
+    if dst == "mobi" { return write_mobi(d)? }
+    if dst == "json" { return write_ast(d)? }
+    if dst == "pdf" { return rich_pdf(d)? }
+    if dst == "pptx" || dst == "odp" {
+        let text = std.bytes.Bytes.new()
+        let first = 0u64
+        for p in d.paras {
+            if first > 0 { text.push_byte(if p.level == 1 { 12 } else { 10 }) }
+            for i in first..p.end { text.push_str(d.runs[i].text) }
+            first = p.end
+        }
+        let pages = paginate(text.view_of(),68,15)?
+        if pages.is_empty() { return [] }
+        if dst == "odp" { return odp_deck(pages)? }
+        return pptx_deck(pages)?
+    }
+    render_rich(d,b,dst)?
+}
+
+fn rich_xml_run(mut out:std.bytes.Bytes,r:RichRun,dst:str) fails { std.Malformed,SheetError } {
+    let s = r.style
+    let word = dst == "docx"
+    let fb = dst == "fb2"
+    let italic = if fb { "emphasis" } else { "em" }
+    let strike = if fb { "strikethrough" } else { "del" }
+    if word {
+        out.push_str("<w:r><w:rPr>")
+        if s&16 != 0 { out.push_str("<w:rFonts w:ascii=\"Courier New\" w:hAnsi=\"Courier New\"/>") }
+        if s&1 != 0 { out.push_str("<w:b/>") }
+        if s&2 != 0 { out.push_str("<w:i/>") }
+        if s&8 != 0 { out.push_str("<w:strike/>") }
+        if s&4 != 0 { out.push_str("<w:u w:val=\"single\"/>") }
+        out.push_str("</w:rPr><w:t xml:space=\"preserve\">")
+    } else {
+        if s&1 != 0 { out.push_str("<strong>") }
+        if s&2 != 0 { out.push_str("<$italic>") }
+        if s&4 != 0 && !fb { out.push_str("<u>") }
+        if s&8 != 0 { out.push_str("<$strike>") }
+        if s&16 != 0 { out.push_str("<code>") }
+    }
+    let start = 0u64
+    for i in 0..r.text.len() {
+        let c = r.text.byte(i)
+        if c != '\n' && !(c == '\t' && word) { continue }
+        literal(mut out,r.text[start..i],false)?
+        if word {
+            out.push_str(if c == '\t' { "</w:t><w:tab/><w:t xml:space=\"preserve\">" }
+                else { "</w:t><w:br/><w:t xml:space=\"preserve\">" })
+        } else { out.push_str(if fb { " " } else { "<br/>" }) }
+        start = i+1
+        if out.len() > DOC_BODY_LIMIT { fail SheetError.Limit }
+    }
+    literal(mut out,r.text[start..],false)?
+    if word { out.push_str("</w:t></w:r>") }
+    else {
+        if s&16 != 0 { out.push_str("</code>") }
+        if s&8 != 0 { out.push_str("</$strike>") }
+        if s&4 != 0 && !fb { out.push_str("</u>") }
+        if s&2 != 0 { out.push_str("</$italic>") }
+        if s&1 != 0 { out.push_str("</strong>") }
+    }
+}
+
+fn rich_md_run(mut out:std.bytes.Bytes,r:RichRun) {
+    let bold = r.style&1 != 0
+    let italic = r.style&2 != 0
+    let text = r.text.trim()
+    if text.is_empty() || (!bold && !italic) { markdown_text(mut out,r.text,false); return }
+    if r.text.starts_with(" ") { out.push_byte(' ') }
+    if bold { out.push_str("**") }
+    if italic { out.push_byte('*') }
+    markdown_text(mut out,text,false)
+    if italic { out.push_byte('*') }
+    if bold { out.push_str("**") }
+    if r.text.ends_with(" ") { out.push_byte(' ') }
+}
+
+fn render_rich(d:RichDoc,b:[u8],dst:str) -> Vec<u8> fails { zip.Error,xml.Error,std.Malformed,SheetError } {
+    let out = std.bytes.Bytes.new()
+    let assets = BookAssets.new()
+    let book = Publication.new()
+    let epub = dst == "epub"
+    let fb = dst == "fb2"
+    let word = dst == "docx"
+    if epub { book.prepare()? }
+    if word || (dst == "odt" || dst == "xml") || dst == "html" { start_flow(mut out,dst) }
+    if dst == "rtf" { out.push_str("{\\rtf1\\ansi\\ansicpg1252\\uc1\\deff0{\\fonttbl{\\f0\\fswiss Arial;}{\\f1\\fmodern Courier New;}}\n") }
+    let first = 0u64
+    for p in d.paras {
+        let level = p.level
+        let label = std.bytes.Bytes.new()
+        if (dst == "odt" || dst == "xml") || ((fb || epub) && level > 0) {
+            for i in first..p.end { label.push_str(d.runs[i].text) }
+        }
+        if (dst == "odt" || dst == "xml") {
+            flow_paragraph(mut out,dst,label.to_str()?,level)?
+            first = p.end
+            continue
+        }
+        if first == 0 {
+            if level > 0 && label.len() <= 4096 { assets.title = label.to_str()? }
+            if fb { fb2_header(mut out,b,assets)?; out.push_str("<section>") }
+        }
+        if epub && (level == 1 || first == 0) {
+            book.start_item(if level > 0 && label.len() <= 4096 { label.to_str()? } else { "Converted text" })?
+        }
+        let tag = if level == 0 { "p" } else if fb { "subtitle" } else { "h$level" }
+        let outline = if level == 0 { 9u64 } else { level-1 }
+        if word {
+            out.push_str("<w:p>")
+            if level > 0 { out.push_str("<w:pPr><w:pStyle w:val=\"Heading$level\"/><w:outlineLvl w:val=\"$outline\"/></w:pPr>") }
+        } else if dst == "rtf" {
+            out.push_str("\\pard\\plain\\f0\\fs24")
+            if level > 0 { out.push_str("\\outlinelevel$outline\\b\\fs${40-level*3}") }
+            out.push_byte(' ')
+        } else if dst == "md" {
+            if level > 0 {
+                for _ in 0..level { out.push_byte('#') }
+                out.push_byte(' ')
+            }
+        } else if dst != "txt" { out.push_str("<$tag>") }
+        for i in first..p.end {
+            if dst == "txt" { out.push_str(d.runs[i].text) }
+            else if dst == "md" { rich_md_run(mut out,d.runs[i]) }
+            else if dst == "rtf" { rtf_run(mut out,d.runs[i])? }
+            else { rich_xml_run(mut out,d.runs[i],dst)? }
+            if out.len() > DOC_BODY_LIMIT { fail SheetError.Limit }
+        }
+        if word { out.push_str("</w:p>") }
+        else if dst == "rtf" { out.push_str("\\par\n") }
+        else if dst == "md" { out.push_str("\n\n") }
+        else if dst == "txt" { out.push_byte('\n') }
+        else { out.push_str("</$tag>\n") }
+        if epub {
+            book.body.push_bytes(out.view_of())
+            out.clear()
+            if book.body.len() > DOC_BODY_LIMIT { fail SheetError.Limit }
+        }
+        first = p.end
+    }
+    if epub { return book.finish(assets.title,std.enc.hex_str(std.crypto.sha256(b)),assets)? }
+    if word || (dst == "odt" || dst == "xml") || dst == "html" { return finish_flow(mut out,dst)? }
+    if fb { out.push_str("</section>"); fb2_footer(mut out,assets)? }
+    if dst == "rtf" { out.push_str("}") }
+    if out.len() > 8388608 { fail SheetError.Limit }
+    out.into_vec()
+}
+
+fn rows_document(b:[u8],src:str,dst:str) -> Vec<u8> fails { csv.Error,xml.Error,zip.Error,std.Malformed,SheetError } {
+    let d = RichDoc { line:std.bytes.Bytes.new() }
+    let cursor = csv.Cursor.new(csv.bom_len(b),1)
+    let rec = csv.OwnedRecord.new()
+    let fields = 0u64
+    while cursor.next_record(b,dialect(src),mut rec)? is .Some(row) {
+        if fields != 0 && fields != row.fields { fail std.Malformed { at:row.line } }
+        fields = row.fields
+        for i in 0..fields {
+            if i > 0 { d.line.push_byte(9) }
+            d.line.push_str(std.text.from_utf8_slice(rec.field(i))?.replace("\r\n","\n").replace("\r","\n"))
+        }
+        d.end()?
+    }
+    if d.runs.is_empty() { return [] }
+    finish_rich(d,b,dst)?
+}

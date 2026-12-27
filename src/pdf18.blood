@@ -1,0 +1,84 @@
+namespace convertsh
+
+// Classic PDF cross-reference table. Reserve catalog, page tree and shared
+// resource as objects 1–3, then one page/content pair for each page.
+struct PdfWriter { out: std.bytes.Bytes, offsets: Vec<u64> }
+
+fn PdfWriter.object(mut doc: PdfWriter) {
+    let id = doc.offsets.len()+1
+    doc.offsets.push(doc.out.len())
+    doc.out.push_str("$id 0 obj\n")
+}
+
+fn start_pdf(count: u64) -> PdfWriter {
+    let doc = PdfWriter { out:std.bytes.Bytes.new(),offsets:[] }
+    doc.out.push_bytes(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    doc.object()
+    doc.out.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    doc.object()
+    doc.out.push_str("<< /Type /Pages /Count $count /Kids [")
+    for i in 0..count {
+        let page = i*2+4
+        doc.out.push_str("$page 0 R ")
+    }
+    doc.out.push_str("] >>\nendobj\n")
+    doc.object()
+    move doc
+}
+
+fn PdfWriter.page(mut doc: PdfWriter,w: u64,h: u64,resource: str,content: [u8]) {
+    doc.object()
+    let next = doc.offsets.len()+1
+    doc.out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Resources << $resource >> /Contents $next 0 R >>\nendobj\n")
+    doc.object()
+    let length = content.len
+    doc.out.push_str("<< /Length $length >>\nstream\n")
+    doc.out.push_bytes(content)
+    doc.out.push_str("\nendstream\nendobj\n")
+}
+
+fn PdfWriter.finish(mut doc: PdfWriter) {
+    let start = doc.out.len()
+    let n = doc.offsets.len()+1
+    doc.out.push_str("xref\n0 $n\n0000000000 65535 f \n")
+    for offset in doc.offsets {
+        let digits = "$offset"
+        for _ in digits.len()..10 { doc.out.push_byte('0') }
+        doc.out.push_str("$digits 00000 n \n")
+    }
+    doc.out.push_str("trailer\n<< /Size $n /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+}
+
+// Standard 14 fonts are available without system files. Refuse unavailable
+// glyphs so a caller never gets a successful PDF with text silently dropped.
+fn winansi_code(cp: u32) -> u8 fails { std.Malformed } {
+    if (cp >= 32 && cp < 127) || (cp >= 160 && cp <= 255) { return cp.to_u8() }
+    if cp == 0x2022 { return 149 }
+    for i in 0u64..33 {
+        if WIN_ANSI[i] == cp { return (127+i).to_u8() }
+    }
+    fail std.Malformed { at:cp.to_u64() }
+}
+
+fn image_pdf(img: image.Image) -> Vec<u8> fails { std.Malformed } {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if w == 0 || h == 0 || w*h > 16777216 || w*h*4 != img.pixels.len() { fail std.Malformed { at:0 } }
+    let doc = start_pdf(1)
+    let length = w*h*3
+    doc.out.push_str("<< /Type /XObject /Subtype /Image /Width $w /Height $h /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length $length >>\nstream\n")
+    for i in 0..w*h {
+        let a = img.pixels[i*4+3].to_u32()
+        for k in 0u64..3 {
+            let channel = img.pixels[i*4+k].to_u32()
+            doc.out.push_byte(((channel*a+255*(255-a)+127)/255).to_u8())
+        }
+    }
+    doc.out.push_str("\nendstream\nendobj\n")
+    let scale = std.num.max(14400,std.num.max(w,h))
+    let width = std.num.max(1,w*14400/scale)
+    let height = std.num.max(1,h*14400/scale)
+    doc.page(width,height,"/XObject << /Image1 3 0 R >>","q $width 0 0 $height 0 0 cm /Image1 Do Q")
+    doc.finish()
+    doc.out.into_vec()
+}

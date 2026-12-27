@@ -1,0 +1,209 @@
+namespace convertsh
+
+// Single, self-contained AV1 or HEVC item. No auxiliary alpha, grid,
+// external data references, display edits or animation tracks.
+fn still_box(mut o:Vec<u8>,kind:str) -> u64 {
+    let at = o.len()
+    o.push_u32_be(0)
+    o.push_str(kind)
+    at
+}
+
+fn still_end(mut o:Vec<u8>,at:u64) { o.put_u32_be(at,(o.len()-at).to_u32()) }
+
+fn still_container(w:u64,h:u64,av1:bool,config:[u8],packet:[u8]) -> Vec<u8> {
+    let o:Vec<u8> = []
+    let ftyp = still_box(mut o,"ftyp")
+    let brand = if av1 { "avif" } else { "heic" }
+    o.push_str(brand)
+    o.push_u32_be(0)
+    o.push_str(brand)
+    o.push_str("mif1")
+    still_end(mut o,ftyp)
+    let meta = still_box(mut o,"meta")
+    o.push_u32_be(0)
+    let handler = still_box(mut o,"hdlr")
+    o.push_u64_be(0)
+    o.push_str("pict")
+    o.push_u64_be(0)
+    o.push_u32_be(0)
+    o.push(0)
+    still_end(mut o,handler)
+    let pitm = still_box(mut o,"pitm")
+    o.push_u32_be(0)
+    o.push_u16_be(1)
+    still_end(mut o,pitm)
+    let iloc = still_box(mut o,"iloc")
+    o.push_u32_be(0)
+    o.push_bytes([68,0,0,1,0,1,0,0,0,1])
+    let patch = o.len()
+    o.push_u32_be(0)
+    o.push_u32_be(packet.len.to_u32())
+    still_end(mut o,iloc)
+    let iinf = still_box(mut o,"iinf")
+    o.push_u32_be(0)
+    o.push_u16_be(1)
+    let infe = still_box(mut o,"infe")
+    o.push_bytes([2,0,0,0,0,1,0,0])
+    o.push_str(if av1 { "av01" } else { "hvc1" })
+    o.push(0)
+    still_end(mut o,infe)
+    still_end(mut o,iinf)
+    let iprp = still_box(mut o,"iprp")
+    let ipco = still_box(mut o,"ipco")
+    let ispe = still_box(mut o,"ispe")
+    o.push_u32_be(0)
+    o.push_u32_be(w.to_u32())
+    o.push_u32_be(h.to_u32())
+    still_end(mut o,ispe)
+    let pixi = still_box(mut o,"pixi")
+    o.push_u32_be(0)
+    o.push_bytes([3,8,8,8])
+    still_end(mut o,pixi)
+    let codec = still_box(mut o,if av1 { "av1C" } else { "hvcC" })
+    o.push_bytes(config)
+    still_end(mut o,codec)
+    let colr = still_box(mut o,"colr")
+    o.push_str("nclx")
+    o.push_bytes([0,1,0,13,0,6,0])
+    still_end(mut o,colr)
+    still_end(mut o,ipco)
+    let ipma = still_box(mut o,"ipma")
+    o.push_u32_be(0)
+    o.push_u32_be(1)
+    o.push_bytes([0,1,4,1,2,131,4])
+    still_end(mut o,ipma)
+    still_end(mut o,iprp)
+    still_end(mut o,meta)
+    let mdat = still_box(mut o,"mdat")
+    o.put_u32_be(patch,(mdat+8).to_u32())
+    o.push_bytes(packet)
+    still_end(mut o,mdat)
+    move o
+}
+
+fn encode_still(img:image.Image,av1:bool) -> Vec<u8> needs { std.tasks.Tasks }
+    fails { hevcinfo.Error,hevcwrite.Error,ffv1.Error,std.Malformed } {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if w < 16 || h < 16 || w > 4096 || h > 2304 || (w|h)%2 != 0 { fail std.Malformed { at:0 } }
+    let samples = motion_planes(img)
+    if av1 {
+        let packet = av1_frame(samples.view_of(),[],w,h)?
+        // Non-reduced sequence header, still_picture = 1.
+        packet[4] |= 16
+        return still_container(w,h,true,[129,31,12,0],packet.view_of())
+    }
+    let raw:Vec<u8> = []
+    raw.push_str("YUV4MPEG2 W$w H$h F25:1 Ip A1:1 C420jpeg\nFRAME\n")
+    raw.push_bytes(samples.view_of())
+    let d = hevcinfo.describe(hevc_encode(raw.view_of())?.view_of())?
+    if d.packets.len() != 1 || d.width != w || d.height != h { fail std.Malformed { at:0 } }
+    still_container(w,h,false,d.config.view_of(),d.packets[0].view_of())
+}
+
+@derive(Copy)
+struct StillBox { start:u64,end:u64 }
+
+fn still_find(b:[u8],from:u64,end:u64,name:str) -> StillBox fails { std.Malformed } {
+    let at = from
+    let box = StillBox { start:0,end:0 }
+    let count = 0u64
+    while at < end {
+        if end-at < 8 || count > 1024 { fail std.Malformed { at } }
+        let size = std.bytes.load_u32_be(b,at).to_u64()
+        if size < 8 || size > end-at { fail std.Malformed { at } }
+        if std.bytes.eq(b[at+4..at+8],name) {
+            if box.start != 0 { fail std.Malformed { at } }
+            box = StillBox { start:at+8,end:at+size }
+        }
+        if has(["irot","imir","clap","auxC","moov","iref"],std.text.from_utf8_slice(b[at+4..at+8])?) {
+            fail std.Malformed { at }
+        }
+        at += size
+        count += 1
+    }
+    if box.start == 0 { fail std.Malformed { at:from } }
+    box
+}
+
+fn still_planes(w:u64,h:u64,move yuv:Vec<u8>,full:bool) -> image.Image fails { std.Malformed } {
+    if yuv.len() != w*h*3/2 { fail std.Malformed { at:0 } }
+    if full {
+        for i in 0..yuv.len() {
+            let scale = if i < w*h { 219u64 } else { 224u64 }
+            yuv[i] = (16+(yuv[i].to_u64()*scale+127)/255).to_u8()
+        }
+    }
+    clip_rgb(yuv.view_of(),w,h)
+}
+
+fn still_decode(b:[u8],av1:bool) -> image.Image needs { std.tasks.Tasks }
+    fails { std.Malformed,av1dec.Error,hevcdec.Error,mp4write.Error } {
+    let ftyp = still_find(b,0,b.len,"ftyp")?
+    let meta = still_find(b,0,b.len,"meta")?
+    let mdat = still_find(b,0,b.len,"mdat")?
+    if ftyp.end-ftyp.start < 8 || meta.end-meta.start < 4 { fail std.Malformed { at:0 } }
+    let pitm = still_find(b,meta.start+4,meta.end,"pitm")?
+    let loc = still_find(b,meta.start+4,meta.end,"iloc")?
+    let info = still_find(b,meta.start+4,meta.end,"iinf")?
+    let props = still_find(b,meta.start+4,meta.end,"iprp")?
+    let boxes = still_find(b,props.start,props.end,"ipco")?
+    let size = still_find(b,boxes.start,boxes.end,"ispe")?
+    let conf = still_find(b,boxes.start,boxes.end,if av1 { "av1C" } else { "hvcC" })?
+    if size.end-size.start != 12 || (loc.end-loc.start != 22 && loc.end-loc.start != 26) || pitm.end-pitm.start != 6 ||
+        info.end-info.start < 6 || b[pitm.start] != 0 { fail std.Malformed { at:loc.start } }
+    let id = std.bytes.load_u16_be(b,pitm.start+4)
+    let entry = still_find(b,info.start+6,info.end,"infe")?
+    if entry.end-entry.start < 12 || b[entry.start] != 2 || std.bytes.load_u16_be(b,entry.start+4) != id ||
+        !std.bytes.eq(b[entry.start+8..entry.start+12],if av1 { "av01" } else { "hvc1" }) { fail std.Malformed { at:info.start } }
+    let p = loc.start
+    if b[p] != 0 || b[p+4] != 68 || std.bytes.load_u16_be(b,p+6) != 1 ||
+        std.bytes.load_u16_be(b,p+8) != id || std.bytes.load_u16_be(b,p+10) != 0 { fail std.Malformed { at:p } }
+    let base_size = loc.end-loc.start-22
+    if b[p+5].to_u64() != base_size*16 || std.bytes.load_u16_be(b,p+12+base_size) != 1 { fail std.Malformed { at:p } }
+    let base = if base_size == 4 { std.bytes.load_u32_be(b,p+12).to_u64() } else { 0u64 }
+    let start = base+std.bytes.load_u32_be(b,p+14+base_size).to_u64()
+    let end = start+std.bytes.load_u32_be(b,p+18+base_size).to_u64()
+    let w = std.bytes.load_u32_be(b,size.start+4).to_u64()
+    let h = std.bytes.load_u32_be(b,size.start+8).to_u64()
+    if start < mdat.start || end > mdat.end || end <= start || w == 0 || h == 0 ||
+        w > 4096 || h > 4096 || (w|h)%2 != 0 { fail std.Malformed { at:p } }
+    let config = b[conf.start..conf.end]
+    let packet = b[start..end]
+    if av1 {
+        if config.len < 4 || config[0] != 129 { fail std.Malformed { at:conf.start } }
+        let decoder = av1dec.Decoder.new()
+        if config.len > 4 { decoder.unit(config[4..],0)? }
+        decoder.unit(packet,0)?
+        let .Some(frame) = decoder.take() else { fail std.Malformed { at:start } }
+        if frame.width != w || frame.height != h || decoder.take().is_some() { fail std.Malformed { at:start } }
+        return still_planes(w,h,frame.take_8bit(),frame.full_range)?
+    }
+    let prefix = mp4write.hevc_prefix(config)?
+    let kinds = mp4write.hevc_kinds(packet,prefix)?
+    mp4write.check_hevc_config(config,false,kinds)?
+    let decoder = hevcdec.Decoder.new()
+    let at = 23u64
+    for _ in 0..config[22].to_u64() {
+        let count = std.bytes.load_u16_be(config,at+1).to_u64()
+        at += 3
+        for _ in 0..count {
+            let n = std.bytes.load_u16_be(config,at).to_u64()
+            at += 2
+            decoder.unit(config[at..at+n],0)?
+            at += n
+        }
+    }
+    at = 0
+    while at < packet.len {
+        let n = 0u64
+        for _ in 0..prefix { n = n*256+packet[at].to_u64(); at += 1 }
+        decoder.unit(packet[at..at+n],0)?
+        at += n
+    }
+    decoder.finish()?
+    let .Some(frame) = decoder.take() else { fail std.Malformed { at:start } }
+    if frame.width != w || frame.height != h || decoder.take().is_some() { fail std.Malformed { at:start } }
+    still_planes(w,h,frame.take_8bit(),frame.full_range)?
+}

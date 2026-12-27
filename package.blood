@@ -1,8 +1,15 @@
 Package {
     name: "convertsh"
-    version: "0.1.0-alpha.17"
+    version: "0.1.0-alpha.18"
     entry: "convertsh.main"
     deps: [
+        Dep { name: "vorbis", caps: [] }
+        Dep { name: "vorbisenc", caps: [] }
+        Dep { name: "alac", caps: [] }
+        Dep { name: "avi", caps: [] }
+        Dep { name: "flv", caps: [] }
+        Dep { name: "html", source: .Blood, caps: [] }
+        Dep { name: "yaml", source: .Blood, caps: [] }
         Dep { name: "hevcinfo", caps: [] }
         Dep { name: "webm", caps: [] }
         Dep { name: "opus", caps: [] }

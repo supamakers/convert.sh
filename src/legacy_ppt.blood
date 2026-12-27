@@ -1,0 +1,121 @@
+namespace convertsh
+
+/// MS-PPT CurrentUserAtom points to the active edit. Resolve references
+/// newest-first to avoid exporting superseded slides from incremental saves.
+@derive(Copy)
+struct PptAtom { kind:u64, instance:u64, start:u64, end:u64 }
+
+fn legacy_atom(b:[u8],at:u64,limit:u64) -> PptAtom fails { std.Malformed } {
+    if at+8 > limit || limit > b.len { fail std.Malformed { at } }
+    let end = at+8+old_u32(b,at+4)
+    if end > limit { fail std.Malformed { at } }
+    PptAtom { kind:old_u16(b,at+2),instance:old_u16(b,at)>>4,start:at+8,end }
+}
+
+fn ppt_text(mut d:RichDoc,b:[u8],atom:PptAtom,heading:bool) fails { std.Malformed,SheetError } {
+    let value = old_string(b[atom.start..atom.end],atom.kind == 4000)?
+    d.end()?
+    if heading { d.level = 2 }
+    for c in value.chars() {
+        if c == 13 { d.end()? }
+        else if c == 11 || c == 10 { d.line.push_byte(10) }
+        else if c >= 32 || c == 9 { let _ = d.line.push_scalar(c) }
+    }
+    d.end()?
+}
+
+// Collect text stored in slide-local OfficeArt client textboxes. Placeholder
+// references (OutlineTextRefAtom) have already been read from SlideListWithText.
+fn ppt_shapes(mut d:RichDoc,b:[u8],from:u64,end:u64,depth:u64) fails { std.Malformed,SheetError } {
+    if depth > 32 { fail SheetError.Limit }
+    let pos = from
+    let title = false
+    while pos < end {
+        let t = legacy_atom(b,pos,end)?
+        pos = t.end
+        if t.kind == 1036 || t.kind == 61442 || t.kind == 61443 || t.kind == 61444 || t.kind == 61453 {
+            ppt_shapes(mut d,b,t.start,t.end,depth+1)?
+        } else if t.kind == 3999 && t.end-t.start >= 4 {
+            let ty = old_u32(b,t.start)
+            title = ty == 0 || ty == 6
+        } else if t.kind == 4000 || t.kind == 4008 { ppt_text(mut d,b,t,title)? }
+    }
+}
+
+fn legacy_ppt(mut d:RichDoc,user:[u8],b:[u8]) fails { std.Malformed,SheetError } {
+    let current = legacy_atom(user,0,user.len)?
+    if current.kind != 4086 || current.end < 20 || old_u32(user,12) != 0xe391c05f { fail std.Malformed { at:0 } }
+    let edit = old_u32(user,16)
+    let objects:Map<u64,u64> = Map.new()
+    let root = 0u64
+    let edits = 0u64
+    let total = 0u64
+    while edit != 0 {
+        let e = legacy_atom(b,edit,b.len)?
+        if e.kind != 4085 || e.end-e.start != 28 || edits >= 4096 { fail std.Malformed { at:edit } }
+        if edits == 0 { root = old_u32(b,e.start+16) }
+        let dir = legacy_atom(b,old_u32(b,e.start+12),b.len)?
+        if dir.kind != 6002 && dir.kind != 6001 { fail std.Malformed { at:dir.start } }
+        let at = dir.start
+        while at+4 <= dir.end {
+            let v = old_u32(b,at)
+            at += 4
+            let n = v>>20
+            total += n
+            if n == 0 || at+4*n > dir.end || total > 262144 { fail std.Malformed { at } }
+            for i in 0..n {
+                let key = (v&0xfffff)+i
+                if objects.lookup(key).is_none() { objects.insert(key,old_u32(b,at+4*i)) }
+            }
+            at += n*4
+        }
+        if at != dir.end { fail std.Malformed { at } }
+        let prev = old_u32(b,e.start+8)
+        if prev >= edit { fail std.Malformed { at:edit } }
+        edit = prev
+        edits += 1
+    }
+    let .Some(index) = objects.lookup(root) else { fail std.Malformed { at:root } }
+    let doc = legacy_atom(b,index,b.len)?
+    if doc.kind != 1000 { fail std.Malformed { at:index } }
+    let slides = 0u64
+    let copied = 0u64
+    let pos = doc.start
+    while pos < doc.end {
+        let list = legacy_atom(b,pos,doc.end)?
+        pos = list.end
+        if list.kind != 4080 || list.instance != 0 { continue }
+        let local = 0u64
+        let limit = 0u64
+        let at = list.start
+        let title = false
+        while at < list.end {
+            let node = legacy_atom(b,at,list.end)?
+            at = node.end
+            if node.kind == 1011 {
+                if limit > 0 { ppt_shapes(mut d,b,local,limit,0)? }
+                if node.end-node.start < 20 { fail std.Malformed { at } }
+                let .Some(p) = objects.lookup(old_u32(b,node.start)) else { fail std.Malformed { at } }
+                let slide = legacy_atom(b,p,b.len)?
+                copied += slide.end-slide.start
+                if slide.kind != 1006 || copied > b.len || slides >= 10000 { fail std.Malformed { at:p } }
+                slides += 1
+                d.end()?
+                d.level = 1
+                d.line.push_str("Slide $slides")
+                d.end()?
+                local = slide.start
+                limit = slide.end
+                title = false
+            } else if node.kind == 3999 && node.end-node.start >= 4 {
+                let ty = old_u32(b,node.start)
+                title = ty == 0 || ty == 6
+            } else if node.kind == 4000 || node.kind == 4008 {
+                if slides == 0 { fail std.Malformed { at } }
+                ppt_text(mut d,b,node,title)?
+            }
+        }
+        if limit > 0 { ppt_shapes(mut d,b,local,limit,0)? }
+    }
+    if slides == d.paras.len() { d.paras.clear(); d.runs.clear(); d.first = 0 }
+}

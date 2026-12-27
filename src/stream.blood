@@ -76,12 +76,13 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
     let size = try {
         if src == "y4m" { write_mkv(input,output,stat.len)? }
         else if src == "mkv" { stream_mkv(input,output,stat.len,dst)? }
-        else if src == "mov" && dst == "mp4" {
+        else if (src == "mov" && dst == "mp4") || (src == "mp4" && dst == "mov") {
             let idx = movie_index(input,stat.len,true)?
-            stream_mp4(input,output,idx,idx.movie.hevc_tag == "")?
+            stream_mp4(input,output,idx,idx.movie.hevc_tag == "",dst)?
         }
         else if dst == "y4m" || dst == "hevc" { stream_movie(input,output,stat.len,dst == "hevc")? }
         else if dst == "mkv" { mp4_to_mkv(input,output,stat.len)? }
+        else if src == "m4a" { music_m4a(input,output,stat.len,dst)? }
         else if streams_aac(src,dst) || (dst == "opus" && aac_target(src)) || (dst == "opus" && (src == "mp4" || src == "mov")) { stream_aac(input,output,stat.len,src,dst)? }
         else if src == "mp3" { stream_mp3(input,output,stat.len,dst)? }
         else if src == "flac" { stream_decode(input,output,stat.len,dst)? }
@@ -89,6 +90,7 @@ fn transfer(input: std.os.Fd, expected: std.sys.Stat, path: str, src: str, dst: 
             let s = read_pcm(input,stat.len,src)?
             if s.channels > 2 && (src != "wav" || dst != "ac3") { fail std.Malformed { at:s.start } }
             if broadcast_output(dst) { broadcast_from_pcm(input,output,s,src != "wav",dst)? }
+            else if dst == "alac" || dst == "ogg" { music_from_pcm(input,output,s,src != "wav",dst)? }
             else if dst == "opus" {
                 let data = std.sys.Fs.read_exact_at(input,s.start,s.size)?
                 let encoded = opus_from_pcm(data.view_of(),s.hz,s.channels,s.bits,src != "wav")?

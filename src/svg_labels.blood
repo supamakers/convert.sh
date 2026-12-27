@@ -124,6 +124,11 @@ fn svg_font(t: xml.Token, b: [u8], style: str, parent: SvgFont) -> SvgFont fails
 /// Each 5×7 glyph has one byte per row, most significant row first.
 /// Keep lettering inside the SVG scene so transforms and paint order still apply.
 fn svg_letters(t: xml.Token,b: [u8],codes: Vec<u64>) -> Vec<u64> fails { std.Malformed } {
+    if t.attr(b,"rotate").is_some() || t.attr(b,"textLength").is_some() { fail std.Malformed { at:t.start } }
+    bitmap_glyphs(codes,t.start)?
+}
+
+fn bitmap_glyphs(codes: Vec<u64>,at: u64) -> Vec<u64> fails { std.Malformed } {
     let glyphs: [u64;95] = [
         0x00000000000000,0x04040404040004,0x0a0a0a00000000,0x0a1f0a0a1f0a00,0x040f140e051e04,0x19190204081313,0x0c12140815120d,0x04040400000000,
         0x02040808080402,0x08040202020408,0x0004150e150400,0x0004041f040400,0x00000000000408,0x0000001f000000,0x00000000000004,0x01010204081010,
@@ -138,7 +143,6 @@ fn svg_letters(t: xml.Token,b: [u8],codes: Vec<u64>) -> Vec<u64> fails { std.Mal
         0x00001e111e1010,0x00000f110f0101,0x00001619101010,0x00000f100e011e,0x08081c08080906,0x0000111111110f,0x00001111110a04,0x0000111115150a,
         0x0000110a040a11,0x000011110f010e,0x00001f0204081f,0x02040408040402,0x04040404040404,0x08040402040408,0x00000916000000
     ]
-    if t.attr(b,"rotate").is_some() || t.attr(b,"textLength").is_some() { fail std.Malformed { at:t.start } }
     let chars: Vec<u64> = []
     let hebrew = false
     let letters = false
@@ -155,7 +159,7 @@ fn svg_letters(t: xml.Token,b: [u8],codes: Vec<u64>) -> Vec<u64> fails { std.Mal
     }
     if !hebrew { return move chars }
     // A single unpointed Hebrew run, with decimal digit sequences left to right.
-    if letters { fail std.Malformed { at:t.start } }
+    if letters { fail std.Malformed { at:at } }
     let reversed: Vec<u64> = []
     let end = codes.len()
     while end > 0 {

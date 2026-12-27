@@ -1,0 +1,131 @@
+namespace convertsh
+
+/// Interleaved signed PCM, in little-endian WAVE channel order. Keep 24
+/// bits through Apple Lossless. Vorbis decoding produces signed PCM16.
+struct MusicPcm {
+    rate:u64
+    channels:u64
+    bits:u64
+    bytes:Vec<u8>
+}
+
+fn MusicPcm.frames(w:MusicPcm) -> u64 { w.bytes.len()/(w.channels*(w.bits/8)) }
+
+fn MusicPcm.span(w:MusicPcm) -> Pcm fails { std.Malformed } {
+    if w.rate > 384000 || w.channels > 2 || (w.bits != 16 && w.bits != 24) || w.bytes.len() > 67108864 {
+        fail std.Malformed { at:0 }
+    }
+    pcm_span(w.rate.to_u32(),w.channels.to_u16(),w.bits.to_u16(),0,w.bytes.len())?
+}
+
+fn music_convert(b:[u8],src:str,dst:str) -> Vec<u8>
+    fails { alac.Error,vorbis.Error,vorbisenc.Error,std.Malformed,flac.Error,mp3file.Error,opus.Error,mp4read.Error,mp4write.Error,aacenc.Error } {
+    if b.len == 0 || b.len > 67108864 { fail std.Malformed { at:0 } }
+    let w = if src == "flac" {
+        let samples:Vec<u8> = []
+        let f = flac.decode_into(b,67108864,mut samples)?
+        MusicPcm { rate:f.sample_rate.to_u64(),channels:f.channels.to_u64(),bits:f.bits_per_sample.to_u64(),bytes:move samples }
+    } else if src == "mp3" {
+        let mp3 = mp3file.decode(b)?
+        MusicPcm { rate:mp3.rate.to_u64(),channels:mp3.channels.to_u64(),bits:16,bytes:move mp3.pcm }
+    } else if src == "opus" {
+        let (channels,pcm) = opus.decode(b)?
+        MusicPcm { rate:48000,channels:channels.to_u64(),bits:16,bytes:move pcm }
+    } else if src == "aac" || (src == "m4a" && !has_alac(b)) {
+        let a = if src == "aac" { mp4read.read_adts(b)? } else { mp4read.extract_audio(b)? }
+        try { music_aac(a)? } catch { aac.Error { .. } => fail std.Malformed { at:0 }, _ => ? }
+    } else if src == "ogg" {
+        let sound = vorbis.decode(b,33554432)?
+        if sound.channels < 1 || sound.channels > 2 { fail std.Malformed { at:0 } }
+        let pcm = RadioPcm { pcm:std.bytes.Bytes.new() }
+        pcm.append(sound.rate,sound.channels,sound.samples.len()/sound.channels,sound.samples.view_of())?
+        MusicPcm { rate:sound.rate,channels:sound.channels,bits:16,bytes:pcm.pcm.into_vec() }
+    } else { read_alac(b)? }
+    let s = w.span()?
+    let encoded = if dst == "ogg" { write_vorbis(w)? }
+    else if dst == "alac" || (dst == "m4a" && src == "alac") { codec_alac_file(w)? }
+    else if dst == "mp3" || aac_target(dst) { encode_lossy(w.bytes.view_of(),s.hz,s.channels,s.bits,dst)? }
+    else if dst == "opus" { opus_from_pcm(w.bytes.view_of(),s.hz,s.channels,s.bits,false)? }
+    else if dst == "flac" {
+        flac.encode(flac.Format { sample_rate:s.hz,channels:s.channels.to_u8(),bits_per_sample:s.bits.to_u8() },w.bytes.view_of())?
+    } else {
+        let out = pcm_header(s,dst)?
+        if dst == "wav" { out.push_bytes(w.bytes.view_of()) }
+        else { swap_pcm(w.bytes.view_of(),s.bits,mut out) }
+        if s.size%2 != 0 && dst != "au" { out.push_byte(0) }
+        out.into_vec()
+    }
+    if encoded.len() > 67108864 { fail std.Malformed { at:encoded.len() } }
+    move encoded
+}
+
+fn music_from_pcm(input:std.os.Fd,output:std.os.Fd,s:Pcm,big:bool,dst:str)
+    needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    if s.size > 67108864 { fail std.Malformed { at:s.size } }
+    let raw = std.sys.Fs.read_exact_at(input,s.start,s.size)?
+    let samples = std.bytes.Bytes.new()
+    if big { swap_pcm(raw.view_of(),s.bits,mut samples) } else { samples.push_bytes(raw.view_of()) }
+    let w = MusicPcm { rate:s.hz.to_u64(),channels:s.channels.to_u64(),bits:s.bits.to_u64(),bytes:samples.into_vec() }
+    let _ = w.span()?
+    let data = try {
+        if dst == "ogg" { write_vorbis(w)? } else { codec_alac_file(w)? }
+    } catch {
+        alac.Error { .. } | vorbisenc.Error { .. } | std.Malformed { .. } => fail std.Malformed { at:0 }
+    }
+    if data.len() > 67108864 { fail std.Malformed { at:data.len() } }
+    std.sys.Fs.write_all(output,data.view_of())?
+}
+
+/// Match the sample boundaries used by the file-backed AAC decoder,
+/// including the container edit for priming and final padding.
+fn music_aac(a:mp4read.Audio) -> MusicPcm fails { std.Malformed,aac.Error } {
+    if a.packets.is_empty() || a.packets.len() != a.times_ms.len() || a.wait_ns != 0 || a.rate == 0 {
+        fail std.Malformed { at:0 }
+    }
+    let decoder = aac.Decoder.open(a.rate,a.channels,a.config.view_of(),a.packets[0].view_of())?
+    let channels = decoder.channels()
+    let rate = decoder.rate()
+    let total = decoder.samples()*a.packets.len()
+    if channels < 1 || channels > 2 || decoder.replicates() || total*channels*2 > 67108864 { fail std.Malformed { at:0 } }
+    let skip = trim_samples(a.delay_ns,rate)?
+    let trim = trim_samples(a.padding_ns,rate)?
+    if skip+trim >= total { fail std.Malformed { at:0 } }
+    let bytes = Vec.with_capacity<u8>((total-skip-trim)*channels*2)
+    for i in 0..a.packets.len() {
+        let t = (i*1024000+a.rate/2)/a.rate
+        if a.times_ms[i]+1 < t || a.times_ms[i] > t+1 { fail std.Malformed { at:i } }
+        let samples = decoder.decode(a.packets[i].view_of())?
+        let start = i*decoder.samples()
+        if samples.len() != channels*decoder.samples() { fail std.Malformed { at:i } }
+        let lo = std.num.max(skip,start)
+        let hi = std.num.min(total-trim,start+decoder.samples())
+        if hi > lo {
+            for j in (lo-start)*channels..(hi-start)*channels { bytes.push_u16_le(samples[j].to_u16()) }
+        }
+    }
+    MusicPcm { rate,channels,bits:16,bytes:move bytes }
+}
+
+/// Keep AAC streaming. Only try the bounded ALAC reader if AAC indexing
+/// fails before writing anything. This uses the same open input descriptor.
+fn music_m4a(input:std.os.Fd,output:std.os.Fd,length:u64,dst:str)
+    needs { std.sys.Fs } fails { std.sys.IoError,mp4read.Error,mp4write.Error,aac.Error,
+        aacenc.Error,flac.Error,opus.Error,std.Malformed } {
+    let idx = try { movie_index(input,length,false)? } catch {
+        mp4read.Error { at,reason } => {
+            if length > 67108864 { fail mp4read.Error { at,reason } }
+            let data = std.sys.Fs.read_exact_at(input,0,length)?
+            if !has_alac(data.view_of()) { fail mp4read.Error { at,reason } }
+            let encoded = try { music_convert(data.view_of(),"alac",dst)? } catch {
+                alac.Error { reason } => fail mp4read.Error { at:0,reason },
+                vorbis.Error { .. } | vorbisenc.Error { .. } | mp3file.Error { .. } => fail std.Malformed { at:0 },
+                _ => ?
+            }
+            std.sys.Fs.write_all(output,encoded.view_of())?
+            return
+        },
+        _ => ?
+    }
+    let .Some(audio) = move idx.movie.audio else { fail std.Malformed { at:0 } }
+    indexed_aac(input,output,audio,idx.sound.view_of(),dst)?
+}

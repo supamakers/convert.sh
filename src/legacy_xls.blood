@@ -1,0 +1,226 @@
+namespace convertsh
+
+/// Excel 97–2003 binary workbook (MS-XLS, BIFF8). Keep numeric values
+/// in their stored units. No formula evaluation, date/style inference,
+/// macros, external links or cached chart data.
+struct OldSheet { name:str, start:u64 }
+@derive(Copy)
+struct BiffRecord { kind:u64, start:u64, end:u64 }
+
+fn biff_record(b:[u8],at:u64) -> BiffRecord fails { std.Malformed } {
+    if at+4 > b.len { fail std.Malformed { at } }
+    let end = at+4+old_u16(b,at+2)
+    if end > b.len || end > at+8228 { fail std.Malformed { at } }
+    BiffRecord { kind:old_u16(b,at),start:at+4,end }
+}
+
+fn biff_start(b:[u8],at:u64,kind:u64) -> u64 fails { std.Malformed } {
+    let row = biff_record(b,at)?
+    if row.kind != 2057 || row.end < row.start+4 || old_u16(b,row.start) != 1536 ||
+        old_u16(b,row.start+2) != kind { fail std.Malformed { at } }
+    row.end
+}
+
+@derive(Copy)
+struct BiffCursor { pos:u64, end:u64 }
+
+// Inside character data the first byte of each CONTINUE record sets
+// the width for the next run. Formatting runs and headers lack this byte.
+fn BiffCursor.next(mut r:BiffCursor,b:[u8]) fails { std.Malformed } {
+    let part = biff_record(b,r.end)?
+    if part.kind != 60 || part.start == part.end { fail std.Malformed { at:r.end } }
+    r.pos = part.start
+    r.end = part.end
+}
+
+fn BiffCursor.integer(mut r:BiffCursor,b:[u8],count:u64) -> u64 fails { std.Malformed } {
+    let n = 0u64
+    for i in 0..count {
+        if r.pos == r.end { r.next(b)? }
+        n |= b[r.pos].to_u64()<<(8*i)
+        r.pos += 1
+    }
+    n
+}
+
+fn BiffCursor.string(mut r:BiffCursor,b:[u8]) -> str fails { std.Malformed } {
+    let n = r.integer(b,2)?
+    let opt = r.integer(b,1)?
+    if opt&242 != 0 || n > 32767 { fail std.Malformed { at:r.pos } }
+    let runs = if opt&8 != 0 { r.integer(b,2)? } else { 0u64 }
+    let ext = if opt&4 != 0 { r.integer(b,4)? } else { 0u64 }
+    let wide = opt&1 != 0
+    let out = std.bytes.Bytes.new()
+    let high = 0u32
+    for _ in 0..n {
+        if r.pos == r.end {
+            r.next(b)?
+            let flag = r.integer(b,1)?
+            if flag > 1 || r.pos == r.end { fail std.Malformed { at:r.pos } }
+            wide = flag == 1
+        }
+        if wide && r.pos+2 > r.end { fail std.Malformed { at:r.pos } }
+        let c = r.integer(b,if wide { 2 } else { 1 })?.to_u32()
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 65534 || c == 65535 { fail std.Malformed { at:r.pos } }
+        old_scalar(mut out,mut high,c)?
+    }
+    if high != 0 { fail std.Malformed { at:r.pos } }
+    let remain = runs*4+ext
+    while remain > 0 {
+        if r.pos == r.end { r.next(b)? }
+        let skip = std.num.min(remain,r.end-r.pos)
+        r.pos += skip
+        remain -= skip
+    }
+    out.to_str()?
+}
+
+fn biff_number(x:f64) -> str fails { std.Malformed } {
+    if !std.f64.is_finite(x) { fail std.Malformed { at:0 } }
+    if std.f64.abs(x) <= 9007199254740991.0 && x.to_i64().to_f64() == x { return "${x.to_i64()}" }
+    "$x"
+}
+fn biff_rk(bits:u64) -> str fails { std.Malformed } {
+    let raw = bits&4294967292
+    let x = if bits&2 != 0 { raw.to_u32().to_i32().to_f64()/4.0 } else { std.f64.from_bits(raw<<32) }
+    biff_number(if bits&1 == 1 { x/100.0 } else { x })?
+}
+fn biff_bool(value:u8,error:u8) -> str fails { std.Malformed } {
+    if error == 0 {
+        if value > 1 { fail std.Malformed { at:0 } }
+        return if value == 1 { "TRUE" } else { "FALSE" }
+    }
+    if error != 1 { fail std.Malformed { at:0 } }
+    match value {
+        0 => "#NULL!", 7 => "#DIV/0!", 15 => "#VALUE!", 23 => "#REF!",
+        29 => "#NAME?", 36 => "#NUM!", 42 => "#N/A", 43 => "#GETTING_DATA",
+        _ => fail std.Malformed { at:0 },
+    }
+}
+
+fn old_cell(mut grid:Grid,row:u64,col:u64,text:str,mut total:u64) fails { std.Malformed,SheetError } {
+    if col > 255 || row >= 65536 { fail std.Malformed { at:row } }
+    total += text.len()
+    grid.width = std.num.max(grid.width,col+1)
+    if total > 16777216 || std.num.max(row+1,grid.rows.len())*grid.width > 500000 { fail SheetError.Limit }
+    let need = row+1
+    if grid.rows.len() < need {
+        grid.rows.reserve(need-grid.rows.len())
+        while grid.rows.len() < need { grid.rows.push([]) }
+    }
+    if grid.rows[row].len() > col { fail std.Malformed { at:row } }
+    while grid.rows[row].len() < col { grid.rows[row].push("") }
+    grid.rows[row].push(text.clone())
+}
+
+fn biff_grid(b:[u8],base:u64,shared:Vec<str>,mut budget:u64) -> Grid fails { std.Malformed,SheetError } {
+    let grid = Grid { rows:[],width:0 }
+    let at = biff_start(b,base,16)?
+    let total = 0u64
+    while at < b.len {
+        let r = biff_record(b,at)?
+        if r.end-at > budget { fail SheetError.Limit }
+        budget -= r.end-at
+        at = r.end
+        let kind = r.kind
+        if kind == 10 { return move grid }
+        if kind == 47 || kind == 2057 { fail std.Malformed { at } }
+        if kind != 253 && kind != 515 && kind != 516 && kind != 517 && kind != 638 &&
+            kind != 189 && kind != 6 && kind != 214 { continue }
+        let data = b[r.start..r.end]
+        if data.len < 6 { fail std.Malformed { at } }
+        let row = old_u16(data,0)
+        let col = old_u16(data,2)
+        let value = ""
+        if kind == 189 {
+            if data.len < 12 || (data.len-6)%6 != 0 { fail std.Malformed { at } }
+            let n = (data.len-6)/6
+            if col+n-1 != old_u16(data,data.len-2) { fail std.Malformed { at } }
+            for i in 0..n { old_cell(mut grid,row,col+i,biff_rk(old_u32(data,6+i*6))?,mut total)? }
+            continue
+        }
+        if kind == 253 && data.len == 10 {
+            let index = old_u32(data,6)
+            if index >= shared.len() { fail std.Malformed { at } }
+            value = shared[index].clone()
+        } else if kind == 638 && data.len == 10 {
+            value = biff_rk(old_u32(data,6))?
+        } else if kind == 515 && data.len == 14 {
+            value = biff_number(std.f64.from_bits(std.bytes.load_u64_le(data,6)))?
+        } else if kind == 517 && data.len == 8 {
+            value = biff_bool(data[6],data[7])?
+        } else if (kind == 516 || kind == 214) && data.len >= 9 {
+            let pos = BiffCursor { pos:r.start+6,end:r.end }
+            value = pos.string(b)?
+            at = pos.end
+        } else if kind == 6 && data.len >= 22 {
+            if old_u16(data,12) != 65535 {
+                value = biff_number(std.f64.from_bits(std.bytes.load_u64_le(data,6)))?
+            } else if data[6] == 1 || data[6] == 2 {
+                value = biff_bool(data[8],data[6]-1)?
+            } else if data[6] == 0 {
+                let part = biff_record(b,at)?
+                if part.kind != 519 { fail SheetError.Uncached }
+                let pos = BiffCursor { pos:part.start,end:part.end }
+                value = pos.string(b)?
+                at = pos.end
+            } else { fail SheetError.Uncached }
+        } else { fail std.Malformed { at } }
+        old_cell(mut grid,row,col,value,mut total)?
+    }
+    fail std.Malformed { at }
+}
+
+fn legacy_xls(b:[u8],dst:str,sheet:u64) -> Vec<u8>
+    fails { SheetError,SelectionError,std.Malformed,csv.Error,zip.Error } {
+    let at = biff_start(b,0,5)?
+    let sheets:Vec<OldSheet> = []
+    let shared:Vec<str> = []
+    let eof = false
+    let seen = false
+    while at < b.len {
+        let r = biff_record(b,at)?
+        at = r.end
+        if r.kind == 47 || r.kind == 2057 { fail std.Malformed { at } }
+        if r.kind == 10 { eof = true; break }
+        if r.kind == 133 {
+            let raw = b[r.start..r.end]
+            if raw.len < 8 || raw[5] != 0 || raw[6] == 0 || raw[6] > 31 || raw[7] > 1 ||
+                raw.len != 8+raw[6].to_u64()*(1+raw[7].to_u64()) { fail std.Malformed { at } }
+            if sheets.len() >= 512 { fail SheetError.Limit }
+            let name = old_string(raw[8..],raw[7] == 1)?
+            for c in name.chars() { if c < 32 { fail std.Malformed { at } } }
+            sheets.push(OldSheet { name:move name,start:old_u32(raw,0) })
+        } else if r.kind == 252 {
+            if seen || r.start+8 > r.end { fail std.Malformed { at } }
+            seen = true
+            let n = old_u32(b,r.start+4)
+            if n > 500000 || n > old_u32(b,r.start) { fail SheetError.Limit }
+            let pos = BiffCursor { pos:r.start+8,end:r.end }
+            for _ in 0..n { shared.push(pos.string(b)?) }
+            at = pos.end
+        }
+    }
+    if !eof || sheets.is_empty() { fail std.Malformed { at } }
+    if sheet > sheets.len() { fail SelectionError { available:sheets.len() } }
+    if sheet == 0 && sheets.len() > 1 && !has(["json","html","pdf"],dst) { fail SheetError.Multiple }
+    let first = if sheet == 0 { 0u64 } else { sheet-1 }
+    let last = if sheet == 0 { sheets.len() } else { sheet }
+    let out = std.bytes.Bytes.new()
+    let output = if has(["md","ods","xlsx","jsonl"],dst) { "csv" } else { dst }
+    begin_workbook(mut out,output)
+    let budget = b.len
+    let starts:Set<u64> = Set.new()
+    for i in first..last {
+        let offset = sheets[i].start
+        if offset < at || !starts.insert(offset) { fail std.Malformed { at:offset } }
+        let grid = biff_grid(b,offset,shared,mut budget)?
+        emit_worksheet(mut out,grid,sheets[i].name,output,i == first)?
+    }
+    finish_workbook(mut out,output)?
+    if dst == "pdf" { return text_pdf(out.view_of())? }
+    if dst == "ods" { return write_ods(out.view_of(),"csv")? }
+    if dst == "xlsx" { return write_xlsx(out.view_of(),"csv")? }
+    if dst == "md" || dst == "jsonl" { return table(out.view_of(),"csv",dst)? }
+    out.into_vec()
+}

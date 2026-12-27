@@ -1,0 +1,258 @@
+namespace convertsh
+
+// BIFF8 text cells reference shared strings, never formula records. Bounded
+// one-sheet output uses the same selection and cached-value rules as CSV.
+struct XlsTable {
+    width:u64 = 0
+    rows:u64 = 0
+    strings:Vec<str> = []
+    cells:Vec<u32> = []
+}
+
+fn xls_capture(b:[u8],src:str) -> XlsTable fails { csv.Error,std.Malformed,SheetError } {
+    let t = XlsTable {}
+    let index:Map<str,u32> = Map.new()
+    let cursor = csv.Cursor.new(csv.bom_len(b),1)
+    let record = csv.OwnedRecord.new()
+    let options = dialect(src)
+    let bytes = 0u64
+    while cursor.next_record(b,options,mut record)? is .Some(row) {
+        if t.rows == 0 { t.width = row.fields }
+        if row.fields != t.width { fail std.Malformed { at:row.line } }
+        t.rows += 1
+        if t.width > 256 || t.rows > 65536 || t.width*t.rows > 500000 { fail SheetError.Limit }
+        for i in 0..t.width {
+            let text = std.text.from_utf8_slice(record.field(i))?
+            bytes += text.len()
+            if bytes > 16777216 { fail SheetError.Limit }
+            if index.lookup(text) is .Some(slot) { t.cells.push(slot) }
+            else {
+                let slot = t.strings.len().to_u32()
+                index.insert(text.clone(),slot)
+                t.strings.push(text.clone())
+                t.cells.push(slot)
+            }
+        }
+    }
+    if t.width == 0 || t.rows == 0 { fail std.Malformed { at:0 } }
+    move t
+}
+
+fn xls_header(mut out:std.bytes.Bytes,id:u16,n:u16) {
+    out.push_u16_le(id)
+    out.push_u16_le(n)
+}
+
+fn xls_word(mut out:std.bytes.Bytes,id:u16,value:u16) {
+    xls_header(mut out,id,2)
+    out.push_u16_le(value)
+}
+
+fn xls_bof(mut out:std.bytes.Bytes,kind:u16) {
+    xls_header(mut out,0x0809,16)
+    out.push_u16_le(0x0600)
+    out.push_u16_le(kind)
+    out.push_u16_le(0x0dbb)
+    out.push_u16_le(1996)
+    out.push_u32_le(0)
+    out.push_u32_le(6)
+}
+
+fn xls_sst_block(mut out:std.bytes.Bytes,mut block:std.bytes.Bytes) {
+    let kind = if out.is_empty() { 0x00fcu16 } else { 0x003cu16 }
+    xls_header(mut out,kind,block.len().to_u16())
+    out.push_bytes(block.view_of())
+    block.clear()
+}
+
+// SST records have an 8,224-byte payload cap. Split only between whole
+// Unicode scalars. CONTINUE starts with a width byte inside a string, and
+// without one between strings. BIFF length counts UTF-16 code units.
+fn xls_strings(t:XlsTable) -> Vec<u8> fails { std.Malformed,SheetError } {
+    let out = std.bytes.Bytes.new()
+    let block = std.bytes.Bytes.new()
+    block.push_u32_le(t.cells.len().to_u32())
+    block.push_u32_le(t.strings.len().to_u32())
+    for text in t.strings {
+        let count = 0u64
+        let wide = false
+        for c in text.chars() {
+            if (c < 32 && c != 9 && c != 10 && c != 13) || c == 65534 || c == 65535 {
+                fail std.Malformed { at:count }
+            }
+            if c > 255 { wide = true }
+            count += if c > 65535 { 2u64 } else { 1u64 }
+            if count > 32767 { fail SheetError.Limit }
+        }
+        if block.len()+7 > 8224 { xls_sst_block(mut out,mut block) }
+        let flag = if wide { 1u8 } else { 0u8 }
+        block.push_u16_le(count.to_u16())
+        block.push_byte(flag)
+        for c in text.chars() {
+            let need = if c > 65535 { 4u64 } else if wide { 2u64 } else { 1u64 }
+            if block.len()+need > 8224 {
+                xls_sst_block(mut out,mut block)
+                block.push_byte(flag)
+            }
+            if c > 65535 {
+                let value = c-65536
+                block.push_u16_le((0xd800+value/1024).to_u16())
+                block.push_u16_le((0xdc00+value%1024).to_u16())
+            } else if wide { block.push_u16_le(c.to_u16()) }
+            else { block.push_byte(c.to_u8()) }
+        }
+        if out.len()+block.len()+t.cells.len()*14 > 8388608 { fail SheetError.Limit }
+    }
+    xls_sst_block(mut out,mut block)
+    out.into_vec()
+}
+
+fn xls_globals(mut out:std.bytes.Bytes,sst:[u8]) {
+    xls_bof(mut out,5)
+    xls_word(mut out,0x0042,1200) // CODEPAGE Unicode
+    xls_word(mut out,0x013d,1) // TABID
+    xls_header(mut out,0x003d,18) // WINDOW1
+    for v in [0u16,0,16000,10800,56,0,0,1,600] { out.push_u16_le(v) }
+    xls_word(mut out,0x0022,0) // DATEMODE
+    xls_header(mut out,0x0031,21) // FONT Arial 10pt
+    for v in [200u16,0,0x7fff,400,0] { out.push_u16_le(v) }
+    out.push_bytes(b"\x00\x00\x01\x00\x05\x00Arial")
+    // The default cell XF occupies slot 15 following the built-in style XFs.
+    for i in 0u64..16 {
+        xls_header(mut out,0x00e0,20)
+        out.push_u32_le(0)
+        out.push_u16_le(if i < 15 { 0xfff5 } else { 1 })
+        out.push_u16_le(0x0020)
+        out.push_u16_le(if i < 15 { 0xf400 } else { 0xf800 })
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        out.push_u16_le(0x20c0)
+    }
+    xls_header(mut out,0x0293,4) // STYLE Normal
+    out.push_u16_le(0x8000)
+    out.push_u16_le(0xff00)
+    // Absolute worksheet BOF offset follows this 18-byte BOUNDSHEET, SST
+    // (including all continuation headers), and the 4-byte globals EOF.
+    let start = out.len()+18+sst.len+4
+    xls_header(mut out,0x0085,14)
+    out.push_u32_le(start.to_u32())
+    out.push_bytes(b"\x00\x00\x06\x00Sheet1")
+    out.push_bytes(sst)
+    xls_header(mut out,10,0)
+}
+
+fn xls_sheet(mut out:std.bytes.Bytes,t:XlsTable) {
+    xls_bof(mut out,16)
+    xls_header(mut out,0x0200,14) // DIMENSIONS, last row/column exclusive
+    out.push_u32_le(0)
+    out.push_u32_le(t.rows.to_u32())
+    out.push_u16_le(0)
+    out.push_u16_le(t.width.to_u16())
+    out.push_u16_le(0)
+    let first = 0u64
+    while first < t.rows {
+        let last = std.num.min(first+32,t.rows)
+        for i in first..last {
+            xls_header(mut out,0x0208,16) // ROW
+            out.push_u16_le(i.to_u16())
+            out.push_u16_le(0)
+            out.push_u16_le(t.width.to_u16())
+            out.push_u16_le(255)
+            out.push_u32_le(0)
+            out.push_u32_le(0x000f0100)
+        }
+        for i in first..last {
+            for j in 0..t.width {
+                xls_header(mut out,0x00fd,10) // LABELSST
+                out.push_u16_le(i.to_u16())
+                out.push_u16_le(j.to_u16())
+                out.push_u16_le(15)
+                out.push_u32_le(t.cells[i*t.width+j])
+            }
+        }
+        first = last
+    }
+    xls_header(mut out,0x023e,18) // WINDOW2
+    for v in [0x02b6u16,0,0,64,0,0,0,0,0] { out.push_u16_le(v) }
+    xls_header(mut out,10,0)
+}
+
+fn xls_directory(mut out:std.bytes.Bytes,name:str,root:bool,length:u64) {
+    for c in name.chars() { out.push_u16_le(c.to_u16()) }
+    for _ in name.len()..32 { out.push_u16_le(0) }
+    out.push_u16_le((2*name.len()+2).to_u16())
+    out.push_byte(if root { 5 } else { 2 })
+    out.push_byte(1)
+    out.push_u32_le(0xffffffff)
+    out.push_u32_le(0xffffffff)
+    out.push_u32_le(if root { 1 } else { 0xffffffff })
+    if root { out.push_bytes(b"\x20\x08\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46") }
+    else { for _ in 0..16 { out.push_byte(0) } }
+    for _ in 0..20 { out.push_byte(0) }
+    out.push_u32_le(if root { 0xfffffffe } else { 1 })
+    out.push_u32_le(length.to_u32())
+    out.push_u32_le(0)
+}
+
+// CFB v3. Sector 0 holds the directory, then contiguous Workbook sectors,
+// FAT sectors and, if more than 109 FAT entries, one DIFAT sector. Padding
+// the stream to 4 KiB keeps even the smallest workbook out of the mini-FAT.
+fn xls_package(stream:[u8]) -> Vec<u8> fails { SheetError } {
+    let length = std.num.max(4096,stream.len)
+    let count = (length+511)/512
+    let base = 1+count
+    let extra = if base > 109*127 { 1u64 } else { 0u64 }
+    let fat = (base+extra+126)/127
+    let total = base+fat+extra
+    if (total+1)*512 > 8388608 { fail SheetError.Limit }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    for _ in 0..16 { out.push_byte(0) }
+    for v in [62u16,3,0xfffe,9,6,0,0,0] { out.push_u16_le(v) }
+    out.push_u32_le(0)
+    out.push_u32_le(fat.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(4096)
+    out.push_u32_le(0xfffffffe)
+    out.push_u32_le(0)
+    out.push_u32_le(if extra == 0 { 0xfffffffe } else { (base+fat).to_u32() })
+    out.push_u32_le(extra.to_u32())
+    for i in 0u64..109 {
+        out.push_u32_le(if i < fat { (base+i).to_u32() } else { 0xffffffff })
+    }
+    xls_directory(mut out,"Root Entry",true,0)
+    xls_directory(mut out,"Workbook",false,length)
+    for _ in 0..256 { out.push_byte(0) }
+    out.push_bytes(stream)
+    for _ in stream.len..count*512 { out.push_byte(0) }
+    for i in 0..fat*128 {
+        let next = if i == 0 || i == count { 0xfffffffeu32 }
+            else if i < count { (i+1).to_u32() }
+            else if i < base+fat { 0xfffffffdu32 }
+            else if i < total { 0xfffffffcu32 }
+            else { 0xffffffffu32 }
+        out.push_u32_le(next)
+    }
+    if extra != 0 {
+        for i in 109u64..236 { out.push_u32_le(if i < fat { (base+i).to_u32() } else { 0xffffffff }) }
+        out.push_u32_le(0xfffffffe)
+    }
+    out.into_vec()
+}
+
+fn xls_table(data:[u8],src:str) -> Vec<u8> fails { csv.Error,std.Malformed,SheetError } {
+    let t = xls_capture(data,src)?
+    let sst = xls_strings(t)?
+    let out = std.bytes.Bytes.new()
+    xls_globals(mut out,sst.view_of())
+    xls_sheet(mut out,t)
+    xls_package(out.view_of())?
+}
+
+fn write_xls(b:[u8],src:str,sheet:u64) -> Vec<u8>
+    fails { csv.Error,std.Malformed,SheetError,SelectionError,xml.Error,zip.Error } {
+    if src == "csv" || src == "tsv" { return xls_table(b,src)? }
+    let data = if src == "xlsx" { read_xlsx(b,"csv",sheet)? } else { read_ods(b,"csv",sheet)? }
+    xls_table(data.view_of(),"csv")?
+}

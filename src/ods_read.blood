@@ -165,7 +165,7 @@ fn read_ods(data: [u8],dst: str,sheet: u64) -> Vec<u8>
         count += 1
         if count > 4095 { fail SheetError.Limit }
         if sheet != 0 && count != sheet { continue }
-        if sheet == 0 && count > 1 && !has(["json","html"],dst) { fail SheetError.Multiple }
+        if sheet == 0 && count > 1 && !has(["json","html","pdf"],dst) { fail SheetError.Multiple }
         let grid = if open { ods_grid(mut p)? } else { Grid { rows:[], width:0 } }
         emit_worksheet(mut out,grid,name,dst,sheet != 0 || count == 1)?
     }

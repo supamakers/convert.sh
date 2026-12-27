@@ -14,7 +14,7 @@ fn stream_mkv(input: std.os.Fd,output: std.os.Fd,length: u64,dst: str)
         return indexed_aac(input,output,a,spans.view_of(),dst)?
     }
     let (h264,idx) = mkvread.finish_video(move scan)?
-    if dst == "mp4" { return stream_mp4(input,output,idx,h264)? }
+    if dst == "mp4" || dst == "mov" { return stream_mp4(input,output,idx,h264,dst)? }
     if dst == "hevc" && idx.movie.hevc_tag == "" { fail std.Malformed { at: 0 } }
     if dst == "y4m" && idx.movie.audio.is_some() {
         fail mkvread.Error { at:0,reason:"Y4M cannot preserve audio. Choose MP4." }
@@ -50,7 +50,7 @@ fn stream_mkv(input: std.os.Fd,output: std.os.Fd,length: u64,dst: str)
 
 /// Prepare a fast-start movie without retaining packet payloads. FFV1
 /// needs a sizing encode before the final pass through the same frames.
-fn stream_mp4(input: std.os.Fd,output: std.os.Fd,idx: mp4read.PacketIndex,h264: bool)
+fn stream_mp4(input: std.os.Fd,output: std.os.Fd,idx: mp4read.PacketIndex,h264: bool,dst:str)
     needs { std.sys.Fs } fails { std.sys.IoError,mp4write.Error,ffv1.Error,avcenc.Error,std.Malformed } {
     let m = idx.movie
     let hevc = m.hevc_tag != ""
@@ -94,7 +94,10 @@ fn stream_mp4(input: std.os.Fd,output: std.os.Fd,idx: mp4read.PacketIndex,h264: 
         }
     }
     let plan = mp4write.movie_plan(m,config.view_of(),sizes.view_of(),keys.view_of(),idx.sound.view_of())?
-    std.sys.Fs.write_all(output,plan.head.view_of())?
+    if dst == "mov" {
+        let head = mp4write.quicktime_head(plan.head.view_of())?
+        std.sys.Fs.write_all(output,head.view_of())?
+    } else { std.sys.Fs.write_all(output,plan.head.view_of())? }
     if h264 || hevc {
         for run in plan.runs {
             for i in run.first..run.first+run.count {

@@ -1,0 +1,162 @@
+namespace convertsh
+
+/// Use the same member checks for audio extracted from AVI, FLV and ASF.
+/// Raw PCM stays little endian and compressed MP3 frames stay untouched.
+fn container_sound(data:[u8],tag:u64,rate:u64,channels:u64,bits:u64,block:u64,dst:str)
+    -> Vec<u8> fails { std.Malformed,mp3file.Error } {
+    if data.len == 0 || data.len > 67108864 { fail std.Malformed { at:0 } }
+    if dst == "mp3" && tag == 0x55 {
+        let layout = mp3file.begin(data)?
+        layout.inspect(data[layout.start..],true)?
+        let _ = layout.finish()?
+        if layout.end != data.len { fail std.Malformed { at:layout.end } }
+        return std.slice.to_vec(data)
+    }
+    if dst != "wav" || tag != 1 || (bits != 16 && bits != 24) || block != channels*(bits/8) ||
+        rate > 384000 || channels > 2 || data.len+44+data.len%2 > 67108864 { fail std.Malformed { at:0 } }
+    let s = pcm_span(rate.to_u32(),channels.to_u16(),bits.to_u16(),0,data.len)?
+    let out = pcm_header(s,"wav")?
+    out.push_bytes(data)
+    if data.len%2 != 0 { out.push_byte(0) }
+    out.into_vec()
+}
+
+fn avi_raw(b:[u8],v:avi.Video) -> Vec<u8> fails { image.Error,std.Malformed } {
+    let w = v.width
+    let h = v.height
+    let size = w*h*3/2
+    let n = v.chunks.len()
+    if n == 0 || n > 10000 || (w|h)%2 != 0 || w > 4096 || h > 4096 ||
+        n*(6+size)+128 > 67108864 || v.scale == 0 || v.rate == 0 ||
+        !has(["I420","IYUV","YV12","MJPG","JPEG"],v.codec) { fail std.Malformed { at:0 } }
+    let r = rate_for_duration((1000000000*v.scale+v.rate/2)/v.rate)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("YUV4MPEG2 W$w H$h F${r.num}:${r.den} Ip A1:1 C420jpeg\n")
+    let last:Vec<u8> = []
+    for c in v.chunks {
+        let packet = b[c.at..c.at+c.size]
+        if c.size == 0 {
+            if last.is_empty() { fail std.Malformed { at:c.at } }
+        } else if v.codec == "MJPG" || v.codec == "JPEG" {
+            let img = image.decode(packet,image.Caps { max_pixels:w*h })?
+            if img.w.to_u64() != w || img.h.to_u64() != h { fail std.Malformed { at:c.at } }
+            last = motion_planes(img)
+        } else {
+            if c.size != size { fail std.Malformed { at:c.at } }
+            if v.codec == "YV12" {
+                last = std.slice.to_vec(packet[..w*h])
+                last.push_bytes(packet[w*h*5/4..])
+                last.push_bytes(packet[w*h..w*h*5/4])
+            } else { last = std.slice.to_vec(packet) }
+        }
+        out.push_str("FRAME\n")
+        out.push_bytes(last.view_of())
+    }
+    out.into_vec()
+}
+
+fn avi_convert(b:[u8],src:str,dst:str) -> Vec<u8>
+    fails { avi.Error,ffv1.Error,image.Error,std.Malformed,mp3file.Error,avcenc.Error,mp4write.Error,mp4read.Error,TransportError } {
+    if src == "mp4" || src == "mov" { return avi_from_movie(b)? }
+    if src == "y4m" {
+        let m = y4m_header(b)?
+        let (stride,n) = raw_frames(b,m)?
+        if b.len+n*24+8192 > 67108864 { fail std.Malformed { at:n } }
+        let frames:Vec<avi.Frame> = []
+        for i in 0..n {
+            let at = m.start+i*stride
+            frames.push(avi.Frame { key:true,data:std.slice.to_vec(b[at+6..at+stride]) })
+        }
+        return avi.write(avi.VideoOut { codec:"I420",width:m.size.width,height:m.size.height,
+            scale:m.rate.den,rate:m.rate.num,frames:move frames },.None)?
+    }
+    if b.len < 12 || std.bytes.load_u32_le(b,4).to_u64()+8 != b.len { fail std.Malformed { at:4 } }
+    let movie = avi.read(b)?
+    if dst == "mp3" || dst == "wav" {
+        let .Some(a) = movie.audio else { fail std.Malformed { at:0 } }
+        avi_check(a.chunks.view_of(),b.len)?
+        let joined = avi.joined(b,a.chunks.view_of())
+        return container_sound(joined.view_of(),a.tag,a.rate,a.channels,a.bits,a.block,dst)?
+    }
+    let .Some(v) = movie.video else { fail std.Malformed { at:0 } }
+    avi_check(v.chunks.view_of(),b.len)?
+    if dst == "mp4" && has(["H264","X264","AVC1"],v.codec) { return avi_avc_mp4(b,v)? }
+    if dst == "h264" {
+        if !has(["H264","X264","AVC1"],v.codec) { fail std.Malformed { at:0 } }
+        let data = avi.joined(b,v.chunks.view_of())
+        if data.len() < 8 || std.bytes.find(data.view_of(),0,data.len(),b"\x00\x00\x01") > 1 { fail std.Malformed { at:0 } }
+        let picture = false
+        let marks = ts_in_nals(data.view_of())
+        for i in 0..marks.len()/2 {
+            let k = data[marks[i*2]] & 31
+            if k == 1 || k == 5 { picture = true }
+        }
+        if !picture { fail std.Malformed { at:0 } }
+        return move data
+    }
+    let raw = avi_raw(b,v)?
+    if dst == "y4m" { return move raw }
+    y4m_mp4(raw.view_of(),.None)?
+}
+
+/// A RIFF index may point at overlapping payloads. Bound the sum of all
+/// indexed sizes before allowing any copy or decode of the stream.
+fn avi_check(chunks:[avi.Span],size:u64) fails { std.Malformed } {
+    if chunks.len > 250000 { fail std.Malformed { at:0 } }
+    let prev = 0u64
+    for c in chunks {
+        if c.at < prev || c.at+c.size > size { fail std.Malformed { at:c.at } }
+        prev = c.at+c.size
+    }
+}
+
+/// AVI has no composition timestamps. Only remux AVC when decode and
+/// presentation order match. Feed the same per-picture SPS/PPS validation
+/// and MP4 writer used for transport streams.
+fn avi_avc_mp4(b:[u8],v:avi.Video) -> Vec<u8>
+    fails { std.Malformed,TransportError,mp4write.Error,mp4read.Error } {
+    let r = rate_for_duration((1000000000*v.scale+v.rate/2)/v.rate)?
+    let track = TransportTrack { kind:27 }
+    if v.chunks.len() > 100000 { fail std.Malformed { at:0 } }
+    for i in 0..v.chunks.len() {
+        let c = v.chunks[i]
+        let data = b[c.at..c.at+c.size]
+        let marks = ts_in_nals(data)
+        for k in 0..marks.len()/2 {
+            let nal = data[marks[k*2]..marks[k*2+1]]
+            let kind = nal[0]&31
+            if kind == 1 || kind == 5 {
+                let bits = TsInBits { data:ts_in_rbsp(nal),pos:0 }
+                let _ = bits.ue()?
+                let slice = bits.ue()?
+                if slice > 9 || slice%5 == 1 { fail std.Malformed { at:c.at } }
+            }
+        }
+        let time = r.time(i,90000)
+        track.units.push(TsInUnit { pts:.Some(time),dts:.Some(time),data:std.slice.to_vec(data) })
+    }
+    transport_mp4(track,TransportTrack {})?
+}
+
+fn avi_from_movie(b:[u8]) -> Vec<u8>
+    fails { avi.Error,std.Malformed,mp4read.Error,TransportError } {
+    let movie = mp4read.video_only(b)?
+    let rate = rate_for_duration(movie.frame_ns)?
+    let slots = display_slots(movie,rate)?
+    if movie.rotation != 0 || !movie.hevc_tag.is_empty() || slots.len() > 100000 { fail std.Malformed { at:0 } }
+    let prefix = std.bytes.Bytes.new()
+    let _ = flash_config(movie.config.view_of(),mut prefix)?
+    let frames:Vec<avi.Frame> = []
+    let bytes = 8192u64
+    for i in 0..slots.len() {
+        if slots[i] != i { fail std.Malformed { at:i } }
+        let raw = std.bytes.Bytes.new()
+        if i == 0 { raw.push_bytes(prefix.view_of()) }
+        let key = flash_nals(movie.packets[i].view_of(),mut raw,true)?
+        bytes += raw.len()+25
+        if bytes > 67108864 || (i == 0 && !key) { fail std.Malformed { at:i } }
+        frames.push(avi.Frame { key,data:raw.into_vec() })
+    }
+    avi.write(avi.VideoOut { codec:"H264",width:movie.width,height:movie.height,
+        scale:rate.den,rate:rate.num,frames:move frames },.None)?
+}

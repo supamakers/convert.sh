@@ -1,0 +1,283 @@
+namespace convertsh
+
+/// A memory-only FLV reader. Tag sizes are checked in both directions.
+/// Keep decode and presentation clocks separate for reordered pictures.
+struct FlashTrack {
+    config:Vec<u8> = []
+    packets:Vec<Vec<u8>> = []
+    stamps:Vec<u64> = []
+    bytes:u64 = 0
+}
+
+fn FlashTrack.add(mut t:FlashTrack,payload:[u8],ms:u64) fails { std.Malformed } {
+    if payload.len == 0 || t.packets.len() >= 250000 { fail std.Malformed { at:ms } }
+    t.packets.push(std.slice.to_vec(payload))
+    t.stamps.push(ms)
+    t.bytes += payload.len
+}
+
+fn flash_config(cfg:[u8],mut raw:std.bytes.Bytes) -> TsInSps fails { std.Malformed,TransportError } {
+    if cfg.len < 11 || cfg[0] != 1 || (cfg[4]&3) != 3 || (cfg[5]&31) != 1 { fail std.Malformed { at:0 } }
+    let n = std.bytes.load_u16_be(cfg,6).to_u64()
+    if n < 4 || n+11 > cfg.len || (cfg[8]&31) != 7 || cfg[n+8] != 1 { fail std.Malformed { at:8 } }
+    let p = std.bytes.load_u16_be(cfg,n+9).to_u64()
+    if p == 0 || n+11+p > cfg.len || (cfg[n+11]&31) != 8 { fail std.Malformed { at:n+11 } }
+    raw.push_u32_be(1)
+    raw.push_bytes(cfg[8..8+n])
+    raw.push_u32_be(1)
+    raw.push_bytes(cfg[n+11..n+11+p])
+    ts_in_sps(cfg[8..8+n])?
+}
+
+fn flash_nals(data:[u8],mut out:std.bytes.Bytes,write:bool) -> bool fails { std.Malformed } {
+    let at = 0u64
+    let key = false
+    let picture = false
+    while at < data.len {
+        if data.len-at < 5 { fail std.Malformed { at } }
+        let size = std.bytes.load_u32_be(data,at).to_u64()
+        at += 4
+        if size == 0 || size > data.len-at || data[at] >= 128 { fail std.Malformed { at } }
+        let kind = data[at]&31
+        if kind == 5 { key = true }
+        if kind == 1 || kind == 5 { picture = true }
+        if write {
+            out.push_u32_be(1)
+            out.push_bytes(data[at..at+size])
+        }
+        at += size
+    }
+    if !picture { fail std.Malformed { at } }
+    key
+}
+
+fn flash_clock(times:[u64],first:u64,last:u64) -> Rate fails { std.Malformed } {
+    if times.len < 2 || times.len > 100000 { fail std.Malformed { at:0 } }
+    for tolerance in [0u64,1u64] {
+        for den in [1u64,1001u64] {
+            for fps in 1u64..121 {
+                let rate = Rate { num:if den == 1 { fps } else { fps*1000 },den }
+                let span = rate.time(times.len-1,1000)
+                if last > first+span+tolerance || first+span > last+tolerance { continue }
+                let seen = Vec.filled<bool>(times.len,false)
+                let valid = true
+                for t in times {
+                    let slot = ((t-first)*rate.num+500*den)/(1000*den)
+                    let expected = first+rate.time(slot,1000)
+                    if slot >= times.len || seen[slot] || expected > t+tolerance || t > expected+tolerance {
+                        valid = false
+                        break
+                    }
+                    seen[slot] = true
+                }
+                if valid { return rate }
+            }
+        }
+    }
+    fail std.Malformed { at:first }
+}
+
+fn flash_aac(move a:FlashTrack,start:u64) -> mp4read.Audio fails { std.Malformed,mp4read.Error } {
+    let rates = [96000u64,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350]
+    if a.config.len() < 2 || a.stamps.is_empty() { fail std.Malformed { at:0 } }
+    let bits = std.bytes.load_u16_be(a.config.view_of(),0)
+    let index = ((bits>>7)&15).to_u64()
+    let channels = ((bits>>3)&15).to_u64()
+    if bits>>11 != 2 || index >= rates.len() || channels == 0 || channels > 2 { fail std.Malformed { at:0 } }
+    let rate = rates[index]
+    let first = a.stamps[0]
+    for i in 0..a.stamps.len() {
+        let nominal = (i*1024000+rate/2)/rate
+        if a.stamps[i] > first+nominal+1 || first+nominal > a.stamps[i]+1 { fail std.Malformed { at:i } }
+        a.stamps[i] = nominal
+    }
+    let diff = (std.num.max(first,start)-std.num.min(first,start))*1000000
+    if diff > 60000000000 { fail std.Malformed { at:first } }
+    let track = mp4read.Audio { config:move a.config,rate,channels,packets:move a.packets,times_ms:move a.stamps,
+        delay_ns:if first < start { diff } else { 0 },wait_ns:if first > start { diff } else { 0 },padding_ns:0 }
+    let _ = mp4read.write_adts(track)?
+    move track
+}
+
+fn flash_read(b:[u8],dst:str) -> Vec<u8> fails { std.Malformed,mp4read.Error,mp4write.Error,mp3file.Error,TransportError } {
+    if b.len < 13 || !std.bytes.eq(b[..4],b"FLV\x01") || b[4]&250 != 0 { fail std.Malformed { at:0 } }
+    let at = std.bytes.load_u32_be(b,5).to_u64()
+    if at < 9 || at+4 > b.len || std.bytes.load_u32_be(b,at) != 0 { fail std.Malformed { at } }
+    at += 4
+    let v = FlashTrack {}
+    let a = FlashTrack {}
+    let first = 0x1ffffffffu64
+    let last = 0u64
+    let mp3 = std.bytes.Bytes.new()
+    let ended = false
+    while at < b.len {
+        if b.len-at < 15 { fail std.Malformed { at } }
+        let size = (std.bytes.load_u32_be(b,at)&0xffffff).to_u64()
+        let ms = ((std.bytes.load_u32_be(b,at+4)>>8) | (b[at+7].to_u32()<<24)).to_u64()
+        let kind = b[at]
+        if size == 0 || size > b.len-at-15 || (std.bytes.load_u32_be(b,at+7)&0xffffff) != 0 ||
+            std.bytes.load_u32_be(b,at+11+size).to_u64() != size+11 { fail std.Malformed { at } }
+        let d = b[at+11..at+11+size]
+        at += size+15
+        if kind == 18 { continue }
+        if kind != 8 && kind != 9 { fail std.Malformed { at } }
+        if kind == 8 && dst != "h264" {
+            if d[0]>>4 == 2 && dst == "mp3" && size > 1 { mp3.push_bytes(d[1..]); continue }
+            if d[0]>>4 != 10 || size < 3 || dst == "mp3" { fail std.Malformed { at } }
+            if d[1] == 0 && a.config.is_empty() { a.config = std.slice.to_vec(d[2..]) }
+            else if d[1] == 1 && !a.config.is_empty() { a.add(d[2..],ms)? }
+            else { fail std.Malformed { at } }
+        }
+        if kind == 9 && (dst == "h264" || dst == "mp4") {
+            if ended || size < 5 || (d[0] != 0x17 && d[0] != 0x27) { fail std.Malformed { at } }
+            if d[1] == 2 && size == 5 { ended = true; continue }
+            if d[1] == 0 && size > 5 && v.config.is_empty() { v.config = std.slice.to_vec(d[5..]); continue }
+            if d[1] != 1 || v.config.is_empty() { fail std.Malformed { at } }
+            let shift = (std.bytes.load_u32_be(d,1)&0xffffff).to_u64()
+            let pts = ms+shift
+            if shift >= 0x800000 {
+                if pts < 0x1000000 { fail std.Malformed { at } }
+                pts -= 0x1000000
+            }
+            v.add(d[5..],pts)?
+            first = std.num.min(first,pts)
+            last = std.num.max(last,pts)
+        }
+    }
+    if dst == "mp3" { return container_sound(mp3.view_of(),0x55,0,0,0,0,dst)? }
+    if aac_target(dst) {
+        if a.stamps.is_empty() { fail std.Malformed { at:0 } }
+        let start = a.stamps[0]
+        return wrap_aac(flash_aac(move a,start)?,dst)?
+    }
+    if v.packets.is_empty() { fail std.Malformed { at:0 } }
+    let raw = std.bytes.Bytes.new()
+    let info = flash_config(v.config.view_of(),mut raw)?
+    for i in 0..v.packets.len() {
+        let key = flash_nals(v.packets[i].view_of(),mut raw,dst == "h264")?
+        if i == 0 && !key { fail std.Malformed { at:0 } }
+    }
+    if dst == "h264" { return raw.into_vec() }
+    let rate = flash_clock(v.stamps.view_of(),first,last)?
+    for i in 0..v.stamps.len() {
+        let slot = ((v.stamps[i]-first)*rate.num+500*rate.den)/(1000*rate.den)
+        v.stamps[i] = rate.time(slot,1000)
+    }
+    let audio:Option<mp4read.Audio> = if a.packets.is_empty() { .None } else { .Some(flash_aac(move a,first)?) }
+    mp4write.mux(info.width,info.height,v.config.view_of(),v.packets.view_of(),v.stamps.view_of(),rate.time(1,1000000000),audio)?
+}
+
+fn flash_push(mut out:Vec<u8>,tag:Vec<u8>) fails { std.Malformed } {
+    if tag.len() > 67108864-out.len() { fail std.Malformed { at:out.len() } }
+    out.push_bytes(tag.view_of())
+}
+
+/// Interleave by decode time, preserving the composition offset and AAC
+/// priming offset on one nonnegative millisecond clock.
+fn flash_write(move movie:mp4read.Movie) -> Vec<u8> fails { std.Malformed,flv.Error,TransportError } {
+    if movie.rotation != 0 || !movie.hevc_tag.is_empty() { fail std.Malformed { at:0 } }
+    let has_video = !movie.packets.is_empty()
+    let rate = if has_video { rate_for_duration(movie.frame_ns)? } else { Rate { num:1,den:1 } }
+    let slots = display_slots(movie,rate)?
+    let shift = 0u64
+    let bytes = 0u64
+    let video:Option<flv.Video> = .None
+    let sound:Option<flv.Sound> = .None
+    let scratch = std.bytes.Bytes.new()
+    if has_video {
+        let _ = flash_config(movie.config.view_of(),mut scratch)?
+        for i in 0..slots.len() {
+            bytes += movie.packets[i].len()
+            if i > slots[i] { shift = std.num.max(shift,rate.time(i,1000)-movie.times_ms[i]) }
+        }
+        video = .Some(flv.Video { codec:.Avc,width:movie.width,height:movie.height,
+            rate:rate.num.to_f64()/rate.den.to_f64(),bytes,packets:slots.len(),level:0,config:movie.config.len() })
+    }
+    let mp4read.Movie { config,packets,times_ms,audio,.. } = move movie
+    let delay = 0u64
+    let hz = 1u64
+    let channels = 0u64
+    let asc:Vec<u8> = []
+    let frames:Vec<Vec<u8>> = []
+    if move audio is .Some(a) {
+        let _ = transport_aac(a)?
+        if a.delay_ns > 60000000000 || a.wait_ns != 0 { fail std.Malformed { at:0 } }
+        if has_video { delay = (a.delay_ns+500000)/1000000 }
+        shift = std.num.max(shift,delay)
+        hz = a.rate
+        channels = a.channels
+        frames = move a.packets
+        asc = move a.config
+        bytes = 0
+        for frame in frames { bytes += frame.len() }
+        sound = .Some(flv.Sound { codec:.Aac,rate:hz,channels,bytes,packets:frames.len(),config:asc.len() })
+    }
+    let ms = std.num.max(shift+rate.time(packets.len(),1000),shift-delay+(frames.len()*1024000+hz/2)/hz)
+    let out = flv.head(flv.Meta { video,sound,ms })?
+    if has_video { flash_push(mut out,flv.config_tag(.Avc,config.view_of())?)? }
+    if !asc.is_empty() { flash_push(mut out,flv.config_tag(.Aac,asc.view_of())?)? }
+    let j = 0u64
+    for i in 0..packets.len()+1 {
+        let dts = rate.time(i,1000)
+        while j < frames.len() {
+            let t = shift-delay+(j*1024000+hz/2)/hz
+            if i < packets.len() && t >= dts { break }
+            flash_push(mut out,flv.sound_packet_tag(.Aac,hz,channels,t,frames[j].view_of())?)?
+            j += 1
+        }
+        if i < packets.len() {
+            let key = flash_nals(packets[i].view_of(),mut scratch,false)?
+            let delta = (shift+times_ms[i]).to_i64()-dts.to_i64()
+            flash_push(mut out,flv.picture_tag(.Avc,key,dts,delta,packets[i].view_of())?)?
+        }
+    }
+    if has_video { flash_push(mut out,flv.end_tag(.Avc,ms)?)? }
+    move out
+}
+
+fn flash_convert(b:[u8],src:str,dst:str) -> Vec<u8>
+    fails { std.Malformed,mp4read.Error,mp4write.Error,mp3file.Error,TransportError,flv.Error,avcenc.Error,ffv1.Error } {
+    if src == "mp3" { return flash_mp3(b)? }
+    let output = if src == "flv" { flash_read(b,dst)? }
+    else if src == "y4m" { flash_write(mp4read.parse(y4m_mp4(b,.None)?.view_of())?)? }
+    else if aac_target(src) {
+        let a = if src == "aac" { mp4read.read_adts(b)? } else { mp4read.extract_audio(b)? }
+        flash_write(mp4read.Movie { width:0,height:0,config:[],packets:[],times_ms:[],frame_ns:0,audio:.Some(move a) })?
+    } else { flash_write(mp4read.parse(b)?)? }
+    if output.len() > 67108864 { fail std.Malformed { at:output.len() } }
+    move output
+}
+
+/// Keep only actual Layer III frames. The MP3 layout reader has already
+/// validated the stream, including rate, channel count and Xing length.
+/// Free-format packets have no explicit bitrate and are not supported here.
+fn flash_mp3(b:[u8]) -> Vec<u8> fails { mp3file.Error,std.Malformed,flv.Error } {
+    let layout = mp3file.begin(b)?
+    layout.inspect(b[layout.start..],true)?
+    let _ = layout.finish()?
+    let rate = layout.rate().to_u64()
+    let channels = layout.channels().to_u64()
+    let samples = if rate >= 32000 { 1152u64 } else { 576u64 }
+    let high = [0u64,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0]
+    let low = [0u64,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0]
+    let positions:Vec<u64> = []
+    let at = layout.start
+    while at < layout.end {
+        if at+4 > layout.end || positions.len() >= 250000 { fail std.Malformed { at } }
+        positions.push(at)
+        let index = (b[at+2]>>4).to_u64()
+        let bitrate = if samples == 1152 { high[index] } else { low[index] }
+        if bitrate == 0 { fail std.Malformed { at } }
+        at += samples*125*bitrate/rate+((b[at+2]>>1)&1).to_u64()
+    }
+    if at != layout.end { fail std.Malformed { at } }
+    let n = positions.len()
+    positions.push(at)
+    let sound = flv.Sound { codec:.Mp3,rate,channels,bytes:layout.end-layout.start,packets:n,config:0 }
+    let out = flv.head(flv.Meta { sound:.Some(sound),video:.None,ms:(n*samples*1000+rate/2)/rate })?
+    for i in 0..n {
+        let t = (i*samples*1000+rate/2)/rate
+        flash_push(mut out,flv.sound_packet_tag(.Mp3,rate,channels,t,b[positions[i]..positions[i+1]])?)?
+    }
+    move out
+}

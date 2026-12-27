@@ -1,0 +1,132 @@
+// Adapted from Bloodmpeg app/enc_ogg.blood and app/enc_vorbis.blood. See vendor/README.md.
+/// Vorbis packets as an Ogg file with one stream.
+///
+/// The first header has a page of its own and sound starts on a new page, as the Vorbis specification asks.
+/// A page ends after a second of sound or 60 kB. The position of the last page is the length of the sound,
+/// which cuts the last packet.
+namespace convertsh
+
+const ENC_OGG_BODY: u64 = 60000
+/// The position of a page on which no packet ends.
+const ENC_OGG_NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
+
+priv struct EncOgg {
+    out: Vec<u8> = []
+    table: Vec<u32>
+    serial: u32
+    sequence: u32 = 0
+    laces: Vec<u8> = []
+    body: Vec<u8> = []
+    /// Whether the page starts inside a packet.
+    inside: bool = false
+    position: u64 = 0xFFFFFFFFFFFFFFFF
+}
+
+/// The table for the checksum of Ogg: the polynomial of Ethernet without any reflection.
+priv fn enc_ogg_table() -> Vec<u32> {
+    let table: Vec<u32> = Vec.with_capacity(256)
+    for byte in 0..256u64 {
+        let sum = byte << 24
+        for _ in 0..8u64 { sum = (sum << 1 ^ (if sum >> 31 == 1 { 0x04C11DB7 } else { 0 })) & 0xFFFFFFFF }
+        table.push(sum.to_u32())
+    }
+    table
+}
+
+priv fn enc_ogg_sum(table: [u32], data: [u8]) -> u32 {
+    let sum: u32 = 0
+    for byte in data { sum = (sum & 0xFFFFFF) << 8 ^ table[(sum >> 24 ^ byte.to_u32()).to_u64()] }
+    sum
+}
+
+/// Writes the page out. `flags`: 2 for the first page, 4 for the last one. `inside` says that its last
+/// packet goes on.
+priv fn EncOgg.page(mut w: EncOgg, flags: u8, inside: bool) {
+    let at = w.out.len()
+    w.out.push_bytes([0x4F, 0x67, 0x67, 0x53, 0, flags | (if w.inside { 1 } else { 0 })])
+    w.out.push_u32_le((w.position & 0xFFFFFFFF).to_u32())
+    w.out.push_u32_le((w.position >> 32).to_u32())
+    w.out.push_u32_le(w.serial)
+    w.out.push_u32_le(w.sequence)
+    w.out.push_u32_le(0)
+    w.out.push(w.laces.len().to_u8())
+    w.out.push_bytes(w.laces)
+    w.out.push_bytes(w.body)
+    let sum = enc_ogg_sum(w.table, w.out[at..w.out.len()])
+    for k in 0..4u64 { w.out[at + 22 + k] = (sum >> (8 * k).to_u32() & 255).to_u8() }
+    w.sequence += 1
+    w.laces.clear()
+    w.body.clear()
+    w.inside = inside
+    w.position = ENC_OGG_NOWHERE
+}
+
+/// Adds a packet that ends at `position`, on as many pages as it needs.
+priv fn EncOgg.packet(mut w: EncOgg, data: [u8], position: u64) {
+    for k in 0..=data.len() / 255 {
+        if w.laces.len() == 255 { w.page(0, k > 0) }
+        let part = data[k * 255..std.num.min(data.len(), k * 255 + 255)]
+        w.laces.push(part.len().to_u8())
+        w.body.push_bytes(part)
+    }
+    w.position = position
+}
+
+
+fn vorbis_samples(w:MusicPcm,at:u64,count:u64) -> Vec<f32> {
+    let scale = if w.bits == 16 { 32768.0f32 } else { 8388608.0f32 }
+    let samples = Vec.with_capacity<f32>(count*w.channels)
+    for v in codec_alac_samples(w,at,count) { samples.push(v.to_f32()/scale) }
+    move samples
+}
+
+/// Learn from a bounded set of passages across the recording. Encode
+/// sequentially. The final page reports the exact input frame count so
+/// the decoder can discard the final partial packet's padding.
+fn write_vorbis(w:MusicPcm) -> Vec<u8> fails { vorbisenc.Error,std.Malformed } {
+    let frames = w.frames()
+    let encoder = vorbisenc.Encoder.new(vorbisenc.Settings {
+        rate:w.rate,channels:w.channels,quality:4.0,bitrate:0
+    })?
+    let windows = if frames <= 10*w.rate { 1u64 } else { 16u64 }
+    let each = if windows == 1 { frames } else { std.num.min(frames,w.rate/2+8192) }
+    for i in 0..windows {
+        let at = if i == 0 { 0u64 } else { (frames-each)*i/(windows-1) }
+        encoder.learn(vorbis_samples(w,at,each).view_of(),i == 0)
+    }
+    encoder.settle()?
+    let table = enc_ogg_table()
+    let serial = enc_ogg_sum(table.view_of(),w.bytes.view_of())
+    let writer = EncOgg { table:move table,serial }
+    let headers = encoder.headers("convert.sh",[])
+    writer.packet(headers[0].view_of(),0)
+    writer.page(2,false)
+    writer.packet(headers[1].view_of(),0)
+    writer.packet(headers[2].view_of(),0)
+    writer.page(0,false)
+    let pad = vorbisenc.block_sizes(w.rate).0/2
+    let at = 0u64
+    let samples = 0u64
+    let start = 0u64
+    loop {
+        let n = std.num.min(8192,frames-at)
+        let packets = if n == 0 { encoder.finish() }
+            else { encoder.push(vorbis_samples(w,at,n).view_of()) }
+        for i in 0..packets.len() {
+            let last = n == 0 && i+1 == packets.len()
+            if !writer.laces.is_empty() && (last || samples-start >= w.rate || writer.body.len() >= ENC_OGG_BODY) {
+                writer.page(0,false)
+                start = samples
+            }
+            samples += packets[i].samples
+            writer.packet(packets[i].data.view_of(),samples-std.num.min(samples,pad))
+            if writer.out.len()+writer.body.len() > 67108864 { fail std.Malformed { at } }
+        }
+        if n == 0 { break }
+        at += n
+    }
+    writer.position = frames
+    writer.page(4,false)
+    let EncOgg { out,.. } = move writer
+    move out
+}

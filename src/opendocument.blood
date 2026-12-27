@@ -27,12 +27,20 @@ fn odf_skip(t: xml.Token,b: [u8]) -> bool {
 }
 
 fn read_odf(data: [u8],src: str,dst: str) -> Vec<u8> fails { zip.Error,xml.Error,std.Malformed,SheetError } {
+    let p = if src == "xml" {
+        let scan = xml.Scanner.new()
+        let skip = if data.len >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { 3u64 } else { 0u64 }
+        scan.try_push(data[skip..])?
+        scan.finish()
+        Part { scan:move scan,stack:[],root:"document",started:false }
+    } else {
+        let book = zip.Archive.from_bytes_with(data,office_limits())?
+        odf_package(book,if src == "odp" { "presentation" } else { "text" })?
+        part(book,"content.xml","document-content")?
+    }
     let slides = src == "odp"
     let markdown = dst == "md"
     let kind = if slides { "presentation" } else { "text" }
-    let book = zip.Archive.from_bytes_with(data,office_limits())?
-    odf_package(book,kind)?
-    let p = part(book,"content.xml","document-content")?
     let out = std.bytes.Bytes.new()
     let html = dst == "html"
     let writing = html || dst == "docx"
@@ -65,6 +73,7 @@ fn read_odf(data: [u8],src: str,dst: str) -> Vec<u8> fails { zip.Error,xml.Error
         let close = t.kind is .EndTag
         let open = t.kind is .StartTag
         let depth = p.stack.len()+if open { 0u64 } else { 1u64 }
+        if src == "xml" && depth == 1 && open && attr(t,b,"mimetype") != ODT_MIME { fail std.Malformed { at:t.start } }
         if depth == 2 && t.named(b,"body") { body = open; continue }
         if !body {
             if t.named(b,"style") { style = if open { attr(t,b,"name") } else { "" } }
@@ -84,7 +93,9 @@ fn read_odf(data: [u8],src: str,dst: str) -> Vec<u8> fails { zip.Error,xml.Error
         if slides && depth == 4 && t.named(b,"page") {
             if !close {
                 slide += 1
-                if writing {
+                if dst == "slides" {
+                    if slide > 1 { out.push_byte(12) }
+                } else if writing {
                     if html { out.push_str("<section id=\"slide-$slide\" data-slide=\"$slide\">") }
                     else if slide > 1 { flow_break(mut out,dst) }
                     flow_paragraph(mut out,dst,"Slide $slide",1)?
@@ -93,7 +104,7 @@ fn read_odf(data: [u8],src: str,dst: str) -> Vec<u8> fails { zip.Error,xml.Error
             }
             on_slide = open
             if !open && html { out.push_str("</section>") }
-            if !open && !writing && !markdown { out.push_byte('\n') }
+            if !open && !writing && !markdown && dst != "slides" { out.push_byte('\n') }
             continue
         }
         if slides && !on_slide { continue }
@@ -139,6 +150,7 @@ fn read_odf(data: [u8],src: str,dst: str) -> Vec<u8> fails { zip.Error,xml.Error
     }
     if !seen || out.len() > 67108864 { fail std.Malformed { at:0 } }
     if !usable { return [] }
+    if slides && dst == "slides" { out.push_byte(12) }
     if writing { return finish_flow(mut out,dst)? }
     out.into_vec()
 }

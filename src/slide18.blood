@@ -1,0 +1,138 @@
+namespace convertsh
+
+// Self-contained presentations with editable text, a blank master and a 16:9
+// canvas. Document page breaks select slides. Long pages flow onto more slides.
+const SLIDE_NS: str = "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+const SLIDE_GROUP: str = "<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"
+const SLIDE_MIME: str = "application/vnd.openxmlformats-officedocument.presentationml"
+const ODP_MIME: str = "application/vnd.oasis.opendocument.presentation"
+
+fn slide_theme(mut book: zip.Archive) fails { zip.Error } {
+    let theme = std.bytes.Bytes.new()
+    theme.push_str("<a:theme $SLIDE_NS name=\"Paper\"><a:themeElements><a:clrScheme name=\"Paper\">")
+    let names = ["dk1","lt1","dk2","lt2","accent1","accent2","accent3","accent4","accent5","accent6","hlink","folHlink"]
+    let colors = ["14243A","FFFFFF","143B76","EFF5FD","145289","098578","8A4C05","79589F","C34054","445468","1046BF","873D99"]
+    for i in 0..names.len() {
+        let key = names[i]
+        let color = colors[i]
+        theme.push_str("<a:$key><a:srgbClr val=\"$color\"/></a:$key>")
+    }
+    theme.push_str("</a:clrScheme><a:fontScheme name=\"Paper\">")
+    for key in ["majorFont","minorFont"] {
+        theme.push_str("<a:$key><a:latin typeface=\"Arial\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:$key>")
+    }
+    theme.push_str("</a:fontScheme><a:fmtScheme name=\"Paper\"><a:fillStyleLst>")
+    let fill = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>"
+    for _ in 0u64..3 { theme.push_str(fill) }
+    theme.push_str("</a:fillStyleLst><a:lnStyleLst>")
+    for width in ["6350","12700","19050"] { theme.push_str("<a:ln w=\"$width\">$fill</a:ln>") }
+    theme.push_str("</a:lnStyleLst><a:effectStyleLst>")
+    for _ in 0u64..3 { theme.push_str("<a:effectStyle><a:effectLst/></a:effectStyle>") }
+    theme.push_str("</a:effectStyleLst><a:bgFillStyleLst>")
+    for _ in 0u64..3 { theme.push_str(fill) }
+    theme.push_str("</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>")
+    book.put("ppt/theme/theme1.xml",theme.view_of(),.Deflated)?
+}
+
+fn slide_master(mut book: zip.Archive) fails { zip.Error } {
+    slide_theme(mut book)?
+    let group = "<p:cSld><p:spTree>$SLIDE_GROUP</p:spTree></p:cSld>"
+    let colors = "<p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>"
+    package_xml(mut book,"ppt/slideMasters/slideMaster1.xml","<p:sldMaster $SLIDE_NS>$group$colors<p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"layout\"/></p:sldLayoutIdLst></p:sldMaster>")?
+    package_xml(mut book,"ppt/slideMasters/_rels/slideMaster1.xml.rels","<Relationships xmlns=\"$REL_NS\"><Relationship Id=\"layout\" Type=\"$OFFICE_REL/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/><Relationship Id=\"theme\" Type=\"$OFFICE_REL/theme\" Target=\"../theme/theme1.xml\"/></Relationships>")?
+    package_xml(mut book,"ppt/slideLayouts/slideLayout1.xml","<p:sldLayout $SLIDE_NS type=\"blank\" preserve=\"1\">$group</p:sldLayout>")?
+    package_xml(mut book,"ppt/slideLayouts/_rels/slideLayout1.xml.rels","<Relationships xmlns=\"$REL_NS\"><Relationship Id=\"master\" Type=\"$OFFICE_REL/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>")?
+}
+
+fn pptx_box(mut out: std.bytes.Bytes,page: PrintPage,title: bool) fails { SheetError,std.Malformed } {
+    let id = if title { 2u64 } else { 3u64 }
+    let label = if title { "Title" } else { "Body" }
+    let y = if title { 355600u64 } else { 1270000u64 }
+    let h = if title { 825500u64 } else { 5207000u64 }
+    let size = if title { "2300" } else { "1700" }
+    let bold = if title { "1" } else { "0" }
+    let color = if title { "145289" } else { "14243A" }
+    out.push_str("<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"$label\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr>")
+    if title { out.push_str("<p:ph type=\"title\"/>") }
+    out.push_str("</p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"571500\" y=\"$y\"/><a:ext cx=\"11049000\" cy=\"$h\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr><a:lstStyle/>")
+    let first = if title { 0u64 } else { 1u64 }
+    let last = if title { 1u64 } else { page.lines.len() }
+    for i in first..last {
+        out.push_str("<a:p><a:pPr><a:buNone/></a:pPr><a:r><a:rPr sz=\"$size\" b=\"$bold\"><a:solidFill><a:srgbClr val=\"$color\"/></a:solidFill><a:latin typeface=\"Arial\"/></a:rPr><a:t>")
+        literal(mut out,page.lines[i],false)?
+        out.push_str("</a:t></a:r></a:p>")
+    }
+    out.push_str("</p:txBody></p:sp>")
+}
+
+fn pptx_deck(pages: Vec<PrintPage>) -> Vec<u8> fails { zip.Error,SheetError,std.Malformed } {
+    let book = zip.Archive.new()
+    package_xml(mut book,"_rels/.rels","<Relationships xmlns=\"$REL_NS\"><Relationship Id=\"main\" Type=\"$OFFICE_REL/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>")?
+    slide_master(mut book)?
+    let types = std.bytes.Bytes.new()
+    types.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>")
+    types.push_str("<Override PartName=\"/ppt/presentation.xml\" ContentType=\"$SLIDE_MIME.presentation.main+xml\"/><Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>")
+    types.push_str("<Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"$SLIDE_MIME.slideMaster+xml\"/><Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"$SLIDE_MIME.slideLayout+xml\"/>")
+    let manifest = std.bytes.Bytes.new()
+    let links = std.bytes.Bytes.new()
+    manifest.push_str("<p:presentation $SLIDE_NS><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"master\"/></p:sldMasterIdLst><p:sldIdLst>")
+    links.push_str("<Relationships xmlns=\"$REL_NS\"><Relationship Id=\"master\" Type=\"$OFFICE_REL/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>")
+    for i in 0..pages.len() {
+        let n = i+1
+        let id = i+256
+        types.push_str("<Override PartName=\"/ppt/slides/slide$n.xml\" ContentType=\"$SLIDE_MIME.slide+xml\"/>")
+        manifest.push_str("<p:sldId id=\"$id\" r:id=\"s$n\"/>")
+        links.push_str("<Relationship Id=\"s$n\" Type=\"$OFFICE_REL/slide\" Target=\"slides/slide$n.xml\"/>")
+        let out = std.bytes.Bytes.new()
+        out.push_str("<p:sld $SLIDE_NS><p:cSld><p:spTree>$SLIDE_GROUP")
+        if pages[i].lines.len() > 0 { pptx_box(mut out,pages[i],true)? }
+        if pages[i].lines.len() > 1 { pptx_box(mut out,pages[i],false)? }
+        out.push_str("</p:spTree></p:cSld></p:sld>")
+        book.put("ppt/slides/slide$n.xml",out.view_of(),.Deflated)?
+        package_xml(mut book,"ppt/slides/_rels/slide$n.xml.rels","<Relationships xmlns=\"$REL_NS\"><Relationship Id=\"layout\" Type=\"$OFFICE_REL/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/></Relationships>")?
+    }
+    manifest.push_str("</p:sldIdLst><p:sldSz cx=\"12192000\" cy=\"6858000\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>")
+    types.push_str("</Types>")
+    links.push_str("</Relationships>")
+    book.put("[Content_Types].xml",types.view_of(),.Deflated)?
+    book.put("ppt/presentation.xml",manifest.view_of(),.Deflated)?
+    book.put("ppt/_rels/presentation.xml.rels",links.view_of(),.Deflated)?
+    let result = book.to_bytes()
+    if result.len() > 8388608 { fail SheetError.Limit }
+    result
+}
+
+const ODP_NS: str = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:presentation=\"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" office:version=\"1.3\""
+
+fn odp_deck(pages: Vec<PrintPage>) -> Vec<u8> fails { zip.Error,SheetError,std.Malformed } {
+    let book = zip.Archive.new()
+    book.put("mimetype",ODP_MIME,.Stored)?
+    package_xml(mut book,"META-INF/manifest.xml","<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.3\"><manifest:file-entry manifest:full-path=\"/\" manifest:version=\"1.3\" manifest:media-type=\"$ODP_MIME\"/><manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/><manifest:file-entry manifest:full-path=\"styles.xml\" manifest:media-type=\"text/xml\"/></manifest:manifest>")?
+    package_xml(mut book,"styles.xml","<office:document-styles $ODP_NS><office:automatic-styles><style:page-layout style:name=\"Wide\"><style:page-layout-properties fo:page-width=\"33.867cm\" fo:page-height=\"19.05cm\" style:print-orientation=\"landscape\"/></style:page-layout></office:automatic-styles><office:master-styles><style:master-page style:name=\"Default\" style:page-layout-name=\"Wide\"/></office:master-styles></office:document-styles>")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("<office:document-content $ODP_NS><office:automatic-styles>")
+    out.push_str("<style:style style:name=\"Heading\" style:family=\"presentation\"><style:graphic-properties draw:fill=\"none\" draw:stroke=\"none\"/><style:text-properties fo:font-size=\"23pt\" fo:font-weight=\"bold\" fo:color=\"#145289\"/></style:style>")
+    out.push_str("<style:style style:name=\"Body\" style:family=\"presentation\"><style:graphic-properties draw:fill=\"none\" draw:stroke=\"none\"/><style:text-properties fo:font-size=\"17pt\" fo:color=\"#14243a\"/></style:style>")
+    out.push_str("</office:automatic-styles><office:body><office:presentation>")
+    for i in 0..pages.len() {
+        let n = i+1
+        out.push_str("<draw:page draw:name=\"Slide $n\" draw:master-page-name=\"Default\">")
+        for j in 0..pages[i].lines.len() {
+            if j == 0 {
+                out.push_str("<draw:frame presentation:class=\"title\" presentation:style-name=\"Heading\" svg:x=\"1.6cm\" svg:y=\"1cm\" svg:width=\"30.6cm\" svg:height=\"2.3cm\"><draw:text-box>")
+            }
+            if j == 1 {
+                out.push_str("</draw:text-box></draw:frame><draw:frame presentation:class=\"outline\" presentation:style-name=\"Body\" svg:x=\"1.6cm\" svg:y=\"3.5cm\" svg:width=\"30.6cm\" svg:height=\"14.4cm\"><draw:text-box>")
+            }
+            flow_paragraph(mut out,"odt",pages[i].lines[j],0)?
+        }
+        if pages[i].lines.len() > 0 { out.push_str("</draw:text-box></draw:frame>") }
+        out.push_str("</draw:page>")
+        if out.len() > DOC_BODY_LIMIT { fail SheetError.Limit }
+    }
+    out.push_str("</office:presentation></office:body></office:document-content>")
+    book.put("content.xml",out.view_of(),.Deflated)?
+    let result = book.to_bytes()
+    if result.len() > 8388608 { fail SheetError.Limit }
+    result
+}

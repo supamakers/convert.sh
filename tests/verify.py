@@ -496,6 +496,20 @@ with tempfile.TemporaryDirectory() as d:
     phase17.check(exercise, convert, ff)
     program17.check(exercise, convert, ff)
     surround17.check(exercise, convert, ff)
+    import audio18, books18, containers18, docs18, extras18, legacy18, video18
+    audio18.check(exercise, convert, ff)
+    video18.check(exe, exercise, convert, ff)
+    containers18.check(exercise, convert, ff)
+    books18.check(exercise, convert)
+    docs18.check(exe, exercise, convert)
+    legacy18.check(exe, exercise, convert)
+    extras18.batch(exe)
+    extras18.data(exercise, convert)
+    extras18.stills(exercise, convert)
+    import mobi_write, publish18, xls_write
+    publish18.check(exercise, convert)
+    xls_write.check(exe, exercise, convert)
+    mobi_write.check(exercise, convert)
     agent_flow()
     catalog = json.loads(subprocess.check_output([exe, "formats"]))
     declared = {

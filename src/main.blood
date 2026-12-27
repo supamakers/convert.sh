@@ -13,12 +13,42 @@ fn report(status: str, engine: str, output: str, bytes: u64, note: str, code: u8
 
 
 fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str, frame: u64) -> Vec<u8> needs { std.tasks.Tasks }
-    fails { tswrite.Error, TransportError, mpeg2enc.Error, mpeg2.Error, ac3.Error, ac3enc.Error, mp2enc.Error, hevcinfo.Error, av1dec.Error, webm.Error, opus.Error, hevcdec.Error, hevcwrite.Error, vp8dec.Error, vp9dec.Error, svg.Error, tar.Error, xz.Error, avcenc.Error, mp3file.Error, mp4read.Error, mp4write.Error, aacenc.Error, ffv1.Error, SelectionError, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
+    fails { alac.Error,vorbis.Error,vorbisenc.Error,yaml.Error,avi.Error,flv.Error,tswrite.Error, TransportError, mpeg2enc.Error, mpeg2.Error, ac3.Error, ac3enc.Error, mp2enc.Error, hevcinfo.Error, av1dec.Error, webm.Error, opus.Error, hevcdec.Error, hevcwrite.Error, vp8dec.Error, vp9dec.Error, svg.Error, tar.Error, xz.Error, avcenc.Error, mp3file.Error, mp4read.Error, mp4write.Error, aacenc.Error, ffv1.Error, SelectionError, SheetError, zip.Error, xml.Error, image.Error, pdf.Error, flac.Error, csv.Error, std.Malformed, std.json.Bad,
         std.compress.gzip.Error, std.compress.deflate.Error, std.compress.zstd.Error, toml.Error } {
     let b = file.view_of()
     match engine {
+        "blood.quicktime" => {
+            let movie = match src {
+                "hevc" => wrap_hevc(b)?,
+                "webm" | "ivf" => web_mp4(b,src)?,
+                "ts" => transport_read(b,"mp4")?,
+                "aac" => mp4write.audio_only(mp4read.read_adts(b)?)?,
+                "m4a" => mp4write.audio_only(mp4read.extract_audio(b)?)?,
+                "gif" | "webp" | "apng" => animation_video(b,src,"mp4")?,
+                "m1v" | "m2v" => y4m_mp4(mpeg_planes(b,src)?.view_of(),.None)?,
+                _ => y4m_mp4(b,.None)?,
+            }
+            let mov = mp4write.to_quicktime(movie.view_of())?
+            if mov.len() > 67108864 { fail std.Malformed { at:mov.len() } }
+            move mov
+        },
+        "blood.publish" => if src == "epub" { text_pdf(read_epub(b,"txt")?.view_of())? }
+            else if src == "fb2" { text_pdf(read_fb2(b,"txt")?.view_of())? }
+            else if has(["rtf","html","mobi","azw3"],src) || (src == "md" && dst == "pdf") { rich_document(file,src,dst)? }
+            else { publish_document(file,src,dst,frame)? },
         "blood.broadcast" => broadcast_audio(b,src,dst)?,
-        "blood.program" => program_stream(b,dst)?,
+        "blood.avi" => avi_convert(b,src,dst)?,
+        "blood.flv" => flash_convert(b,src,dst)?,
+        "blood.asf" => asf_convert(b,dst)?,
+        "blood.vorbis" | "blood.alac" => music_convert(b,src,dst)?,
+        "blood.structured" => structured(file,src,dst)?,
+        "blood.rows" => rows_document(b,src,dst)?,
+        "blood.rich" => if src == "json" {
+            let d = RichDoc { line:std.bytes.Bytes.new() }
+            ast_document(mut d,b)?
+            if d.runs.is_empty() { [] } else { finish_rich(d,b,dst)? }
+        } else { rich_document(file,src,dst)? },
+        "blood.program" => if dst == "mpg" { program_write(b,src)? } else { program_stream(b,dst)? },
         "blood.transport" => if src == "ts" { transport_read(b,dst)? } else { transport_write(b,src)? },
         "blood.scene" => scene_convert(b,src,dst)?,
         "blood.motion" => if dst == "m1v" || dst == "m2v" { mpeg_encode(animation_y4m(b,src,dst == "m1v")?.view_of(),dst == "m1v")? } else { animation_video(b,src,dst)? },
@@ -46,7 +76,8 @@ fn convert(file: std.bytes.Bytes, engine: str, src: str, dst: str, frame: u64) -
         "blood.mpeg" => mpeg_audio(b,src,dst)?,
         "blood.docx" => write_docx(file)?,
         "blood.xlsx" => write_xlsx(b,src)?,
-        "blood.workbook" => workbook_convert(file,src,dst,frame)?,
+        "blood.legacy" => legacy_document(file,src,dst,frame)?,
+        "blood.workbook" => if dst == "xls" { write_xls(b,src,frame)? } else { workbook_convert(file,src,dst,frame)? },
         "blood.office" => if src == "odt" || src == "odp" { read_odf(b,src,dst)? } else { office_document(b,src,dst)? },
         "blood.fb2" => if dst == "fb2" { write_text_fb2(b)? } else { read_fb2(b,dst)? },
         "blood.pdf" => extract_pdf(b,dst)?,
@@ -84,10 +115,10 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
     let engine = engine_for(src, dst)
     // An animated PNG often uses the same extension as its still output.
     if frame > 0 && src == "png" && dst == "png" { engine = "blood.image" }
-    if frame > 0 && has(["xlsx","ods"],src) && engine != "blood.workbook" {
+    if frame > 0 && has(["xlsx","ods","xls"],src) && engine != "blood.workbook" && engine != "blood.legacy" && !(engine == "blood.publish" && dst == "pdf") {
         return report("unsupported","",output,0,"Choose CSV, TSV, HTML, JSON, JSONL or another workbook format.",2)?
     }
-    if frame > 0 && !has(["xlsx","ods"],src) && ((engine != "blood.image" && engine != "blood.frames") ||
+    if frame > 0 && !has(["xlsx","ods","xls"],src) && ((engine != "blood.image" && engine != "blood.frames") ||
         dst == "zip" || (engine == "blood.frames" && dst == "apng")) {
         return report("unsupported","",output,0,"Select a frame or page only for a still image output.",2)?
     }
@@ -105,17 +136,17 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
     let streaming = engine == "blood.mov" || engine == "blood.matroska" || (engine == "blood.avc" && dst == "y4m") ||
         has(["blood.annex","blood.audio","blood.remux","blood.ffv1"],engine) ||
         broadcast_stream(src,dst) || streaming_mp3(src,dst) || streams_aac(src,dst) || streams_aac_encode(src,dst)
-    let media = has(["blood.motion","blood.program","blood.transport","blood.mpegenc","blood.mpegvideo","blood.broadcast","blood.av1","blood.vp9","blood.webmp4","blood.webcopy","blood.webm","blood.opus",
+    let media = has(["blood.vorbis","blood.alac","blood.avi","blood.flv","blood.asf","blood.quicktime","blood.motion","blood.program","blood.transport","blood.mpegenc","blood.mpegvideo","blood.broadcast","blood.av1","blood.vp9","blood.webmp4","blood.webcopy","blood.webm","blood.opus",
         "blood.opusenc","blood.hevcmp4","blood.hevc","blood.matroska","blood.mov","blood.archive","blood.avc","blood.mpeg",
         "blood.image","blood.pdf","blood.frames","blood.mp3opus","blood.aacopus"],engine)
-    let indexed = engine == "blood.frames" && file_frames(src)
-    let limit = if streaming || indexed { PCM_LIMIT } else if media { 67108864u64 } else { 8388608u64 }
+    let indexed = (engine == "blood.frames" && file_frames(src)) || engine == "blood.webexport"
+    let limit = if streaming || indexed { PCM_LIMIT } else if media || src == "pdf" { 67108864u64 } else { 8388608u64 }
     let stat = std.sys.Fs.lstat(input)?
     if stat.kind != std.sys.FileKind.File { return report("not_regular_file",engine,output,0,"Use a regular file.",3)? }
     if stat.len > limit { return report("too_large",engine,output,0,"Input limit $limit bytes.",3)? }
     let note = explain(engine,src,dst,frame)
     if preview { return report("planned",engine,output,0,note,0)? }
-    if streaming || engine == "blood.aacopus" || (engine == "blood.opusenc" && src != "flac") {
+    if streaming || (has(["ogg","alac"],dst) && has(["wav","aiff","au"],src)) || engine == "blood.aacopus" || (engine == "blood.opusenc" && src != "flac") {
         let written = try {
             stream_file(input,output,stat,src,dst)?
         } catch {
@@ -143,6 +174,12 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
         }
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind,path),
+        aac.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        alac.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        vorbis.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        vorbisenc.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        avi.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
+        flv.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         tswrite.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         TransportError { message } => return report("invalid_or_unsupported_input",engine,output,0,message,5)?,
         mpeg2enc.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
@@ -163,7 +200,7 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
         mp3file.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         aacenc.Error { reason } => return report("invalid_or_unsupported_input",engine,output,0,reason,5)?,
         SelectionError { available } => {
-            let what = if has(["xlsx","ods"],src) { "worksheet" } else if src == "tiff" { "page" } else { "frame" }
+            let what = if has(["xlsx","ods","xls"],src) { "worksheet" } else if src == "tiff" || src == "pdf" { "page" } else { "frame" }
             return report("selection_out_of_range",engine,output,0,"Requested $what $frame. Choose 1 through $available.",5)?
         },
         SheetError.Multiple => return report("multiple_sheets",engine,output,0,"Use --sheet N to select one worksheet or JSON or HTML to retain all.",5)?,
@@ -174,7 +211,7 @@ fn run(input: str, output: str, preview: bool, codec: str, frame: u64) -> u8
     if engine == "blood.transport" && result.len() > 67108864 {
         return report("too_large",engine,output,0,"Transport output exceeds 64 MiB.",3)?
     }
-    if (engine == "blood.pdf" || engine == "blood.office" || engine == "blood.epub" || engine == "blood.fb2") && result.is_empty() {
+    if (engine == "blood.rows" || engine == "blood.legacy" || engine == "blood.rich" || engine == "blood.publish" || engine == "blood.pdf" || engine == "blood.office" || engine == "blood.epub" || engine == "blood.fb2") && result.is_empty() {
         return report("no_usable_text", engine, output, 0, note, 6)?
     }
     write_new(output, result.view_of())?
@@ -197,7 +234,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
         return 0
     }
     if n == 1 && args[0] == "--help" {
-        std.sys.Stdio.write_out("convert.sh $VERSION\n\n  convert.sh INPUT OUTPUT [--codec vp8|vp9|av1|hevc]\n  convert.sh INPUT OUTPUT.png [--frame N] (GIF, WebP, APNG or video, starts at 1)\n  convert.sh INPUT.xlsx|INPUT.ods OUTPUT.csv [--sheet N] (starts at 1, includes hidden sheets)\n  convert.sh INPUT.tiff OUTPUT.png [--page N] (starts at 1)\n  convert.sh INPUT OUTPUT.zip (all GIF, WebP, PNG or supported video frames, or all TIFF pages)\n  convert.sh INPUT --to EXT\n  convert.sh plan INPUT OUTPUT\n  convert.sh doctor\n  convert.sh formats [--from EXT]\n  convert.sh --version\n\nResults are JSON. Existing outputs are never overwritten.\n")?
+        std.sys.Stdio.write_out("convert.sh $VERSION\n\n  convert.sh batch INPUT... --to EXT (one JSON result per input)\n  convert.sh plan batch INPUT... --to EXT\n  convert.sh INPUT OUTPUT [--codec vp8|vp9|av1|hevc]\n  convert.sh INPUT OUTPUT.png [--frame N] (GIF, WebP, APNG or video, starts at 1)\n  convert.sh INPUT.xlsx|INPUT.ods|INPUT.xls OUTPUT.csv [--sheet N] (starts at 1, includes hidden sheets)\n  convert.sh INPUT.tiff|INPUT.pdf OUTPUT.png [--page N] (starts at 1)\n  convert.sh INPUT OUTPUT.zip (all GIF, WebP, PNG or supported video frames, or all TIFF pages)\n  convert.sh INPUT --to EXT\n  convert.sh plan INPUT OUTPUT\n  convert.sh doctor\n  convert.sh formats [--from EXT]\n  convert.sh --version\n\nResults are JSON. Existing outputs are never overwritten.\n")?
         return 0
     }
     if n > 0 && args[0] == "formats" && (n == 1 || (n == 3 && args[1] == "--from")) {
@@ -209,13 +246,32 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
     }
     let preview = n >= 3 && args[0] == "plan"
     let first = if preview { 1u64 } else { 0u64 }
+    if n >= first+4 && args[first] == "batch" && args[n-2] == "--to" {
+        let ext = args[n-1]
+        if !has(formats(),canonical(ext)) { return report("unknown_format","","",0,"Run convert.sh formats.",2)? }
+        let outputs:Vec<str> = []
+        let targets:Set<str> = Set.new()
+        for i in first+1..n-2 {
+            let path = output_for(args[i],ext)
+            if !targets.insert(path.clone()) {
+                return report("duplicate_output","",path,0,"Two inputs would write the same path.",2)?
+            }
+            outputs.push(move path)
+        }
+        let status = 0u8
+        for i in 0..outputs.len() {
+            let code = invoke(args[first+1+i],outputs[i],preview,"",0)?
+            if status == 0 { status = code }
+        }
+        return status
+    }
     let codec = ""
     let frame = 0u64
     if n >= first+4 && has(["--frame","--page","--sheet"],args[n-2]) {
         let option = args[n-2]
         let src = extension(args[first])
-        if (option == "--sheet" && !has(["xlsx","ods"],src)) || (option == "--page" && src != "tiff") || (option == "--frame" && !frame_source(src) && !has(["gif","webp","png","apng"],src)) {
-            return report("unsupported","","",0,"Use --sheet for XLSX or ODS, --page for TIFF or --frame for GIF, WebP, animated PNG or video.",2)?
+        if (option == "--sheet" && !has(["xlsx","ods","xls"],src)) || (option == "--page" && src != "tiff" && src != "pdf") || (option == "--frame" && !frame_source(src) && !has(["gif","webp","png","apng"],src)) {
+            return report("unsupported","","",0,"Use --sheet for XLSX or ODS, --page for TIFF or PDF or --frame for GIF, WebP, animated PNG or video.",2)?
         }
         let limit = if option == "--frame" && file_frames(src) { 1000000u64 } else { 4095u64 }
         let value = args[n-1]
@@ -237,12 +293,21 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks 
     let output = if infer {
         let ext = args[n-1]
         if !has(formats(),canonical(ext)) { return report("unknown_format","","",0,"Run convert.sh formats.",2)? }
-        let lower = std.text.ascii_lower_str(input)
-        let stem = if lower.ends_with(".tar.gz") || lower.ends_with(".tar.xz") || lower.ends_with(".tar.zst") {
-            std.path.with_extension(input,"") ?? ""
-        } else { input.clone() }
-        std.path.with_extension(stem,ext) ?? ""
+        output_for(input,ext)
     } else { args[n-1].clone() }
+    invoke(input,output,preview,codec,frame)?
+}
+
+fn output_for(input:str,ext:str) -> str {
+    let lower = std.text.ascii_lower_str(input)
+    let stem = if lower.ends_with(".tar.gz") || lower.ends_with(".tar.xz") || lower.ends_with(".tar.zst") {
+        std.path.with_extension(input,"") ?? ""
+    } else { input.clone() }
+    std.path.with_extension(stem,ext) ?? ""
+}
+
+fn invoke(input:str,output:str,preview:bool,codec:str,frame:u64) -> u8
+    needs { std.sys.Stdio,std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError } {
     try {
         run(input, output, preview,codec,frame)?
     } catch {

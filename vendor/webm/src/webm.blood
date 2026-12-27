@@ -19,6 +19,7 @@ priv struct Video {
     config: Vec<u8>
     packets: Vec<Vec<u8>>
     rate: Rate
+    points:Vec<u64> = []
 }
 
 const MAX_FRAMES: u64 = 1000000
@@ -46,4 +47,18 @@ pub fn from_ivf(data: [u8]) -> Vec<u8> fails { Error } {
 
 priv fn check(ok: bool, reason: str) -> () fails { Error } {
     if !ok { fail Error { reason: reason.clone() } }
+}
+
+/// Explicit timestamps for VP8 transcodes. The last point marks the end.
+pub fn vp8_timed(w:u64,h:u64,num:u64,den:u64,move frames:Vec<Vec<u8>>,move points:Vec<u64>,audio:[u8]) -> Vec<u8> fails { Error } {
+    check(!frames.is_empty() && frames.len() <= MAX_FRAMES,"bad frame count")?
+    if points.is_empty() { check(num > 0 && den > 0,"invalid rate")? }
+    else {
+        check(points.len() == frames.len()+1 && points[0] == 0,"bad time table")?
+        for i in 1..points.len() { check(points[i] > points[i-1] && points[i] < 4294967296,"invalid time")? }
+    }
+    let v = Video { codec:.Vp8,width:w,height:h,config:[],packets:move frames,rate:Rate { num,den },points:move points }
+    if audio.len == 0 { return write_webm(v,"webm")? }
+    let track = try { opus.demux(audio)? } catch { opus.Error { reason } => fail Error { reason:reason.clone() } }
+    write_av(v,track,"webm")?
 }

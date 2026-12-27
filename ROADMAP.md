@@ -26,10 +26,15 @@ The project prioritizes trusted local files, a consistent JSON interface and nat
 
 7. **Media and document interchange · alpha.17** — 78 formats and 695 directions. Added 24 animation exports, 19 MPEG stream routes, two MPEG encoders, 12 scene conversions, 10 archive inventory exports and eight Office routes. Added surround WAV interchange with Dolby audio, mixed-font PDF text and EPUB ↔ FB2 artwork. The 99 streaming routes retain their 2 GiB input limit.
 
+8. **Publishing, containers and batch conversion · alpha.18** — 93 canonical formats and 1,064 directions. 103 routes accept 2 GiB input. Added QuickTime and MPEG program stream writers, AVI, FLV, ASF stream copying, variable-timing MP4/MOV exports, synchronized WebM, Vorbis, ALAC, single-picture AVIF and HEIC, legacy Office readers, BIFF8 writing, flat OpenDocument text, Pandoc JSON, MOBI 6 output, editable decks, PDF creation and simple page previews, ebook and rich text interchange, structured data and ordered batch results.
+
 ## What remains open
 
+- **Media** — Native WMV and WMA decoding and encoding, JPEG XL, gridded HEIC, alpha and HDR, additional program stream codecs, variable-rate WebM input and explicit final frame duration. Extend AVI beyond the current classic subset.
+- **Publishing** — General PDF graphics and fonts, OCR, CJK PDF output, editable document layout and charts, recalculation, HUFF/CDIC ebooks, binary Word output and AZW3 output. Keep the limits of text reflow and simple image previews visible to agents.
+
 - **Fidelity** — Full bidirectional and complex-script SVG shaping, automatic Office pagination, multi-column PDF reading order, text in PDF XObjects, workbook styling and ebook cover handling.
-- **Breadth** — Additional glTF materials and UV sets, multi-program audio, HEVC transport to MP4, MPEG program stream writing, variable-rate video, longer animation exports and larger WebM/IVF inputs remain open. Most scene formats, specialist document types and many media codecs still need native readers or writers.
+- **Breadth** — Additional glTF materials and UV sets, multi-program audio, HEVC transport to MP4, longer animation exports and larger WebM/IVF inputs remain open. Most scene formats, specialist document types and many media codecs still need native readers or writers.
 - **Portability** — Repeat the full catalog and streaming checks on each release platform. Linux container tests do not establish compatibility with every CPU, system runtime or distribution.
 
 ## How to count support

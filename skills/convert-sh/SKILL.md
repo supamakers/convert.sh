@@ -1,6 +1,6 @@
 ---
 name: convert-sh
-description: Convert local files offline with the native convert.sh CLI. Use for supported-route checks, images, OBJ, STL, OFF, PLY, glTF and GLB meshes, archives, audio and video including HEVC, VP9, AV1 and Opus, subtitles, EPUB, FB2, OpenDocument, Office documents, text PDFs, Markdown, structured data and byte encodings.
+description: Convert local files offline with the native convert.sh CLI. Use for supported-route checks, images, OBJ, STL, OFF, PLY, glTF and GLB meshes, archives, audio and video including MOV, AVI, FLV, HEVC, VP9, AV1, Vorbis, ALAC and Opus, subtitles, EPUB, FB2, MOBI, AZW3, OpenDocument, Office documents, PDF creation and extraction, Markdown, HTML, RTF, YAML, XML and byte encodings.
 ---
 
 # convert.sh
@@ -11,8 +11,8 @@ If the command is missing, check the user's local convert.sh distribution for `d
 
 1. Check the local binary with `convert.sh doctor` and `convert.sh formats --from png` (substitute the input suffix). An empty targets list denotes an output-only format.
 2. Preview with `convert.sh plan "input.png" "output.webp"`. Planning checks filenames, input type, size and destination availability. It does not decode the input. Read the note for losses and limits.
-3. Use `convert.sh "input.png" "output.webp"` or `convert.sh "input.png" --to webp`. Output is JSON by default. For multiple files, plan destinations up front and run them sequentially. Never overwrite originals or delete an existing destination to retry.
-4. Require exit code zero, status `ok`, and an output file matching the reported byte count. Check relevant content such as table row counts or image dimensions when possible. Report output paths, limitations and any failures individually.
+3. Use `convert.sh "input.png" "output.webp"` or `convert.sh "input.png" --to webp`. Output is JSON by default. For multiple files with a shared target, use `convert.sh plan batch a.docx b.odt --to pdf` then `convert.sh batch a.docx b.odt --to pdf`. Duplicate output paths stop the batch. Otherwise parse one JSON line per input in order. A nonzero exit can coexist with successful files. Never overwrite originals or delete an existing destination to retry.
+4. For a single conversion require exit code zero, status `ok`, and an output file matching the reported byte count. Check relevant content such as table row counts or image dimensions when possible. Report output paths, limitations and any failures individually.
 
 On `unsupported` or `unknown_format`, report available alternatives. On `output_exists`, choose an unused sibling name if the destination is flexible. On input or I/O errors, fix the cause before retrying. Do not silently use a cloud converter or an external engine.
 
@@ -21,7 +21,11 @@ Use trusted local files. PDF extraction is basic and cannot OCR scans. Check ext
 - Export JSON arrays or JSONL to CSV, TSV, ODS or XLSX when all records have the same unique nonblank keys and scalar values. The first record sets column order. Null becomes empty. Choose ODS or XLSX to store formula-like values as literal text. CSV and TSV also render to HTML and Markdown with first-row headings.
 - Use SRT or VTT → TXT for a transcript without timings, or JSONL for one object per cue with `cue`, `start_ms`, `end_ms` and `text`. Use simple full timestamps. For JSON or JSONL → SRT or VTT, supply integer milliseconds with 0 ≤ start_ms < end_ms < 360000000 and text without blank lines or timing arrows. Omit cue numbers or number from 1. Remove other fields.
 
+- For YAML, use one document with unique string keys and no explicit tags or aliases. Tables need uniform scalar records. Convert XML to JSON or YAML to retain ordered mixed content, or TXT to discard markup. DTDs are unsupported.
+
 ## Images and archives
+
+- Use AVIF and HEIC for single images without grids or auxiliary pictures. Encoding flattens transparency over white. Require even dimensions from 16×16 to 4096×2304, multiples of eight for AVIF. Verify decoded size and colors.
 
 - To select a GIF, WebP or APNG still, use `convert.sh animation.gif still.png --frame 3`. Frame numbers start at 1. Use the same option with `plan`. Still outputs default to frame 1. For PNG input and PNG output, use an explicit frame number and a different output path. For all frames, choose ZIP output and read `manifest.json` for the ordered PNG files, delay in milliseconds and loop count. Limit exports to 4,095 frames and 64 MiB of PNG files and ZIP output.
 - GIF, WebP and .apng preserve animation when converting to either of the other two formats. Add `--frame N` for a single frame. Use .apng as the source suffix for animated WebP output. A .png source produces a still. WebP uses millisecond timing. GIF uses 10 ms timing, reduces palettes above 256 colors and thresholds alpha at 128. Hidden RGB may change. Prefer APNG or WebP for true color. WebP counts total plays and GIF counts repeats after the first play. A finite loop value may therefore change by one.
@@ -38,6 +42,13 @@ Use trusted local files. PDF extraction is basic and cannot OCR scans. Check ext
 
 ## Documents
 
+- `convert.sh draft.md draft.json` produces a Pandoc 1.23 document tree. For JSON to DOCX, slides, PDF or ebooks require that tree with headings, paragraphs, code and basic inline styles. Choose table outputs for JSON record arrays. Document exports to .xml or .fodt use Flat OpenDocument Text. Document imports from XML require its explicit text MIME type.
+- To write an older Excel file, use `convert.sh input.xlsx out.xls --sheet 1`. This stores literal text on one BIFF8 sheet. Formulas become cached values. Choose MOBI output for a single uncompressed UTF-8 MOBI 6 text stream without artwork. Both writers cap files at 8 MiB.
+
+- Use `convert.sh report.docx report.pdf` for text reflow. Tables and slides lose layout. For simple text or single RGB image pages use `convert.sh report.pdf page.png --page 2`. Check page previews visually. Complex graphics, OCR and CJK PDF generation are unsupported. PDF → DOCX, ODT, PPTX, ODP, RTF, EPUB or FB2 uses extracted text.
+- Use `convert.sh page.html page.md` or `convert.sh page.html page.docx` for basic headings and emphasis. RTF and unencrypted MOBI/AZW3 support text and ebook export. Kindle input requires raw or PalmDOC-compressed records. Check the output for missing images, styles and links.
+- Import unencrypted DOC, PPT and XLS for main text, slide text or cached cell values. Use `--sheet N` for individual XLS sheets. JSON, HTML and PDF can include hidden sheets. Check dates and formulas. PPTX and ODP output contains editable text with approximate pagination.
+
 - For EPUB, prefer JSONL for citations. Preserve the one-based chapter number and internal path. The reader uses linear XHTML items in spine order, skips navigation and scripts, and omits styles. HTML can retain supported local images. Encrypted books are unsupported. TXT → EPUB makes one reflowable chapter with a generic title, unspecified language and fixed build date. For a navigable book, use Markdown → EPUB with `# ` headings at chapter boundaries. Lists, emphasis, quotes and code are supported. Link targets and images are omitted. Use EPUB → HTML for a filtered document with one section per chapter. Use an 8 MiB input limit.
 
 - Use uncompressed UTF-8 FB2 → TXT, Markdown, HTML, DOCX or EPUB. TXT and EPUB can write FB2. EPUB ↔ FB2 keeps supported body artwork. Check covers and styling separately. For HTML with embedded images choose EPUB or FB2 → HTML. Only local supported raster images are embedded as first-frame PNGs. Check missing images.
@@ -51,10 +62,14 @@ Use trusted local files. PDF extraction is basic and cannot OCR scans. Check ext
 
 ## Media
 
+- Prefer MOV output from MP4 or MKV for compatible H.264 or HEVC with optional AAC. For MP4 or MOV → WebM expect VP8 and optional Opus from synchronized 44.1 or 48 kHz AAC. Variable-rate MP4/MOV supports WebM, animation and frame export with distinct millisecond timestamps. Use ZIP frame delays when `fps_num` is zero. The final delay is estimated.
+- AVI video output is silent. AVC stream copy requires no B-frames. Use FLV for supported H.264 and AAC or MP3. WMV/ASF can remux supported streams to MKV or extract existing MP3 or PCM tracks. WMV and WMA codecs cannot be decoded. For MPEG-2 TS with MP2 audio use MPG to keep both tracks. For a single-track MPG use M1V, M2V, MP2 or Y4M.
+- Use .ogg for Vorbis and .alac for Apple Lossless in M4A. ALAC and Vorbis paths have 64 MiB limits, including M4A with ALAC input. Use WAV or FLAC to retain ALAC bit depth.
+
 - For video stills, use `convert.sh clip.mp4 preview.png --frame 12`. PNG and JPEG default to frame 1. WebP, APNG and GIF include all frames. Use `--frame N` for a still WebP or GIF, or ZIP for numbered PNG files and frame timing in `manifest.json`. Audio is omitted. Frame exports assume limited-range BT.601. Check colors.
-- For one silent play of a timed GIF, animated WebP or .apng, use `convert.sh demo.gif demo.mp4`. Also available are MKV, WebM, IVF, HEVC, Y4M, M1V and M2V. Transparency becomes white. Require positive delays, even dimensions and a constant clock that fits the timing. Expanded Y4M must fit 64 MiB.
+- For one silent play of a timed GIF, animated WebP or .apng, use `convert.sh demo.gif demo.mp4`. Also available are MOV, MKV, WebM, IVF, HEVC, Y4M, M1V and M2V. Transparency becomes white. Require positive delays, even dimensions and a constant clock that fits the timing. Expanded Y4M must fit 64 MiB.
 - For single-program TS, MTS or M2TS, use MP4 output for timed constant-rate H.264 with optional AAC. For HEVC, choose .hevc. MP4 or MOV to TS copies H.264 or HEVC and optional AAC. TS also supports audio-only AAC, M4A, MP2, AC3 or EAC3. For MPG, MPEG or VOB, extract the matching .m1v, .m2v or .mp2 stream. Use files up to 64 MiB.
-- Use progressive constant-rate YUV420 up to 4,096 pixels per side. MP4/MOV (H.264 or HEVC), MKV (also FFV1) and Y4M accept up to 2 GiB. Select frames 1–1,000,000. HEVC in containers can be 8- or 10-bit. Other sources require 8-bit input. For WebM, IVF, timed raw HEVC and elementary MPEG video (.m1v and .m2v), input and decoded Y4M must each fit 64 MiB. For sequences, cap exports at 4,095 frames, 268,435,456 total pixels and 64 MiB output. A still only validates the frames it needs.
+- Use progressive YUV420 up to 4,096 pixels per side. MP4/MOV (H.264 or HEVC), MKV (also FFV1) and Y4M accept up to 2 GiB. Select frames 1–1,000,000. HEVC in containers can be 8- or 10-bit. Other sources require 8-bit input. For WebM, IVF, timed raw HEVC and elementary MPEG video (.m1v and .m2v), input and decoded Y4M must each fit 64 MiB. For sequences, cap exports at 4,095 frames, 268,435,456 total pixels and 64 MiB output. A still only validates the frames it needs.
 - For surround AC3 or EAC3 use WAV output. For surround WAV → AC3 require 3–6 channels with an explicit speaker mask. Rear speakers are mapped to side speakers. Other audio routes generally require mono or stereo.
 - Raw MP1, MP2, AC3 and EAC3 accept a single mono or stereo program without tags. Decode to WAV or FLAC for 16-bit samples. MP2 and AC3 encoding adds delay and padding. Use 32, 44.1 or 48 kHz for both. MP2 also accepts 16, 22.05 and 24 kHz. WAV, AIFF and AU encode in blocks up to 2 GiB. Other broadcast paths limit input and PCM to 64 MiB each.
 - MP3, ADTS AAC and AAC-LC tracks in MP4, MOV, M4A and MKV can be transcoded to lossy Opus. Use mono or stereo at 44.1 or 48 kHz. Input and decoded audio must each fit 64 MiB. For AAC preservation use M4A.
@@ -64,7 +79,7 @@ Use trusted local files. PDF extraction is basic and cannot OCR scans. Check ext
 - MOV → MP4, MP4 or MOV → MKV, HEVC or Y4M, MKV → MP4, HEVC or Y4M and Y4M → MKV accept up to 2 GiB. The frame exports above have separate limits. Remaining video conversions accept 64 MiB. Y4M is silent. For Y4M output use H.264 or HEVC in MP4/MOV, or FFV1, HEVC or H.264 in MKV. Preserve sound by choosing a compatible container instead.
 - For Y4M input use progressive, constant-rate 8-bit YUV420. MKV writes FFV1. MP4 defaults to H.264. Use `convert.sh frames.y4m movie.mp4 --codec hevc` for lossy HEVC. Use the same codec option when planning.
 - MP3 → WAV, FLAC, AIFF or AU streams up to 2 GiB each of input and decoded 16-bit PCM. The leading tags and first frame must fit within 16 MiB. WAV, AIFF and AU → MP3 also stream up to 2 GiB of input. FLAC → MP3 and MP3 → AAC/M4A retain 64 MiB input and PCM limits.
-- AAC, M4A, MP4, MOV and MKV → WAV, FLAC, AU, AIFF or MP3 stream up to 2 GiB each of input and PCM. AAC ↔ M4A, MP4/MOV/MKV → AAC/M4A and WAV, AU or AIFF → AAC/M4A also stream up to 2 GiB of input. Limit AAC-LC to 500,000 packets. Allow one movie data box and up to 64 MiB of MP4 metadata. Wait for the final success report.
+- AAC, AAC-LC in M4A, MP4, MOV and MKV → WAV, FLAC, AU, AIFF or MP3 stream up to 2 GiB each of input and PCM. AAC ↔ M4A, MP4/MOV/MKV → AAC/M4A and WAV, AU or AIFF → AAC/M4A also stream up to 2 GiB of input. Limit AAC-LC to 500,000 packets. Allow one movie data box and up to 64 MiB of MP4 metadata. Wait for the final success report.
 - For VP8, VP9 or AV1 with optional synchronized Opus, copy tracks with WebM ↔ MKV. WebM → MP4 re-encodes video to H.264 and sound to AAC-LC. Warn of quality loss. For silent clips, copy WebM ↔ IVF or decode to Y4M.
 - Y4M → WebM or IVF defaults to lossy VP8. For experimental lossless inter-frame compression, append `--codec vp9` or `--codec av1`. Both dimensions must be multiples of eight. Expect large outputs.
 - WebM → .opus copies Opus into Ogg and omits video. Decode Opus at 48 kHz. New Opus encoding is experimental and lossy. Use 44.1 or 48 kHz mono or stereo WAV, AU, AIFF or FLAC with 16-bit or 24-bit integer samples. Warn that the encoder reduces 24-bit samples to 16 bits and resamples 44.1 kHz to 48 kHz. Keep input, decoded and resampled PCM within 64 MiB each.

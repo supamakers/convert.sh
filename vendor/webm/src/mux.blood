@@ -15,7 +15,9 @@ const SEEK_HEAD: u64 = 68
 priv struct Cluster { first: u64, end: u64, size: u64 }
 
 /// When frame `i` starts, to the nearest millisecond.
-priv fn frame_ms(rate: Rate, i: u64) -> u64 {
+priv fn frame_ms(v: Video, i: u64) -> u64 {
+    if !v.points.is_empty() { return v.points[i] }
+    let rate = v.rate
     // At most 10^6 frames times 2^32 times 10^3, which stays below 2^63.
     (i * rate.den * 1000 + rate.num / 2) / rate.num
 }
@@ -48,6 +50,7 @@ priv fn prepare(v: Video) -> Frames fails { Error } {
 }
 
 priv fn video_seconds(v: Video) -> f64 {
+    if !v.points.is_empty() { return v.points[v.packets.len()].to_f64()/1000.0 }
     v.packets.len().to_f64() * v.rate.den.to_f64() / v.rate.num.to_f64()
 }
 
@@ -80,14 +83,14 @@ priv fn write_webm(v: Video, doctype: str) -> Vec<u8> fails { Error } {
     let info = segment_info(video_seconds(v))
     let tracks = std.bytes.Bytes.new()
     push_binary(mut tracks, 0xAE, video_entry(v, frames.config))
-    let clusters = plan(frames.packets, frames.keys, v.rate)
+    let clusters = plan(frames.packets, frames.keys, v)
 
     // Every position counts from the start of the segment's payload.
     let tracks_at = SEEK_HEAD + element_len(4, info.len())
     let cues_at = tracks_at + element_len(4, tracks.len())
     let cues = std.bytes.Bytes.new()
     for c in clusters {
-        if frames.keys[c.first] { push_cue(mut cues, frame_ms(v.rate, c.first), cues_at) }
+        if frames.keys[c.first] { push_cue(mut cues, frame_ms(v, c.first), cues_at) }
         cues_at += element_len(4, c.size)
     }
     let size = cues_at + element_len(4, cues.len())
@@ -95,13 +98,13 @@ priv fn write_webm(v: Video, doctype: str) -> Vec<u8> fails { Error } {
     let out = std.bytes.Bytes.with_capacity(size + 64)
     push_front(mut out, size, tracks_at, cues_at, info, tracks, doctype)
     for c in clusters {
-        let start = frame_ms(v.rate, c.first)
+        let start = frame_ms(v, c.first)
         push_header(mut out, 0x1F43B675, c.size)
         push_uint(mut out, 0xE7, start)
         for i in c.first..c.end {
             push_header(mut out, 0xA3, 4 + frames.packets[i].len()) // SimpleBlock
             out.push_byte(0x81) // track 1
-            out.push_u16_be((frame_ms(v.rate, i) - start).to_u16())
+            out.push_u16_be((frame_ms(v, i) - start).to_u16())
             out.push_byte(if frames.keys[i] { 0x80 } else { 0 })
             out.push_bytes(frames.packets[i])
         }
@@ -110,18 +113,18 @@ priv fn write_webm(v: Video, doctype: str) -> Vec<u8> fails { Error } {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn plan(packets: [Vec<u8>], keys: [bool], rate: Rate) -> Vec<Cluster> {
+priv fn plan(packets: [Vec<u8>], keys: [bool], v: Video) -> Vec<Cluster> {
     let out: Vec<Cluster> = []
     let first: u64 = 0
     let size = uint_len(1, 0)
     for i in 0..packets.len() {
-        let span = frame_ms(rate, i) - frame_ms(rate, first)
+        let span = frame_ms(v, i) - frame_ms(v, first)
         // A cluster without a keyframe in front has no cue, so the next keyframe leaves it.
         let split = keys[i] && (span >= CLUSTER_MS || !keys[first])
         if i > first && (split || span >= CLUSTER_MOST_MS) {
             out.push(Cluster { first, end: i, size })
             first = i
-            size = uint_len(1, frame_ms(rate, i))
+            size = uint_len(1, frame_ms(v, i))
         }
         size += element_len(1, 4 + packets[i].len())
     }
@@ -141,7 +144,7 @@ priv fn video_entry(v: Video, config: [u8]) -> std.bytes.Bytes {
     push_uint(mut entry, 0x83, 1) // TrackType: video
     push_uint(mut entry, 0x9C, 0) // FlagLacing
     push_text(mut entry, 0x22B59C, "und") // Language
-    push_uint(mut entry, 0x23E383, (v.rate.den * NS_PER_S + v.rate.num / 2) / v.rate.num) // DefaultDuration
+    if v.points.is_empty() { push_uint(mut entry, 0x23E383, (v.rate.den * NS_PER_S + v.rate.num / 2) / v.rate.num) }
     push_text(mut entry, 0x86, if v.codec == .Vp8 { "V_VP8" } else if v.codec == .Vp9 { "V_VP9" } else { "V_AV1" })
     push_binary(mut entry, 0x63A2, config) // CodecPrivate
     push_binary(mut entry, 0xE0, video)

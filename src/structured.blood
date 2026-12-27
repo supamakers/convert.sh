@@ -1,0 +1,121 @@
+namespace convertsh
+
+fn yaml_json(d:yaml.Doc,id:yaml.NodeId,mut out:std.bytes.Bytes) fails { std.Malformed } {
+    if d.anchor(id).is_some() || d.tag(id).is_some() || out.len() > 67108864 { fail std.Malformed { at:out.len() } }
+    if d.kind(id) is .Scalar {
+        let .Some(value) = d.as_str(id) else { fail std.Malformed { at:out.len() } }
+        if d.is_null(id) { out.push_str("null") }
+        else if d.as_bool(id) is .Some(x) { out.push_str(if x { "true" } else { "false" }) }
+        else if d.as_i64(id) is .Some(x) { out.push_str("$x") }
+        else if d.as_u64(id) is .Some(x) { out.push_str("$x") }
+        else if d.as_f64(id) is .Some(x) {
+            if !x.is_finite() { fail std.Malformed { at:out.len() } }
+            // Preserve a JSON number's original precision where possible.
+            let candidate = std.json.Doc.parse(value) ?? std.json.Doc.parse("null") ?? { fail std.Malformed { at:0 } }
+            if candidate.root().is_number() { out.push_str(value) }
+            else { out.push_str(std.json.encode(x)) }
+        } else { out.push_str(std.json.encode(value)) }
+        return
+    }
+    let mapping = d.kind(id) is .Map
+    if !mapping && !(d.kind(id) is .Seq) { fail std.Malformed { at:out.len() } }
+    out.push_str(if mapping { "{" } else { "[" })
+    let next = d.first_child(id)
+    let first = true
+    while next is .Some(node) {
+        if !first { out.push_byte(',') }
+        first = false
+        let child = node
+        if mapping {
+            if !(d.kind(node) is .Scalar) || d.tag(node).is_some() || d.anchor(node).is_some() ||
+                d.is_null(node) || d.as_bool(node).is_some() || d.as_f64(node).is_some() { fail std.Malformed { at:out.len() } }
+            let .Some(key) = d.as_str(node) else { fail std.Malformed { at:out.len() } }
+            out.push_str(std.json.encode(key))
+            out.push_byte(':')
+            let .Some(v) = d.next_child(id,node) else { fail std.Malformed { at:out.len() } }
+            child = v
+        }
+        yaml_json(d,child,mut out)?
+        next = d.next_child(id,child)
+    }
+    out.push_str(if mapping { "}" } else { "]" })
+}
+
+// An ordered children array preserves repeated names and mixed content.
+fn xml_export(b:[u8],plain:bool) -> Vec<u8> fails { xml.Error,std.Malformed } {
+    let scan = xml.Scanner.new()
+    scan.try_push(b)?
+    scan.finish()
+    let p = Part { scan:move scan,stack:[],root:"",started:false }
+    let out = std.bytes.Bytes.new()
+    let first = true
+    while p.read()? is .Some(t) {
+        if out.len() > 67108864 { fail std.Malformed { at:t.start } }
+        let data = p.scan.buffer()
+        if t.kind is .EndTag {
+            if !plain { out.push_str("]}") }
+            first = false
+        } else if t.kind is .StartTag || t.kind is .EmptyTag {
+            if plain { continue }
+            if !first { out.push_byte(',') }
+            let name = std.text.from_utf8_slice(t.qualified(data))?
+            out.push_str("{\"name\":")
+            out.push_str(std.json.encode(name))
+            out.push_str(",\"attributes\":{")
+            let attrs = t.attrs(data)
+            let names:Set<str> = Set.new()
+            first = true
+            while attrs.next(data) is .Some(a) {
+                let key = std.text.from_utf8_slice(a.qualified(data))?
+                if !names.insert(key.clone()) { fail std.Malformed { at:t.start } }
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str(std.json.encode(key))
+                out.push_byte(':')
+                out.push_str(std.json.encode(a.value(data)))
+            }
+            out.push_str("},\"children\":[")
+            first = true
+            if t.kind is .EmptyTag { out.push_str("]}"); first = false }
+        } else {
+            let text = std.bytes.Bytes.new()
+            text_token(t,data,mut text)
+            if plain { out.push_bytes(text.view_of()) }
+            else {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str(std.json.encode(text.to_str()?))
+            }
+        }
+    }
+    out.into_vec()
+}
+
+fn structured(file:std.bytes.Bytes,src:str,dst:str) -> Vec<u8>
+    fails { yaml.Error,xml.Error,toml.Error,std.json.Bad,std.Malformed,csv.Error,zip.Error,SheetError } {
+    let opts = yaml.Options { max_depth:64,max_nodes:200000,max_decoded_bytes:16777216,allow_duplicate_keys:false }
+    let result = std.bytes.Bytes.new()
+    if src == "yaml" {
+        let d = yaml.parse_bytes_with(file.view_of(),opts)?
+        let .Some(root) = d.root_id() else { fail std.Malformed { at:0 } }
+        yaml_json(d,root,mut result)?
+        let _ = std.json.Doc.parse_bytes(result.view_of())?
+        if dst == "json" { return result.into_vec() }
+        if dst == "jsonl" { return records(result,dst)? }
+        if dst == "ods" { return write_ods(object_table(result,"json","csv")?.view_of(),"csv")? }
+        return object_table(result,"json",dst)?
+    }
+    if src == "toml" { toml.json_into(file.view_of(),mut result)? }
+    else if src == "xml" {
+        let text = xml_export(file.view_of(),dst == "txt")?
+        if dst != "yaml" { return move text }
+        result.push_bytes(text.view_of())
+    }
+    else if src == "jsonl" { result.push_bytes(records(file,"json")?.view_of()) }
+    else if src == "json" {
+        let doc = std.json.Doc.parse_bytes_with(file.view_of(),std.json.ParseOptions { surrogates:.Reject })?
+        doc.root().encode_into(mut result)
+    } else { result.push_bytes(table(file.view_of(),src,"json")?.view_of()) }
+    let d = yaml.parse_bytes_with(result.view_of(),opts)?
+    std.bytes.of_str(yaml.emit(d))
+}

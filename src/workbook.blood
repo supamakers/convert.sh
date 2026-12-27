@@ -178,7 +178,12 @@ fn begin_workbook(mut out: std.bytes.Bytes,dst: str) {
 
 fn emit_worksheet(mut out: std.bytes.Bytes,grid: Grid,name: str,dst: str,first: bool)
     fails { std.Malformed,SheetError } {
-    if dst == "html" {
+    if dst == "pdf" {
+        if !first { out.push_byte(12) }
+        out.push_str(name)
+        out.push_str("\n\n")
+        grid_output(grid,"tsv",mut out)?
+    } else if dst == "html" {
         out.push_str("<section><h1>")
         xml.escape_text(mut out,name)
         out.push_str("</h1><table>\n")
@@ -231,7 +236,7 @@ fn read_xlsx(data: [u8], dst: str, sheet: u64) -> Vec<u8> fails { zip.Error, xml
     let book = zip.Archive.from_bytes_with(data,office_limits())?
     let sheets = members(book,false)?
     if sheet > sheets.len() { fail SelectionError { available: sheets.len() } }
-    if sheet == 0 && !has(["json","html"],dst) && sheets.len() > 1 { fail SheetError.Multiple }
+    if sheet == 0 && !has(["json","html","pdf"],dst) && sheets.len() > 1 { fail SheetError.Multiple }
     // Select in workbook order, including hidden worksheets. Skip unrelated cells
     // so a formula with no cached value elsewhere does not block this export.
     let first = if sheet == 0 { 0u64 } else { sheet-1 }

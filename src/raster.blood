@@ -36,7 +36,7 @@ fn raster(img: image.Image, dst: str) -> Vec<u8> {
 @derive(Copy)
 struct SelectionError { available: u64 }
 
-fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { SelectionError, std.compress.deflate.Error, zip.Error, image.Error, xml.Error, svg.Error, std.Malformed } {
+fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { pdf.Error,hevcinfo.Error,hevcwrite.Error,ffv1.Error,av1dec.Error,hevcdec.Error,mp4write.Error,SelectionError, std.compress.deflate.Error, zip.Error, image.Error, xml.Error, svg.Error, std.Malformed } {
     if dst == "gif" && (src == "apng" || src == "webp") && frame == 0 { return to_gif(data,src)? }
     if dst == "apng" { return to_apng(data,src,frame)? }
     if src == "apng" && dst == "webp" && frame == 0 { return apng_webp(data)? }
@@ -54,6 +54,9 @@ fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { Selecti
         return webp.finish(std.json.encode(manifest))?
     }
     let img = match src {
+        "avif" | "heic" => still_decode(data,src == "avif")?,
+        "pdf" => render_pdf_page(data,frame)?,
+
         "png" | "apng" => {
             let archive = PngBook.new()
             let (canvas,_) = png_frames(data,src == "apng",std.num.max(frame,1),mut archive)?
@@ -75,6 +78,8 @@ fn picture(data: [u8], src: str, dst: str,frame: u64) -> Vec<u8> fails { Selecti
         "tga" => read_tga(data)?,
         _ => image.decode(data, image.Caps { max_pixels: 16777216 })?,
     }
+    if dst == "heic" || dst == "avif" { return encode_still(img,dst == "avif")? }
+    if dst == "pdf" { return image_pdf(img)? }
     if dst == "jpeg" || dst == "ppm" || dst == "pbm" || dst == "pgm" {
         for i in 0..(img.pixels.len()/4) {
             if img.pixels[i*4 + 3] != 255 { fail image.Error.Unsupported }

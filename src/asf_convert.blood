@@ -1,0 +1,272 @@
+namespace convertsh
+
+/// A bounded, local ASF file with fixed-size packets, one video stream
+/// and/or one audio stream. Reassemble complete media objects before
+/// publishing a Matroska block. Never treat an ASF packet as a frame.
+struct AsfStream {
+    id:u64
+    video:bool
+    format:Vec<u8>
+    number:u64 = 0
+    expected:u64 = 0
+    stamp:u64 = 0
+    key:bool = false
+    pending:Vec<u8> = []
+    frames:u64 = 0
+}
+
+struct AsfFile {
+    tracks:Vec<AsfStream> = []
+    stride:u64 = 0
+    count:u64 = 0
+    start:u64 = 0
+    origin:u64 = 0
+    frames:u64 = 0
+    blocks:std.bytes.Bytes
+}
+
+fn asf16(b:[u8],at:u64) -> u64 { std.bytes.load_u16_le(b,at).to_u64() }
+fn asf32(b:[u8],at:u64) -> u64 { std.bytes.load_u32_le(b,at).to_u64() }
+
+fn AsfFile.stream(mut file:AsfFile,d:[u8]) fails { std.Malformed } {
+    if d.len < 54 || file.tracks.len() >= 2 { fail std.Malformed { at:0 } }
+    let video = std.bytes.eq(d[..16],b"\xc0\xef\x19\xbc\x4d\x5b\xcf\x11\xa8\xfd\x00\x80\x5f\x5c\x44\x2b")
+    let audio = std.bytes.eq(d[..16],b"\x40\x9e\x69\xf8\x4d\x5b\xcf\x11\xa8\xfd\x00\x80\x5f\x5c\x44\x2b")
+    let size = asf32(d,40)
+    let correction = asf32(d,44)
+    let id = asf16(d,48)
+    if (!video && !audio) || id == 0 || id > 127 || size+correction+54 != d.len ||
+        size > 65536 || std.bytes.load_u64_le(d,32) != 0 { fail std.Malformed { at:40 } }
+    for t in file.tracks {
+        if t.id == id || t.video == video { fail std.Malformed { at:48 } }
+    }
+    let offset = 54u64
+    if video {
+        if size < 51 || asf16(d,63)+11 != size { fail std.Malformed { at:63 } }
+        offset += 11
+        let width = asf32(d,offset+4)
+        let height = asf32(d,offset+8)
+        let code = std.text.from_utf8_slice(d[offset+16..offset+20])?
+        if asf32(d,offset) < 40 || asf32(d,offset) > size-11 || width == 0 || width > 16384 ||
+            height == 0 || height > 16384 || width != asf32(d,54) || height != asf32(d,58) ||
+            !has(["WMV1","WMV2","WMV3","WVC1"],code) { fail std.Malformed { at:offset } }
+    } else {
+        if size < 16 || (size != 16 && (size < 18 || 18+asf16(d,70) != size)) ||
+            (correction > 0 && d[54+size] != 1) { fail std.Malformed { at:54 } }
+        let tag = asf16(d,54)
+        if (tag != 1 && tag != 0x55 && tag != 0x160 && tag != 0x161 && tag != 0x162) ||
+            asf16(d,56) < 1 || asf16(d,56) > 8 || asf32(d,58) < 8000 || asf32(d,58) > 192000 {
+            fail std.Malformed { at:54 }
+        }
+    }
+    file.tracks.push(AsfStream { id,video,format:std.slice.to_vec(d[offset..54+size]) })
+}
+
+fn AsfFile.open(b:[u8]) -> AsfFile fails { std.Malformed } {
+    let file = AsfFile { blocks:std.bytes.Bytes.new() }
+    if b.len < 80 || b.len > 67108864 || !std.bytes.eq(b[..16],b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c") {
+        fail std.Malformed { at:0 }
+    }
+    let end = std.bytes.load_u64_le(b,16)
+    let objects = asf32(b,24)
+    if end < 30 || end > b.len-50 || objects == 0 || objects > 4096 { fail std.Malformed { at:16 } }
+    let pos = 30u64
+    let properties = 0u64
+    for i in 0..objects {
+        if end-pos < 24 { fail std.Malformed { at:pos } }
+        let size = std.bytes.load_u64_le(b,pos+16)
+        if size < 24 || size > end-pos { fail std.Malformed { at:pos } }
+        let guid = b[pos..pos+16]
+        if std.bytes.eq(guid,b"\xa1\xdc\xab\x8c\x47\xa9\xcf\x11\x8e\xe4\x00\xc0\x0c\x20\x53\x65") {
+            if size != 104 || properties != 0 || std.bytes.load_u64_le(b,pos+40) != b.len || (b[pos+88]&1) != 0 {
+                fail std.Malformed { at:pos }
+            }
+            properties = pos
+            file.count = std.bytes.load_u64_le(b,pos+56)
+            file.stride = asf32(b,pos+92)
+            if file.count == 0 || file.count > 250000 || file.stride < 32 || file.stride > 1048576 ||
+                file.stride != asf32(b,pos+96) { fail std.Malformed { at:pos } }
+        } else if std.bytes.eq(guid,b"\x91\x07\xdc\xb7\xb7\xa9\xcf\x11\x8e\xe6\x00\xc0\x0c\x20\x53\x65") {
+            file.stream(b[pos+24..pos+size])?
+        }
+        pos += size
+    }
+    file.start = end+50
+    if properties == 0 || file.tracks.is_empty() || pos != end || file.count*file.stride > b.len-file.start ||
+        !std.bytes.eq(b[end..end+16],b"\x36\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c") ||
+        !std.bytes.eq(b[end+24..end+40],b[properties+24..properties+40]) ||
+        std.bytes.load_u64_le(b,end+16) != 50+file.count*file.stride ||
+        std.bytes.load_u64_le(b,end+40) != file.count { fail std.Malformed { at:end } }
+    pos = file.start+file.count*file.stride
+    while pos < b.len {
+        if b.len-pos < 24 { fail std.Malformed { at:pos } }
+        let size = std.bytes.load_u64_le(b,pos+16)
+        if size < 24 || size > b.len-pos { fail std.Malformed { at:pos } }
+        pos += size
+    }
+    move file
+}
+
+/// ASF's length selectors encode 0, 1, 2 or 4 bytes.
+fn asf_field(b:[u8],mut at:u64,selector:u8) -> u64 fails { std.Malformed } {
+    let sizes = [0u64,1,2,4]
+    let n = sizes[(selector&3).to_u64()]
+    let start = at
+    at += n
+    if at > b.len { fail std.Malformed { at:start } }
+    if n == 0 { return 0 }
+    if n == 1 { return b[start].to_u64() }
+    if n == 2 { return asf16(b,start) }
+    asf32(b,start)
+}
+
+fn AsfFile.payload(mut f:AsfFile,number:u64,offset:u64,header:[u8],payload:[u8],mkv:bool)
+    fails { std.Malformed } {
+    let id = header[0]&127
+    let index = if f.tracks[0].id == id.to_u64() { 0u64 } else { 1u64 }
+    if index >= f.tracks.len() || f.tracks[index].id != id.to_u64() || payload.len == 0 { fail std.Malformed { at:offset } }
+    let total = asf32(header,1)
+    let stamp = asf32(header,5)
+    let key = (header[0]&128) != 0 || !f.tracks[index].video
+    if offset == 0 {
+        if !f.tracks[index].pending.is_empty() || total == 0 || total > 16777216 ||
+            (f.tracks[index].frames > 0 && f.tracks[index].stamp > stamp) { fail std.Malformed { at:offset } }
+        f.tracks[index].number = number
+        f.tracks[index].key = key
+        f.tracks[index].stamp = stamp
+        f.tracks[index].expected = total
+    }
+    if f.tracks[index].number != number || f.tracks[index].stamp != stamp || f.tracks[index].expected != total ||
+        f.tracks[index].pending.len() != offset || offset+payload.len > total { fail std.Malformed { at:offset } }
+    f.tracks[index].pending.push_bytes(payload)
+    if offset+payload.len < total { return }
+    f.frames += 1
+    if f.frames > 250000 { fail std.Malformed { at:offset } }
+    if mkv {
+        if f.frames == 1 { f.origin = stamp }
+        if stamp < f.origin || f.blocks.len()+total+64 > 67108864 { fail std.Malformed { at:offset } }
+        let cluster = std.bytes.Bytes.new()
+        unsigned(mut cluster,0xe7,stamp-f.origin)
+        let block = std.bytes.Bytes.new()
+        block.push_byte(0x80 | id)
+        block.push_u16_be(0)
+        block.push_byte(if f.tracks[index].key { 128 } else { 0 })
+        block.push_bytes(f.tracks[index].pending.view_of())
+        ebml(mut cluster,0xa3,block.view_of())
+        ebml(mut f.blocks,0x1f43b675,cluster.view_of())
+    } else if !f.tracks[index].video { f.blocks.push_bytes(f.tracks[index].pending.view_of()) }
+    f.tracks[index].frames += 1
+    f.tracks[index].pending.clear()
+}
+
+fn AsfFile.packet(mut f:AsfFile,b:[u8],mkv:bool) fails { std.Malformed } {
+    let at = 0u64
+    if b[0]&128 != 0 {
+        if b[0] != 0x82 { fail std.Malformed { at } }
+        at = 3
+    }
+    let flags = b[at]
+    let fields = b[at+1]
+    at += 2
+    if flags >= 128 || fields>>6 != 1 { fail std.Malformed { at } }
+    let length = asf_field(b,mut at,flags>>5)?
+    let _ = asf_field(b,mut at,flags>>1)?
+    let padding = asf_field(b,mut at,flags>>3)?
+    let end = if length == 0 { b.len } else { length }
+    at += 6
+    if end > b.len || at+padding >= end { fail std.Malformed { at } }
+    end -= padding
+    let multi = (flags&1) != 0
+    let mode = if multi { b[at] } else { 1u8 }
+    if multi { at += 1 }
+    let count = (mode&63).to_u64()
+    if count == 0 { fail std.Malformed { at } }
+    for i in 0..count {
+        if at >= end { fail std.Malformed { at } }
+        let id = b[at]
+        at += 1
+        let number = asf_field(b,mut at,fields>>4)?
+        let offset = asf_field(b,mut at,fields>>2)?
+        let n = asf_field(b,mut at,fields)?
+        if n < 8 || at+n > end { fail std.Malformed { at } }
+        let header:Vec<u8> = [id]
+        header.push_bytes(b[at..at+8])
+        at += n
+        let size = if multi { asf_field(b,mut at,mode>>6)? } else { end-at }
+        if at+size > end { fail std.Malformed { at } }
+        f.payload(number,offset,header.view_of(),b[at..at+size],mkv)?
+        at += size
+    }
+    if at != end { fail std.Malformed { at } }
+}
+
+/// Keep the original BITMAPINFOHEADER / WAVEFORMATEX so readers can
+/// decode Microsoft codecs directly. No WMA or WMV encoder is involved.
+fn AsfFile.matroska(f:AsfFile) -> Vec<u8> fails { std.Malformed } {
+    let header = std.bytes.Bytes.new()
+    unsigned(mut header,0x4286,1)
+    unsigned(mut header,0x42f7,1)
+    unsigned(mut header,0x42f2,4)
+    unsigned(mut header,0x42f3,8)
+    ebml(mut header,0x4282,"matroska")
+    unsigned(mut header,0x4287,4)
+    unsigned(mut header,0x4285,2)
+    let out = std.bytes.Bytes.new()
+    ebml(mut out,0x1a45dfa3,header.view_of())
+    let info = std.bytes.Bytes.new()
+    unsigned(mut info,0x2ad7b1,1000000)
+    ebml(mut info,0x4d80,"convert.sh")
+    ebml(mut info,0x5741,"convert.sh")
+    let segment = std.bytes.Bytes.new()
+    ebml(mut segment,0x1549a966,info.view_of())
+    let tracks = std.bytes.Bytes.new()
+    for t in f.tracks {
+        let spec = t.format.view_of()
+        let track = std.bytes.Bytes.new()
+        unsigned(mut track,0xd7,t.id)
+        unsigned(mut track,0x73c5,t.id)
+        unsigned(mut track,0x83,if t.video { 1 } else { 2 })
+        unsigned(mut track,0x9c,0)
+        ebml(mut track,0x63a2,spec)
+        let params = std.bytes.Bytes.new()
+        if t.video {
+            ebml(mut track,0x86,"V_MS/VFW/FOURCC")
+            unsigned(mut params,0xb0,asf32(spec,4))
+            unsigned(mut params,0xba,asf32(spec,8))
+            ebml(mut track,0xe0,params.view_of())
+        } else {
+            ebml(mut track,0x86,"A_MS/ACM")
+            let hz = std.bytes.Bytes.new()
+            hz.push_u64_be(asf32(spec,4).to_f64().to_bits())
+            ebml(mut params,0xb5,hz.view_of())
+            unsigned(mut params,0x9f,asf16(spec,2))
+            if asf16(spec,14) != 0 { unsigned(mut params,0x6264,asf16(spec,14)) }
+            ebml(mut track,0xe1,params.view_of())
+        }
+        ebml(mut tracks,0xae,track.view_of())
+    }
+    ebml(mut segment,0x1654ae6b,tracks.view_of())
+    if segment.len()+out.len()+f.blocks.len()+8 > 67108864 { fail std.Malformed { at:f.frames } }
+    segment.push_bytes(f.blocks.view_of())
+    ebml(mut out,0x18538067,segment.view_of())
+    out.into_vec()
+}
+
+fn asf_convert(b:[u8],dst:str) -> Vec<u8> fails { std.Malformed,mp3file.Error } {
+    let f = AsfFile.open(b)?
+    for i in 0..f.count {
+        let at = f.start+i*f.stride
+        f.packet(b[at..at+f.stride],dst == "mkv")?
+    }
+    for t in f.tracks {
+        if t.frames == 0 || !t.pending.is_empty() { fail std.Malformed { at:f.frames } }
+    }
+    if dst == "mkv" { return f.matroska()? }
+    for t in f.tracks {
+        if !t.video {
+            let d = t.format.view_of()
+            return container_sound(f.blocks.view_of(),asf16(d,0),asf32(d,4),asf16(d,2),asf16(d,14),asf16(d,12),dst)?
+        }
+    }
+    fail std.Malformed { at:0 }
+}

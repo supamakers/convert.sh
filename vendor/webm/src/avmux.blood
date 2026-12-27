@@ -46,7 +46,7 @@ pub fn mux_opus(ivf: [u8], ogg: [u8]) -> Vec<u8> fails { Error } {
 priv fn write_av(v: Video, audio: opus.Packets, doctype: str) -> Vec<u8> fails { Error } {
     let kept = kept_packets(audio)?
     let frames = prepare(v)?
-    let items = interleave(frames, v.rate, audio, kept)
+    let items = interleave(frames, v, audio, kept)
     let groups = group_items(items)
 
     let heard = kept.length.to_f64() / OPUS_RATE.to_f64()
@@ -115,7 +115,7 @@ priv fn kept_packets(audio: opus.Packets) -> Kept fails { Error } {
 
 /// Orders the blocks by time. Sound comes before a frame of the same time. The timestamps of Opus
 /// blocks include the pre-skip, which players subtract again as CodecDelay.
-priv fn interleave(frames: Frames, rate: Rate, audio: opus.Packets, kept: Kept) -> Vec<Item> {
+priv fn interleave(frames: Frames, v: Video, audio: opus.Packets, kept: Kept) -> Vec<Item> {
     let out: Vec<Item> = []
     let frame: u64 = 0
     let packet: u64 = 0
@@ -123,13 +123,13 @@ priv fn interleave(frames: Frames, rate: Rate, audio: opus.Packets, kept: Kept) 
     let heard: u64 = 0
     while frame < frames.packets.len() || packet < kept.count {
         let at = sample_ms(heard)
-        if packet < kept.count && (frame == frames.packets.len() || at <= frame_ms(rate, frame)) {
+        if packet < kept.count && (frame == frames.packets.len() || at <= frame_ms(v, frame)) {
             heard += audio.samples[packet]
             let discard = if packet + 1 == kept.count { samples_ns(kept.padding) } else { 0 }
             out.push(Item { video: false, index: packet, size: audio.packets[packet].len(), key: false, at, end: sample_ms(heard), discard })
             packet += 1
         } else {
-            out.push(Item { video: true, index: frame, size: frames.packets[frame].len(), key: frames.keys[frame], at: frame_ms(rate, frame), end: 0, discard: 0 })
+            out.push(Item { video: true, index: frame, size: frames.packets[frame].len(), key: frames.keys[frame], at: frame_ms(v, frame), end: 0, discard: 0 })
             frame += 1
         }
     }

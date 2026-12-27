@@ -35,4 +35,6 @@ The incremental FLAC signature verifier in `src/flac_checksum.blood` comes from 
 
 Alpha.17 adds the production sources of `mpeg2enc` and `tswrite` from the same pinned Bloodmpeg revision. The local manifests select the locked JPEG and MPEG-2 dependencies, enable scheduling for MPEG-2 and use our existing MP4 reader. The transport table, PES and H.264 readers in `src/transport_read.blood` adapt sections of upstream `app/tsin.blood`. Local code checks complete packets, a stable program map, continuity and constant presentation timing. See the Bloodmpeg MIT notice in `notices/`.
 
+Alpha.18 adds the production Blood sources for `avi`, `flv`, `alac`, `vorbis` and `vorbisenc` from the same revision. The QuickTime writer in `mp4write/src/qt.blood` adapts the Bloodmpeg MOV code to rewrite an indexed movie without loading its media payload. The ALAC reader and writer adapt `app/codec_mp4.blood` and `app/codec_alac.blood`. The Vorbis writer adapts `app/enc_ogg.blood` and `app/enc_vorbis.blood`. Local WebM muxing can use explicit presentation timestamps. The upstream MIT notice applies to these sources and adaptations.
+
 For updates, review upstream changes against the pinned revision, retain the local restrictions and run the full interoperability and streaming tests.
